@@ -189,6 +189,13 @@ The service account that runs the `gc` commands needs:
 
 Role contents: [Bigtable roles](https://docs.cloud.google.com/iam/docs/roles-permissions/bigtable) and [Cloud Storage roles](https://docs.cloud.google.com/iam/docs/roles-permissions/storage). A missing permission on a delete check refuses the deletes of the cycle and names the permission. Without `storage.buckets.get` the chunk step deletes no chunks.
 
+Run `gc undo` with this service account too. It takes the lease in `AbfsGcState`, writes the `objects`, `abfsgc`, `chunks` and map rows back and sets the `abfs-undo` metadata on bucket chunks, so an identity that can only read, such as one with `roles/storage.objectViewer`, cannot run it. From a workstation, have the Application Default Credentials impersonate the account, which needs `roles/iam.serviceAccountTokenCreator` on it, then run the undo (see [Undo](#undo)):
+
+```sh
+gcloud auth application-default login --impersonate-service-account=<collector-service-account>
+abfs server gcp gc undo --cycle <n> [--through <m>] --project <project> --instance <spanner-instance> --bucket <bucket> --bt-app-profile abfs-gc
+```
+
 ## Fill the abfsgc table
 
 With `--gc` on, the server writes the `abfsgc` row of each object it adds. Objects added before that, or while it was off, have none. `abfs server gcp gc backfill` scans the `objects` table and writes the missing rows, and the rows whose edge rules are outdated for their object type; it reads every such object that is not a blob:
@@ -289,12 +296,13 @@ The sections `live_mounts`, `workspaces` and `snapshots` report the pins:
 
 ### Exit status
 
-`gc run` writes the report, then exits with the status of the first cause in this table. A dry run exits 0 or 1.
+`gc run` writes the report, then exits with the status of the first cause in this table. A dry run exits 0, 1 or 2.
 
 | Status | Cause | Modes |
 | --- | --- | --- |
 | 0 | Nothing refused, stopped or skipped | all |
-| 1 | The cycle failed: flags, app profile, backend, lease, a list not completed (`condemn.not_completed`), or the report could not be written | all |
+| 1 | The cycle failed: flag values the command rejects, such as a flag of another mode, app profile, backend, lease, a list not completed (`condemn.not_completed`), or the report could not be written | all |
+| 2 | A flag did not parse, such as an unknown flag or a value of the wrong type; the usage is on stderr, and no cycle ran and no report was written | all |
 | 3 | The cycle refused to condemn (`condemn.refused`) | condemn, delete |
 | 4 | The cycle refused to delete and only condemned (`delete.refused`) | delete |
 | 5 | A worker error stopped the delete step (`delete.step.error`); the next cycle deletes the keys it did not reach | delete |
@@ -491,6 +499,15 @@ A client cache can hold the only copy of content a client wrote, such as build o
 * a live mount with `gc-keepalive` runs with a cacheman that does not check local writes (`live_mounts.without_local_write_check`): an older cacheman, or one started with `gc-keepalive` off. A cacheman restarted with `gc-keepalive` off under a live mount turns that mount's field false for good; restart the mount;
 * a live mount touches its objects less often than the grace allows (`live_mounts.touch_interval_too_long`): its keep-alive touch interval plus a tenth must be shorter than `--grace` less the longest touch interval and cache TTL of the servers and a minute. A mount within this limit keeps what it holds recent, so the condemn does not mark it and no read needs a rescue. At the defaults the limit is about 30 hours, and the keep-alive touch interval of 18 hours fits it.
 
+A mount that ended without `abfs unmount`, such as one of a deleted pod, counts as live for 14 days after its last mount ref write and refuses these deletes that long (exit 4). When its client is gone for good, end it as `abfs unmount` would, with an unmount ref of the same name: find its mount ref by the mount details in `live_mounts.samples`, and write `refs/abfs/unmount/<prefix>/<start>` for `refs/abfs/mount/<prefix>/<start>`, pointing at the same mount details. Run both with the client configuration of the mounts, whose manifest server holds `abfs-meta`; with ACLs, write access to `abfs-meta` is needed:
+
+```sh
+abfs test-client search-ref -p abfs-meta -r refs/abfs/mount/ | grep <details>
+echo "<details> refs/abfs/unmount/<prefix>/<start>" | abfs test-client put-ref -p abfs-meta
+```
+
+The next cycle counts the mount as ended. Do this only for a mount whose client no longer runs: an ended mount pins no revisions and counts in no check, so content only its cache holds can be deleted.
+
 The longest touch interval of the live mounts also counts in the [hold](#the-hold): cacheman answers map lookups from its own copy of the results a server returned for up to 8 hours, so a build can put the outputs of a result in the mount that long after a server returned it, and the next keep-alive pass names them up to the touch interval and a tenth later, plus an hour for the pass itself. A pass sends at most 10,000 hashes a second, about 17 minutes for a mount of 10 million, and a failed pass is retried after 5 minutes.
 
 At each start, cacheman runs a start pass: it goes through every entry it may evict, oldest first and at most 10,000 entries per second, and asks the server about the blobs, trees and objects among them. The pass asks the server to record no use: the server writes no touch, rescues nothing and answers a condemned object it reads as missing. A header the server cached before the condemn still answers present until its cache TTL ends. A start does not use the content, so it keeps nothing alive. Older servers ignore the request and touch and rescue as for any other call. A cache of 10 million entries takes about 17 minutes. Until the pass ends, eviction takes only the entries the pass has checked; a cache at its eviction threshold with none of those left evicts unchecked entries. ARI entries, RBE CAS blobs and entries whose file is gone are not checked; eviction takes them as it does without `gc-keepalive`.
@@ -631,10 +648,15 @@ What the undo does:
 
 ## Operator rules
 
-* Raise `--grace` only with care. The collector keeps a server row for the largest grace of any earlier condemn or delete cycle plus an hour, and a delete cycle with a larger grace needs rows from further back, which earlier cycles may have removed. After raising `--grace`, run condemn cycles instead of delete cycles until the increase has passed since the last cycle with the old grace. Lowering it needs no wait.
+* Raise `--grace` only with care. The collector keeps a server row for at least a day and for the largest grace of any earlier condemn or delete cycle plus 10 hours (see [A cycle](#a-cycle)), and a delete cycle with a larger grace needs rows from further back, which earlier cycles may have removed. After raising `--grace`, run condemn cycles instead of delete cycles until the increase has passed since the last cycle with the old grace. Lowering it needs no wait.
 * A server of an older version of the GC rules refuses the deletes of every cycle whose grace it may have run in, and the completion of every such list (see [Upgrades](#upgrades)). A server that writes no heartbeat row is seen only by the host count.
 * A map row is deleted only when every end that has an `abfsgc` row is of a type `--delete-types` allows.
-* Widen `--delete-types` from the top of the graph down: commits, `project-status` and build objects first, then trees and deep trees, then blobs. Blobs, trees and eval objects need every live mount on `gc-keepalive` with a cacheman that checks local writes.
+* Widen `--delete-types` from the top of the graph down, so that each stage deletes what the stage before set free. Every type a stage lists stays in the later stages:
+  1. `commit`, `tag`, `symref`, `project-status`, `pack-files`, `build-info`, `build-request`, `build-result`, `build-start`, `mount-details`, `unmount-details`, `ws-snapshot`, `index-snap-object`, `lfs-request`, `lfs-result`, `deeptree-request`, `digestmap-request`, `digestmap`;
+  2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`;
+  3. then also `blob`, which is every type, as without the flag.
+
+  `blob`, `tree`, `eval-request` and `eval-response` need every live mount on `gc-keepalive` with a cacheman that checks local writes (see [Client caches](#client-caches)).
 * Keep `--grace` at least `72h`, twice the touch interval of the servers, 36 hours. The hold of a list is then `--grace` plus 16 hours at the defaults (see [The hold](#the-hold)). The collector reads the touch interval and the cache TTL of each server from its heartbeat row; the dry run warns when they break the rules, and condemn and delete cycles refuse.
 * Deletes come a hold after each list, whatever the schedule of the cycles (see [The hold](#the-hold)).
 

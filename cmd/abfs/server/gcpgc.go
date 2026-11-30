@@ -223,12 +223,12 @@ stop in time for the cycle to condemn and complete its list before the deadline,
 next cycle continues them.
 Needs the resources of 'abfs server gcp init --gc'.
 
-Exit status: 0 when nothing was refused, stopped or skipped; 1 when the cycle failed; 3
-when it refused to condemn; 4 when it refused to delete; 5 when a worker error stopped its
+Exit status: 0 when nothing was refused, stopped or skipped; 1 when the cycle failed; 2
+when a flag did not parse; 3 when it refused to condemn; 4 when it refused to delete; 5 when a worker error stopped its
 delete step; 6 when the chunk step deleted no chunks of a delete record past the undo
 window, could not list the records, or left a record without its flag a day past the undo
 window; 7 when the time budget of --deadline ran out before the chunk or delete step
-finished. Of several, the lowest. A dry run exits 0 or 1.`,
+finished. Of several, the lowest. A dry run exits 0, 1 or 2.`,
 	}
 }
 
