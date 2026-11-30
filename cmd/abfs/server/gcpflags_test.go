@@ -50,6 +50,11 @@ func TestGCPFlags_GCHooks(t *testing.T) {
 	fl := pflag.NewFlagSet("abfs-server", pflag.ContinueOnError)
 	cmd.RegisterFlags(fl)
 	require.ErrorContains(t, fl.Parse([]string{"--gc-heartbeat-interval=1m"}), "unknown flag: --gc-heartbeat-interval")
+	// The cache TTL and touch interval are for tests and trials and not in the help.
+	for _, name := range []string{"cache-ttl", "gc-touch-interval"} {
+		require.True(t, fl.Lookup(name).Hidden, name)
+		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
+	}
 }
 
 func TestGCPInitFlags_GC(t *testing.T) {
@@ -143,9 +148,12 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 	require.Zero(t, c.opts.StartDelay)
 	require.Zero(t, c.deadline)
 	require.True(t, c.opts.Deadline.IsZero())
-	// The pause before the delete step is for tests and not in the help.
-	require.True(t, fl.Lookup("delete-start-delay").Hidden)
-	require.NotContains(t, fl.FlagUsages(), "delete-start-delay")
+	// The pause before the delete step and the timing settings are for tests
+	// and trials and not in the help.
+	for _, name := range []string{"delete-start-delay", "mount-idle", "snapshot-retention", "longest-push"} {
+		require.True(t, fl.Lookup(name).Hidden, name)
+		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
+	}
 }
 
 // The server and every GC command take --gcp-client-metrics, off by default.

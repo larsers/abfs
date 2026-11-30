@@ -199,7 +199,7 @@ deletes nothing, and servers with --gc clear the marker of any marked object the
 refuses, and writes no marker and no list, unless every check of the cycle passed:
 --expected-replicas distinct server hosts, or at least --min-replicas and at most
 --max-replicas, write a GC heartbeat, with settings that fit the timing rules; --grace
-covers the largest cache TTL of the servers plus --longest-push; no object lacks a gc row;
+covers the largest cache TTL of the servers plus the longest push, 3h; no object lacks a gc row;
 and no pin or root could not be read. An object without a gc row shows that servers ran
 without --gc, so the cycle first deletes every row of AbfsGcLists, and later cycles write each
 marker again with a hold of its own. --explain adds, per key, the root that keeps it.
@@ -245,16 +245,14 @@ func (c *gcpGCRunCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVar(&c.opts.AcceptMountsWithoutKeepAlive, "accept-mounts-without-keepalive", false, "In delete mode, delete blobs, trees and eval objects while live mounts run without gc-keepalive, whose caches may hold the only copy of content they wrote; the check then only warns")
 	fl.DurationVar(&c.deadline, "deadline", 0, fmt.Sprintf("In delete mode, the time from the start of the command by which the run must end, such as the activeDeadlineSeconds of its Kubernetes Job. The chunk and delete steps stop %s before it, plus the time to write the list and the markers, and the next cycle continues them (0 means no limit)", gc.DeadlineReserve))
 	fl.DurationVar(&c.opts.StartDelay, "delete-start-delay", 0, "In delete mode, a pause before the delete step, for tests")
-	if err := fl.MarkHidden("delete-start-delay"); err != nil {
-		panic(err)
-	}
 	fl.StringVar(&c.report, "report", "", "Write the JSON report to this file instead of stdout")
 	fl.DurationVar(&c.opts.Grace, "grace", gc.DefaultGrace, "Keep objects written or touched within this time before the snapshot, and what they reach")
 	fl.DurationVar(&c.opts.MountIdle, "mount-idle", gc.DefaultMountIdle, "Count a mount as live, keeping its ref and the commits it was pinned to, while it wrote its mount ref within this time and has no unmount ref; delete mode removes older mount refs. At least 1h, four times the interval at which clients rewrite their mount ref")
-	fl.DurationVar(&c.opts.BuildRetention, "build-retention", gc.DefaultBuildRetention, "Keep what build and unmount refs reach for this time after they were written; delete mode removes older ones. A mount ref with an unmount ref keeps only its mount details, until it goes with that unmount ref or at --mount-idle, whichever comes first")
+	fl.DurationVar(&c.opts.BuildRetention, "build-retention", gc.DefaultBuildRetention, "Keep what build and unmount refs reach for this time after they were written; delete mode removes older ones. A mount ref with an unmount ref keeps only its mount details, until it goes with that unmount ref")
 	fl.DurationVar(&c.opts.SnapshotRetention, "snapshot-retention", gc.DefaultSnapshotRetention, "Keep what the ref of a workspace snapshot reaches, with the commits its mount was pinned to, for this time after the ref was written; delete mode removes older ones")
 	fl.DurationVar(&c.opts.MapRetention, "map-retention", gc.DefaultMapRetention, "Keep eval map results written or used within this time")
 	fl.DurationVar(&c.opts.LongestPush, "longest-push", gc.DefaultLongestPush, "The longest push or build upload, for the check of --grace")
+	markHidden(fl, "delete-start-delay", "mount-idle", "snapshot-retention", "longest-push")
 	fl.StringSliceVar(&c.explain, "explain", nil, "Object keys, separated by commas, whose gc row, reachability, first root, times and condemn marker the report explains")
 }
 
