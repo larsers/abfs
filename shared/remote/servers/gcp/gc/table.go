@@ -65,14 +65,24 @@ func NewEdgeWriter(client *bigtable.Client) *EdgeWriter {
 }
 
 func (w *EdgeWriter) Put(ctx context.Context, key Hash, typ string, obj objects.Object) error {
+	edges, err := ObjectEdges(key, typ, obj)
+	if err != nil {
+		return err
+	}
+	return w.Write(ctx, key, typ, edges)
+}
+
+// ObjectEdges returns the GC edges of the object key, as Edges does, and logs
+// its malformed hashes.
+func ObjectEdges(key Hash, typ string, obj objects.Object) ([]Hash, error) {
 	edges, malformed, err := Edges(typ, obj)
 	if err != nil {
-		return fmt.Errorf("failed to extract the GC edges of %s: %w", key, err)
+		return nil, fmt.Errorf("failed to extract the GC edges of %s: %w", key, err)
 	}
 	if malformed > 0 {
 		log.Printf("Warning: %s object %s has %d malformed hashes, which are not GC edges", typ, key, malformed)
 	}
-	return w.Write(ctx, key, typ, edges)
+	return edges, nil
 }
 
 // Write writes the gc row of the object key of type typ with the given edges.

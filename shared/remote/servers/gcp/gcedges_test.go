@@ -173,3 +173,121 @@ func TestNew_GCOption(t *testing.T) {
 		require.Nil(readGCRow(t, s, key))
 	}
 }
+
+// buildObjects returns a build-start and a build-info that name each of the 12
+// keys once, in the fields that are GC edges but not links.
+func buildObjects(t *testing.T, k []entities.Hash) []binding.Object {
+	t.Helper()
+	start := &binding.BuildStart{Version: binding.CurrentBuildInfoVersion, BuildStartData: binding.BuildStartData{BuildID: "b", MountDetails: k[0].String(), RootBegin: k[1].String()}}
+	info := &binding.BuildInfo{
+		Version:        binding.CurrentBuildInfoVersion,
+		BuildStartData: binding.BuildStartData{BuildID: "b", MountDetails: k[2].String(), RootBegin: k[3].String()},
+		RootEnd:        k[4].String(),
+		NinjaLog:       k[5].String(),
+		WrapLog:        k[6].String(),
+		CmdMapLog:      k[7].String(),
+		MismatchesLog:  k[8].String(),
+		NinjaRunInfo: []binding.NinjaRunInfo{{
+			NinjaStats:  &binding.NinjaStats{Failures: []binding.NinjaFailure{{Req: k[9].String(), Resp: k[10].String()}}},
+			BuildsFiles: map[string]string{"out/build.ninja": k[11].String()},
+		}},
+	}
+	objs := []binding.Object{start, info}
+	for _, o := range objs {
+		require.NoError(t, o.Encode())
+		_, obj, err := objects.Factory.Decode(o.GetHash(), o.GetEncoded())
+		require.NoError(t, err)
+		require.Empty(t, obj.Links())
+	}
+	return objs
+}
+
+// A new build-start or build-info rescues the condemned objects that its GC
+// edges name, though they are not links, as link validation rescues links.
+func TestPutObject_RescuesUnlinkedGCEdges(t *testing.T) {
+	require := require.New(t)
+	s := newGCHooksServer(t, &NewServerOpts{})
+	keys := make([]entities.Hash, 12)
+	for i := range keys {
+		keys[i] = putBlob(t, s, fmt.Sprintf("edge %d", i))
+		condemnObject(t, s, keys[i], 3)
+	}
+	for _, obj := range buildObjects(t, keys) {
+		require.NoError(putRaw(s, obj.GetHash(), obj.GetEncoded()))
+	}
+	for _, k := range keys {
+		require.False(isCondemned(t, s, k), "%s", k)
+		require.True(objectTouched(t, s, k), "%s", k)
+	}
+	require.Equal(int64(len(keys)), rescuesOf(s, pathValidation))
+}
+
+// Absent GC edges that are not links do not fail the upload. Only a server with
+// GC hooks and link validation reads them.
+func TestPutObject_UnlinkedGCEdgesMayBeAbsent(t *testing.T) {
+	keys := make([]entities.Hash, 12)
+	for i := range keys {
+		keys[i] = objects.HashBlobBytes(fmt.Appendf(nil, "absent %d", i))
+	}
+	tests := []struct {
+		name      string
+		gc        bool
+		noLinks   bool
+		wantReads int64
+	}{
+		{"gc", true, false, int64(len(keys))},
+		{"gc without link validation", true, true, 0},
+		{"no gc", false, false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			var s *GCPServer
+			if tt.gc {
+				s = newGCHooksServer(t, &NewServerOpts{})
+			} else {
+				s, _ = createTestServerWithCASDB(t)
+			}
+			s.validateLinks = !tt.noLinks
+			before := s.headersReqCount.Load()
+			for _, obj := range buildObjects(t, keys) {
+				require.NoError(putRaw(s, obj.GetHash(), obj.GetEncoded()))
+				if tt.gc {
+					require.NotEmpty(readGCRow(t, s, obj.GetHash()).Edges)
+				}
+			}
+			require.Equal(tt.wantReads, s.headersReqCount.Load()-before)
+		})
+	}
+}
+
+// A build-info written between the scan and the delete step of a delete cycle
+// names the condemned details of its mount, a GC edge that is not a link. Its
+// validation rescues the details, so the cycle keeps them.
+func TestDeleteGC_BuildInfoDuringTheCycleKeepsItsChild(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	details, pinned := f.mountDetails([]string{"1111111111111111111111111111111111111111"})
+	f.delete(nil)
+	require.Equal([][]byte{marker(1)}, f.markerCells(details))
+	f.age()
+
+	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+	var parent entities.Hash
+	f.checks.hook = func() {
+		// The header cached before the marker has expired.
+		f.s.forget(details)
+		bi := &binding.BuildInfo{Version: binding.CurrentBuildInfoVersion, BuildStartData: binding.BuildStartData{BuildID: "b1", MountDetails: details.String()}}
+		require.NoError(bi.Encode())
+		parent = bi.GetHash()
+		require.NoError(putRaw(f.s, parent, bi.GetEncoded()))
+		f.ref(entities.ABFSMetaProject, "refs/abfs/build/user/u/b1", parent, time.Now())
+	}
+	res := f.deletes(nil)
+	require.Zero(res.Report.Delete.Step.Deleted)
+	require.Equal(int64(1), res.Report.Delete.Step.NotMatched)
+	require.Equal(int64(1), rescuesOf(f.s, pathValidation))
+	f.requirePresent(parent, details, pinned)
+}

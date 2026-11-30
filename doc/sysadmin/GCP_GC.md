@@ -130,7 +130,7 @@ After the removal, `objects` has the families `data` and `meta`, the instance ha
 
 ### Upgrades
 
-* Each server writes the version of the GC rules it follows into its heartbeat row (version 3 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
+* Each server writes the version of the GC rules it follows into its heartbeat row (version 4 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
 * A server change that the delete rule depends on raises the version, so the rule above covers later upgrades too.
 * Use the same or a newer version for the collector than for the servers: an `abfsgc` row with an object type the collector does not know, or of newer edge rules, stops the condemn.
 
@@ -663,6 +663,8 @@ The collector marks an object it plans to delete with the cell `abfsgc:condemned
 1. writes a touch;
 2. clears the marker, but only while the marker still holds the value it read;
 3. answers as for any other object.
+
+The link checks of `PutObject` also read the GC edges of the new object that are not links, such as the mount details, trees and logs that a build-start or build-info names, and rescue a marked one in the same way. They accept such an edge when it is absent, since a client may upload it later or never.
 
 A rescue whose touch fails fails the call and leaves the marker, so that the client's retry rescues it again. A condemn write that is retried or lands late can set the marker again after a clear, and then only the touch keeps the next cycle from finding the object unreachable.
 

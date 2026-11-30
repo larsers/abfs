@@ -48,7 +48,8 @@ type Server struct {
 	CacheTTL      time.Duration
 	// HeartbeatInterval is the time between two heartbeats.
 	HeartbeatInterval time.Duration
-	// LinkValidation also rescues the objects that new objects, refs and maps link.
+	// LinkValidation also rescues the objects that new objects, refs and maps
+	// link, and the other GC edges of new objects.
 	LinkValidation bool
 	// The fields below are commit times set by ReadServers, zero when unset. The
 	// losses are reported, not checked.

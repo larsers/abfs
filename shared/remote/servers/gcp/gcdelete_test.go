@@ -643,7 +643,7 @@ func TestDeleteGC_CycleOrder(t *testing.T) {
 	res, err = f.deleteWith(f.s.casdb.BTClient(), nil)
 	require.ErrorContains(err, "does not complete its list")
 	require.Len(res.Report.Delete.Refused, 2)
-	require.Contains(res.Report.Delete.Refused[0], "server srv-0-old: follows the GC rules of version 2")
+	require.Contains(res.Report.Delete.Refused[0], "server srv-0-old: follows the GC rules of version 3")
 	require.Nil(res.Report.Delete.Step)
 	f.requirePresent(other, newer)
 
