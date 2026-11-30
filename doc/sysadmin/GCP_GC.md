@@ -13,8 +13,8 @@ Garbage collection is off by default. Three parts take part when it is on:
 **Roots.** The collector keeps everything that a root reaches:
 
 * every ref of every project, such as branches, tags and `HEAD`;
-* the refs that clients write in the project `abfs-meta`: mount refs written within 14 days and workspace refs, snapshot refs for 30 days after their last write, and build and unmount refs within their retention; the mount refs of live mounts, workspace refs and snapshot refs also keep the commits that the pinned manifest of their mount names. The mount ref of a mount that `abfs unmount` ended keeps only its mount details, until it goes with its unmount ref after `--build-retention` or 14 days after its last write, whichever comes first;
-* map rows, such as cached build results, within their retention;
+* the refs that clients write in the project `abfs-meta`: mount refs written within 14 days and workspace refs, snapshot refs for 30 days after their last write, and build and unmount refs within `--retention` (default `720h`); the mount refs of live mounts, workspace refs and snapshot refs also keep the commits that the pinned manifest of their mount names. The mount ref of a mount that `abfs unmount` ended keeps only its mount details, until it goes with its unmount ref after `--retention` or 14 days after its last write, whichever comes first;
+* map rows, such as cached build results, within their retention: eval map rows for `--retention` after their last use;
 * every object written or used within the grace period (`--grace`, default `72h`).
 
 **Mark.** Each server writes, for every object it stores, a row in the Bigtable table `abfsgc` with the objects it links (its GC edges). The collector reads every ref at one snapshot time, scans the `abfsgc` table and marks in memory everything the roots reach. What stays unmarked is unreachable. It reads no object content.
@@ -240,10 +240,10 @@ abfs server gcp gc run --dry-run --project <project> --instance <spanner-instanc
 | Source | every ref outside the classes below, such as branches, tags and `HEAD`; `abfs/project-status`, `abfs/pushed-packs`, `config` and `acl` are counted separately | while the ref exists |
 | Workspaces | `refs/abfs/ws/...` of the project `abfs-meta`, and the revisions of the pinned manifest of the mount each snapshot was taken from | while the ref exists |
 | Snapshots | `refs/abfs/snapshot/...` of `abfs-meta` (see [Snapshot refs](#snapshot-refs)), and the revisions of the pinned manifest of the mount each snapshot was taken from | 30 days since the ref was written |
-| Mounts | `refs/abfs/mount/...` of `abfs-meta`, and for live mounts the revisions of their pinned manifests (see [Mounts and unmounts](#mounts-and-unmounts)) | while the client rewrote the ref within 14 days; the ref of an ended mount, which keeps only its mount details, until it goes with its unmount ref after `--build-retention` or 14 days after its last write, whichever comes first |
-| Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--build-retention` since the ref was written |
-| Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--build-retention` (default `720h`) since the ref was written |
-| Eval map rows | the request and the result | `--map-retention` (default `720h`) since the row was written or used |
+| Mounts | `refs/abfs/mount/...` of `abfs-meta`, and for live mounts the revisions of their pinned manifests (see [Mounts and unmounts](#mounts-and-unmounts)) | while the client rewrote the ref within 14 days; the ref of an ended mount, which keeps only its mount details, until it goes with its unmount ref after `--retention` or 14 days after its last write, whichever comes first |
+| Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--retention` since the ref was written |
+| Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--retention` (default `720h`) since the ref was written |
+| Eval map rows | the request and the result | `--retention` since the row was written or used |
 | Deep tree and digest map rows | the request and the result | while the tree of the request is reachable |
 | LFS map rows | the request and the result | always |
 | Recent objects | objects whose `abfsgc` row was written or touched within `--grace` (default `72h`) before the snapshot | `--grace` |
@@ -256,7 +256,7 @@ Map rows with request types not listed are kept. A ref past its retention is no 
 A mount writes the ref `refs/abfs/mount/<prefix>/<start>` when it starts, where `<prefix>` is its `--ref-prefix` (default `user/<user>`) and `<start>` its start time in nanoseconds. `abfs unmount` writes `refs/abfs/unmount/<prefix>/<start>` after it stopped the processes that used the mount point, the mount daemon among them, unmounted it and, with `--rm`, removed the workspace. It sees and stops only the processes of the user who runs it: a copy of the mount in another mount namespace that processes of another user use, such as a container running as root with a bind mount of the workspace, does not keep the unmount from succeeding and outlives it (see [Limits of the garbage collector](#limits-of-the-garbage-collector)). A failed or refused unmount writes none, nor does an unmount that cannot read the mount details at the mount point or runs with `--no-mount-details`.
 
 * A mount ref without an unmount ref of the same name in the same project is a live mount: the revisions of its pinned manifest are roots, the [client cache checks](#client-caches) count it, and it stays live while the client rewrote the ref within 14 days. A mount that ended without `abfs unmount`, such as a crashed client, a killed daemon or a deleted pod, stays live that long.
-* A mount ref with such an unmount ref is an ended mount. It stays a root of its mount details, but its revisions are no roots and it counts in none of the `live_mounts` fields, so it refuses no deletes in the [client cache checks](#client-caches). The report counts these refs in `refs.mount.ended`. Delete mode removes the mount ref together with its unmount ref once that ref is past `--build-retention`, or when the mount ref was not written for 14 days, whichever comes first.
+* A mount ref with such an unmount ref is an ended mount. It stays a root of its mount details, but its revisions are no roots and it counts in none of the `live_mounts` fields, so it refuses no deletes in the [client cache checks](#client-caches). The report counts these refs in `refs.mount.ended`. Delete mode removes the mount ref together with its unmount ref once that ref is past `--retention`, or when the mount ref was not written for 14 days, whichever comes first.
 * A workspace keeps the revisions of its mount through its workspace ref, not through the mount ref, so ending the mount does not affect it. A later mount of the same workspace or revision writes its own mount ref.
 
 ### Report
@@ -425,7 +425,7 @@ Only `--delete` takes `--delete-types`, `--accept-mounts-without-keepalive` and 
 | `--delete-types` | every type | Object types, separated by commas, that the cycle may delete. Others are kept, with every object they link |
 | `--accept-mounts-without-keepalive` | off | Delete blobs, trees and eval objects while live mounts run without `gc-keepalive`; the check then only warns (see [Client caches](#client-caches)) |
 | `--deadline` | no limit | The time from the start of the command by which the run must end, such as the `activeDeadlineSeconds` of its Kubernetes Job; longer than 10 minutes. See [Time budget](#time-budget) |
-| `--build-retention` | `720h` | As in the dry run; delete mode removes the refs past it |
+| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start and unmount refs and the eval map rows past it |
 | `--gcp-client-metrics` | off | Export the client library metrics to Cloud Monitoring |
 
 These are fixed: the delete step deletes at most 2,000 objects per second, with 32 conditional deletes in flight over the 16 key ranges; the chunk step deletes at most 500 chunks per second, and only those of records at least 7 days old, far longer than the 10 minute lifetime of signed chunk URLs, and repeats the `abfsgc` row deletes of a record from 15 minutes after it; one attempt of a Bigtable write has a deadline of 30 seconds, a list object that plus its size at 8 MiB/s.
@@ -501,9 +501,9 @@ Cacheman reports its checks in `remote_checks` of its stats. `skipped` counts th
 
 ### Map rows
 
-Before the objects, the step deletes the map rows that name a candidate, and the eval rows past `--map-retention` whose request stays live and whose result stays live or has no `abfsgc` row.
+Before the objects, the step deletes the map rows that name a candidate, and the eval rows past `--retention` whose request stays live and whose result stays live or has no `abfsgc` row.
 
-* Each delete is conditional: a row written or used since the start of the grace (for an expired eval row, since the start of the map retention) stays, and a row that stays keeps both its candidate ends.
+* Each delete is conditional: a row written or used since the start of the grace (for an expired eval row, since `--retention` before the snapshot) stays, and a row that stays keeps both its candidate ends.
 * A row goes only when both its ends are of types `--delete-types` allows; an end without an `abfsgc` row counts as allowed. Otherwise the row stays and keeps its candidate ends, so a cycle limited to some types drops no cached result of the others.
 * Readers that miss a deleted eval row compute the result again.
 
@@ -541,7 +541,7 @@ Each delete cycle that passes the condemn checks removes the refs that were past
 | Class | Removed when not written within |
 | --- | --- |
 | mount refs | 14 days; the ref of an ended mount also goes with its unmount ref, and is removed before it |
-| build, build-start and unmount refs | `--build-retention` |
+| build, build-start and unmount refs | `--retention` |
 | snapshot refs | 30 days |
 
 * It first writes them to `abfsgc/refs/<state>/<cycle>` in the bucket, as JSON with the project ID, host, project, ref, update time and target of each.
@@ -704,7 +704,7 @@ Touches wait in a buffer of 100,000, and four workers write them in batches of u
 * Map row touches never wait either, and are queued only while the buffer is less than half full, so they take at most about half of it and leave the rest to object touches. The next use of a row whose touch was dropped writes its touch.
 * A touch is written or counted as lost within 251 seconds of the use. A touch whose write starts later, because the process was frozen or starved, is written and also counted as failed.
 
-Every dropped or failed touch of an object is recorded in the server's heartbeat row and counted in the metrics; it refuses no delete. Touches decide only what a condemn marks: an object whose touch was lost can be marked while it is still used, and its next read rescues it. Map row touches are counted and recorded apart: a map row touch keeps an eval map row, and through it the outputs of its result, within `--map-retention`.
+Every dropped or failed touch of an object is recorded in the server's heartbeat row and counted in the metrics; it refuses no delete. Touches decide only what a condemn marks: an object whose touch was lost can be marked while it is still used, and its next read rescues it. Map row touches are counted and recorded apart: a map row touch keeps an eval map row, and through it the outputs of its result, within `--retention`.
 
 ### Cache TTL and write bound
 
@@ -798,13 +798,13 @@ Clients:
 * A cache whose eviction finds no other entry left evicts parked entries, oldest park first, down to 80 % of its threshold, including content a mount has not named yet; cacheman counts them in `remote_checks.evicted_parked`.
 * An entry a start finds missing after its park ended, and not used since, goes to the young end of the eviction order instead of a new park. When it is content a mount wrote that cacheman never indexed, the cache can still evict it if it turns over entirely before the mount's next keep-alive pass names it.
 * A local write the server lacks that cacheman cannot push, because it is over the offline threshold or marked not to be pushed, or because cacheman is remote read-only, is not parked: it keeps its check marker and stays out of eviction for good, and each start asks the server about it again.
-* After a server lost a map row touch, the outputs of a map result that a build applied up to 8 hours after a server returned it are kept by the hold until the next keep-alive pass names them, for a pass that reaches them up to the longest touch interval of the live mounts, a tenth and an hour after the answer. A longer keep-alive outage, such as a stopped cacheman or a server that cannot be reached, can lose them. Without a lost map row touch, the eval map row keeps them for `--map-retention`.
+* After a server lost a map row touch, the outputs of a map result that a build applied up to 8 hours after a server returned it are kept by the hold until the next keep-alive pass names them, for a pass that reaches them up to the longest touch interval of the live mounts, a tenth and an hour after the answer. A longer keep-alive outage, such as a stopped cacheman or a server that cannot be reached, can lose them. Without a lost map row touch, the eval map row keeps them for `--retention`.
 * Cacheman keeps map results for 8 hours for every mount it serves, and its start pass confirms entries before mounts connect, so a mount that starts after the snapshot of a delete cycle can apply a result while its touch interval does not count in that cycle's hold. The next cycle counts it; at the defaults any touch interval within the keep-alive limit fits the 53 hours by which the 88 hour hold exceeds what it needs.
 
 Builds and records:
 
-* `abfs rerun`, `abfs file-access` and `abfs export` on a build whose eval map rows are older than `--map-retention` fail on the missing eval responses, even while the build itself is kept by `--build-retention`.
-* A map row touch that a server dropped or failed to write leaves the row's last use earlier, so an eval map row in use can expire earlier than `--map-retention` after its last use. A build then runs the step again.
+* `abfs rerun`, `abfs file-access` and `abfs export` read eval responses that only their eval map rows keep. A response goes at the earliest a [hold](#the-hold) after its map row passed `--retention`, 88 hours at the defaults, and the last recorded use of a map row can be up to 44 hours before a build applied its result: a server records a use of a map row at most once per touch interval of 36 hours, and cacheman reuses map results for 8 hours without asking a server. So at the defaults the responses of a build outlast its build ref, unless a server lost the touch of the last use of a map row or the build ended more than about 44 hours after it applied the result; these commands can then fail on a missing eval response near the end of the build's `--retention`.
+* A map row touch that a server dropped or failed to write leaves the row's last use earlier, so an eval map row in use can expire earlier than `--retention` after its last use. A build then runs the step again.
 
 Leaks, left for a later orphan sweep:
 

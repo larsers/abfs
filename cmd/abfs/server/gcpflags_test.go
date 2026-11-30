@@ -90,6 +90,7 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--dry-run", "--grace=90m", "--longest-push=20m"}, ""},
 		{[]string{"--dry-run", "--mount-idle=30m"}, "mount idle time 30m0s is shorter than 1h0m0s"},
 		{[]string{"--dry-run", "--mount-idle=1h"}, ""},
+		{[]string{"--dry-run", "--retention=0"}, "invalid retention 0s: it must be positive"},
 		// An autoscaled fleet gives a range instead of the exact count.
 		{[]string{"--condemn", "--min-replicas=2"}, ""},
 		{[]string{"--condemn", "--min-replicas=2", "--max-replicas=11"}, ""},
@@ -145,6 +146,7 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 	require.Equal(t, 5*time.Minute, c.opts.LeaseDuration)
 	require.Equal(t, 30*time.Second, c.opts.WriteDeadline)
 	require.True(t, c.opts.Consistency)
+	require.Equal(t, 720*time.Hour, c.opts.Retention)
 	require.Zero(t, c.opts.StartDelay)
 	require.Zero(t, c.deadline)
 	require.True(t, c.opts.Deadline.IsZero())

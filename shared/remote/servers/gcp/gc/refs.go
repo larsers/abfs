@@ -226,7 +226,7 @@ func (o *DryRunOpts) refRetention(c RefClass, updated, snapshot time.Time) bool 
 	case RefBuild, RefBuildStart, RefUnmount:
 		// An unmount ref keeps the mount details it links, so no ref names a
 		// missing object.
-		return !updated.After(snapshot.Add(-o.BuildRetention))
+		return !updated.After(snapshot.Add(-o.Retention))
 	case RefSnapshot:
 		return !updated.After(snapshot.Add(-o.SnapshotRetention))
 	}

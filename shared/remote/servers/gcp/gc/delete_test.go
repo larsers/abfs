@@ -127,7 +127,7 @@ func (f *stepFixture) mark(allows func(string) bool) *Result {
 		allows = func(string) bool { return true }
 	}
 	eligible, lists := f.eligible(res)
-	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), allows)
+	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), allows)
 	return res
 }
 
@@ -283,7 +283,7 @@ func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	}
 	eligible, lists := f.eligible(res)
 	plan := func(allows func(string) bool) *deletePlan {
-		return planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), allows)
+		return planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), allows)
 	}
 	rows := func(p *deletePlan) []string {
 		var keys []string
@@ -336,7 +336,7 @@ func TestPlanDeletes_ByMarker(t *testing.T) {
 		4: {Cycle: 4},
 	}}
 	eligible, lists := holds.eligible(res.markers, res.unreachable, f.now, 0, &o)
-	p := planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), func(string) bool { return true })
+	p := planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
 	require.Equal(int64(2), p.report.Candidates)
 	require.Equal(int64(1), p.report.Held)
 	require.Equal(int64(2), p.report.Unrecorded)
@@ -355,7 +355,7 @@ func TestPlanDeletes_ByMarker(t *testing.T) {
 	unread := &listHolds{err: errors.New("unavailable")}
 	eligible, lists = unread.eligible(res.markers, res.unreachable, f.now, 0, &o)
 	require.Empty(lists)
-	p = planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), func(string) bool { return true })
+	p = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
 	require.Zero(p.report.Candidates)
 	require.True(unread.recorded(markerValue(6)))
 }

@@ -325,7 +325,7 @@ func (d *deleter) deleteStep(ctx context.Context, lease *Lease, res *Result) (bi
 	}
 	s.deleteGCRow = conditionalDelete(newerCellPredicate(EdgesFamily, LinksColumn, s.header.gcRowsAfter), false)
 	s.deleteMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.Grace)), false)
-	s.deleteExpiredMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.MapRetention)), false)
+	s.deleteExpiredMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.Retention)), false)
 
 	s.runMapLevel(ctx)
 	for l := 1; l < len(p.levels) && !s.stopped(); l++ {
