@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Overlay on seed-values.yaml: the garbage collector's CronJob in delete mode, with the
-# alerts of seed-values.yaml.
+# alerts of seed-values.yaml and the retention set.
 # expect: name: abfs-gc-collector
 # expect: timeZone: Etc/UTC
 # expect: concurrencyPolicy: Forbid
@@ -30,6 +30,7 @@
 # expect: - --bt-app-profile=abfs-gc
 # expect: - --min-replicas=2
 # expect: - --delete-types=commit,tag
+# expect: - --retention=360h
 # expect: value: abfs-gc
 # expect: - alert: AbfsGcCycleNotClean
 # expect: - alert: AbfsGcNoCleanCycle
@@ -41,3 +42,4 @@ gcCollector:
   enabled: true
   mode: delete
   deleteTypes: [commit, tag]
+  retention: 360h

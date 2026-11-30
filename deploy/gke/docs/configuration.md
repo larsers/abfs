@@ -78,10 +78,10 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.healthProbeInterval` | `10s` | `--health-probe-interval` of the backend probe |
 | `server.shutdownTimeout` | `25s` | `--shutdown-timeout` |
 | `server.logSampleRate` | `0.01` | `--log-sample-rate` |
-| `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which neither backend mode creates by default: `components/gc` with `backend-new`, then `init --gc` ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). |
+| `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which neither backend mode creates by default: `components/gc` with `backend-new`, then `init --gc` ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). Also sets the clients' `gc-keepalive`, `true` or `false`, in `config:clients/configs` and in the local config that cacheman writes on each CI node, which the mounts there read before cacheman has the remote config and which wins over it. cacheman updates `OnDelete`, so a change reaches a node with a new cacheman pod ([runbook](runbook.md#turn-it-on)). A release with `server.enabled: false` writes `gc-keepalive` nowhere: its CI nodes take it from the client config of the server release, which cacheman reads after it starts. A mount that starts on a new node before then runs without keep-alive until it ends, and delete cycles refuse while it counts as live (exit 4). Check a node with `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config \| grep '^gc-keepalive:'`, which prints `gc-keepalive: true` once cacheman has the client config. |
 | `server.linksContent.enabled` | `false` | `--links-content`: objects above the threshold go to the clients as signed Cloud Storage URLs, outside the Gateway. Needs the KCC component `links-content` ([sizing](sizing.md#gateway)). |
 | `server.linksContent.thresholdBytes` | `1048576` | `--links-content-threshold`; the render fails below 1 with links on |
-| `server.extraArgs` | `[]` | More server flags |
+| `server.extraArgs` | `[]` | More server flags. `--gc` fails the render; set `server.gc.enabled`, which also sets the clients' `gc-keepalive`. |
 | `server.preStopSleepSeconds` | `120` | Time the pod keeps serving after its endpoint is removed, at least `gateway.drainingTimeoutSec` plus about 60 s |
 | `server.terminationGracePeriodSeconds` | `240` | preStop (120 s) + the longest stop after SIGTERM (105 s: `server.drainDelay`, `server.shutdownTimeout`, with `server.gc.enabled` up to 20 s of GC touches and 30 s of heartbeat delete, 15 s of telemetry flush) + 15 s margin. Raise it with any of these. |
 | `server.minReadySeconds` | `60` | |
@@ -99,14 +99,14 @@ The server listens on 50051 (gRPC, plaintext h2c) and serves HTTP debug endpoint
 | `gcCollector.mode` | `dry-run` | `dry-run`, `condemn` or `delete`. Condemn and delete pass `--min-replicas` = `server.replicas.min` - 1 and need `server.replicas.min` >= 2 and `pdb.enabled`. |
 | `gcCollector.schedule` | `"0 2 * * *"` | UTC (`timeZone: Etc/UTC`), at a low-write hour. The alerts assume one cycle a day. |
 | `gcCollector.suspend` | `false` | `true` for `gc undo` and `gc backfill`; then wait for or delete the active Job |
-| `gcCollector.bigtableAppProfile` | `abfs-gc` | `--bt-app-profile`; must equal the profile of `components/gc`. Required. |
-| `gcCollector.deleteTypes` | `[]` | `--delete-types`, delete mode only, where it is required. Widen from the top of the graph down. |
+| `gcCollector.deleteTypes` | `[]` | `--delete-types`, delete mode only, where it is required. Widen from the top of the graph down, each step after clean cycles, in the three stages that `GCP_GC.md` "Operator rules" lists by type name: the commit, build and other metadata types, then add the tree, eval and patch types, then `blob`. With `blob`, `tree`, `eval-request` or `eval-response`, a cycle refuses its deletes while a live mount runs without `gc-keepalive` (exit 4). The schema accepts only the type names the collector knows. |
 | `gcCollector.memoryLimit` | `24Gi` | Memory request and limit; `GOMEMLIMIT` is 90 % of it. At least 1.4 x (`keys_bytes` + `edges_bytes` + `map_rows_bytes`) of the report; 24Gi covers about 10^8 objects. |
 | `gcCollector.cpuRequest` | `4` | No CPU limit; `GOMAXPROCS` follows it |
-| `gcCollector.deadlineSeconds` | `14400` | `activeDeadlineSeconds` of each Job, at least 3600 |
+| `gcCollector.deadlineSeconds` | `14400` | `activeDeadlineSeconds` of each Job, at least 3600. In delete mode also `--deadline`: the chunk and delete steps stop in time for the cycle to write its condemn list, the next cycle continues them, and the cycle exits 7 (`delete_out_of_time`, not clean) |
+| `gcCollector.retention` | `""` | `--retention`, a Go duration in `m` or `h`; empty passes no flag, so the binary default of `720h` applies. How long build, build-start and unmount refs, and what they reach, stay after they were written, and eval map rows after they were written or used. A lower value frees Bigtable storage sooner (`AbfsBigtableStorageHigh` under [`alerts.enabled`](#otel-pdb-networkpolicy-alerts-tests)). |
 | `gcCollector.computeClass`, `.nodeSelector`, `.tolerations` | `abfs-server`, `{}`, `[]` | Placement, as for `bootstrap.computeClass` |
 | alerts | | With `alerts.enabled` (needs `otel.enabled`), a `Rules` object `abfs-gc-collector`: `AbfsGcCycleNotClean` (a cycle that was not clean ended after the last clean one) and `AbfsGcNoCleanCycle` (no clean cycle within a day plus the starting deadline of 2 hours, `deadlineSeconds` rounded up to hours and an hour: 31 hours with the defaults), both on `abfs_gc_cycle_end_timestamp_seconds{mode,result}`. |
-| fixed | | `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 7200`, `backoffLimit: 0`, 7 successful and 7 failed Jobs kept, `terminationGracePeriodSeconds: 90`, `safe-to-evict: "false"` |
+| fixed | | `--bt-app-profile=abfs-gc`, the app profile of `components/gc`; `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 7200`, `backoffLimit: 0`, 7 successful and 7 failed Jobs kept, `terminationGracePeriodSeconds: 90`, `safe-to-evict: "false"` |
 
 ## gateway
 
@@ -168,10 +168,10 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 
 | Value | Default | Meaning |
 | --- | --- | --- |
-| `bootstrap.enabled` | `true` | Post-install and post-upgrade hook Job that writes `config:git-pusher/default` and `config:clients/configs` and reads them back |
+| `bootstrap.enabled` | `true` | Post-install, post-upgrade and post-rollback hook Job that writes `config:git-pusher/default` (with `pusher.enabled`) and `config:clients/configs` (with `server.enabled`) and reads them back. It replaces each file whole, and only the server release knows `server.gc.enabled`, so a release without the server writes no client config. |
 | `bootstrap.deadlineSeconds` | `1500` | `activeDeadlineSeconds`; keep it below the Helm `--timeout` |
 | `bootstrap.backoffLimit` | `3` | |
-| `bootstrap.clientConfig` | `sync.auto-setup: true`, `force-workspaces: true`, `git-prefetching: false`, `ignore-soong-env-avail: true` | Central client config. Never put `disable-tls`, `root-ca-file` or `partial-clone` here. The chart adds `manifest-server`, `manifest-scheme` and `manifest-project-name` from `pusher.pool.manifest`; the same keys set here win. |
+| `bootstrap.clientConfig` | `sync.auto-setup: true`, `force-workspaces: true`, `git-prefetching: false`, `ignore-soong-env-avail: true` | Central client config, written by a release with `server.enabled`. Never put `disable-tls`, `root-ca-file` or `partial-clone` here. The chart adds `manifest-server`, `manifest-scheme` and `manifest-project-name` from `pusher.pool.manifest`; the same keys set here win. It also adds `gc-keepalive` from [`server.gc.enabled`](#server); the render fails when `gc-keepalive` is set here to a value other than `null`. |
 | `bootstrap.repoSetup.enabled` | `true` | Seed the patched `repo` tool (`refs/heads/stable-abfs` of `gerrit.googlesource.com/git-repo`) when the store has none. Needs egress to `gerrit.googlesource.com` ([install](install.md#check-the-patched-repo-tool)). |
 | `bootstrap.computeClass` | `abfs-server` | ComputeClass of the Job's node. Needs `server.enabled`. Empty: placement only from the two values below, on a node that can pull the images. |
 | `bootstrap.nodeSelector`, `.tolerations` | `{}`, `[]` | Further placement of the Job |
@@ -202,7 +202,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `ci.capacityBuffer.initTime`, `.refresh` | `5m`, `24h` | Annotations `buffer.gke.io/standby-capacity-init-time` and `-refresh-frequency`; `refresh` at most `120h` |
 | `ci.exampleJob.enabled` | `false` | Render the example build Job ([ci-job.md](ci-job.md)) |
 | `ci.exampleJob.image` | `""` | Build image of the CI system |
-| `ci.exampleJob.branch`, `.target`, `.command` | `main`, `aosp_cf_x86_64_phone-trunk_staging-userdebug`, envsetup, lunch and `m` | Runs in bash in the mounted tree after `set +u`, with `-e` and `pipefail` on ([Example Job](ci-job.md#example-job)) |
+| `ci.exampleJob.branch`, `.target`, `.command` | `main`, `aosp_cf_x86_64_phone-trunk_staging-userdebug`, envsetup, lunch and `m` | Runs in bash in the mounted tree after `set +u`, with `-e` and `pipefail` on, in the background so a SIGTERM unmounts at once ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). The render fails when `command` has no line that is neither blank nor a comment. |
 | `ci.exampleJob.deadlineSeconds` | `43200` | `activeDeadlineSeconds` of the example Job, retries included: 12 hours ([example Job](ci-job.md#example-job)) |
 | `ci.exampleJob.resources` | 28 CPU, 80Gi request and limit | One pod per 32-vCPU, 128 GB node of the class floor ([sizing](ci-job.md#sizing)). The chart adds the `ephemeral-storage` request `ci.buildDisk`. |
 
@@ -219,7 +219,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.ci.machineTypes` | `[]` | Exact machine types in place of `families` (then `minCores` and `minMemoryGb` do not apply). Required with `ci.capacityBuffer`: types of at most 208 GB. No Local SSD (`-lssd`) types: the render fails. |
 | `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `120` | Node floor; 120 GB keeps highcpu shapes out |
 | `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
-| `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. |
+| `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. The Spot rules set `kubeletConfig.shutdownGracePeriodSeconds: 120` (GKE 1.36.0-gke.3204000 or later), so pods get 105 s at preemption: build pods unmount, and cacheman's preStop hook keeps cacheman serving them for up to 90 s ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). New CI node pools only. |
 | `computeClasses.ci.consolidationDelayMinutes` | `30` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
 | `computeClasses.ci.consolidationThreshold` | `""` | Empty keeps the GKE default |
 | `computeClasses.ci.activeMigration` | `false` | Moving a fallback node to the preferred family costs its warm cache |
@@ -247,9 +247,9 @@ Rule order of the CI class: the `nodepools` rule, then the primary zone (Spot ru
 | `networkPolicy.enabled` | `true` | Server ingress only from the proxy-only subnet, the health check ranges, the bootstrap Job and the test pod. Inert without Dataplane V2. |
 | `networkPolicy.proxyOnlySubnetCidr` | `""` (required when enabled) | |
 | `networkPolicy.healthCheckCidrs` | `[35.191.0.0/16]` | |
-| `alerts.enabled` | `false` | Managed Service for Prometheus rules: a `Rules` object for the pusher pool, a `Rules` object `abfs-gc-collector` with `gcCollector.enabled` ([gcCollector](#gccollector)), and a `GlobalRules` object `<release>-gke-metrics` with `AbfsNodeDiskHigh` (a boot disk over 85 % for 5 minutes, any node of the cluster), `AbfsCachemanRestarted` (a cacheman container restarted in the last 15 minutes), and `AbfsPusherRestarted` (a pusher container, `git-pusher` or `git-pusher-seed`, restarted in the last 15 minutes). `kubectl get node <node> -L cloud.google.com/compute-class` shows the class of a node that fires. |
+| `alerts.enabled` | `false` | Managed Service for Prometheus rules: a `Rules` object for the pusher pool, a `Rules` object `abfs-gc-collector` with `gcCollector.enabled` ([gcCollector](#gccollector)), and a `GlobalRules` object `<release>-gke-metrics` with `AbfsNodeDiskHigh` (a boot disk over 85 % for 5 minutes, any node of the cluster), `AbfsCachemanRestarted` (a cacheman container restarted in the last 15 minutes), `AbfsPusherRestarted` (a pusher container, `git-pusher` or `git-pusher-seed`, restarted in the last 15 minutes), and, with `server.enabled`, `AbfsBigtableStorageHigh` (the Bigtable instance `backend.bigtableInstance` over 70 % of the storage its clusters hold at their autoscaling maximum for 15 minutes; Bigtable advises at most 70 % and blocks writes at 100 %; only autoscaled clusters report it). The rule evaluator queries the metrics scope of the cluster's project; when `backend.project` is another project, add it to that metrics scope, or `AbfsBigtableStorageHigh` never fires ([GlobalRules](https://docs.cloud.google.com/stackdriver/docs/managed-prometheus/rules-managed#globalrules)). `kubectl get node <node> -L cloud.google.com/compute-class` shows the class of a node that fires. |
 | `alerts.for` | `30m` | Duration of the pusher pool rules |
-| `alerts.clusterName` | `""` (required with `enabled`) | Name of this GKE cluster; the `GlobalRules` rules filter on it, since they read every cluster in the metrics scope |
+| `alerts.clusterName` | `""` (required with `enabled` and `ci.enabled` or `pusher.enabled`) | Name of this GKE cluster; the GKE rules of the `GlobalRules` object filter on it, since they read every cluster in the metrics scope |
 | `tests.enabled` | `true` | `helm test` pods |
 | `tests.ciTools` | `true` | Also check the tools on a CI node; can create a CI node |
 | `tests.computeClass` | `abfs-server` | ComputeClass of the server health test, as for `bootstrap.computeClass`. The CI tools test always runs on `abfs-ci`. |

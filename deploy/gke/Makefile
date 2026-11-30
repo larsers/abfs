@@ -128,6 +128,45 @@ template:
 	  echo "FAIL: ci.enabled=false still renders AbfsCachemanRestarted" >&2; exit 1; \
 	fi; \
 	echo "OK: AbfsCachemanRestarted matches cacheman in abfs-ci and only renders with ci.enabled"; \
+	r=$$(awk '/^        - alert: AbfsBigtableStorageHigh$$/ { c = 1; print; next } /^        - (alert|record):|^---$$/ { c = 0 } c' <<<"$$ar"); \
+	for w in '            bigtable_googleapis_com:cluster_autoscaling_storage_utilization_at_max{monitored_resource="bigtable_cluster",' \
+	    '            project_id="example-project", instance="abfs-objects"} > 0.7' '          for: 15m'; do \
+	  want "$$r" "$$w" "AbfsBigtableStorageHigh"; \
+	done; \
+	ar=$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set server.enabled=false \
+	  --set bootstrap.computeClass= --set tests.computeClass=); \
+	if ! grep -qF 'alert: AbfsNodeDiskHigh' <<<"$$ar" || grep -qF 'AbfsBigtableStorageHigh' <<<"$$ar"; then \
+	  echo "FAIL: server.enabled=false does not render the other GlobalRules, or still renders AbfsBigtableStorageHigh" >&2; exit 1; \
+	fi; \
+	ar=$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName= --set ci.enabled=false --set pusher.enabled=false); \
+	if ! grep -qF 'alert: AbfsBigtableStorageHigh' <<<"$$ar" || grep -qE 'alert: Abfs(NodeDisk|CachemanRestarted|PusherRestarted)' <<<"$$ar"; then \
+	  echo "FAIL: a server-only release without alerts.clusterName does not render AbfsBigtableStorageHigh alone" >&2; exit 1; \
+	fi; \
+	echo "OK: AbfsBigtableStorageHigh reads storage_utilization_at_max of the bigtable_cluster resources of the instance of backend for 15m, only renders with server.enabled, and renders alone in a server-only release without alerts.clusterName"; \
+	for v in true false; do \
+	  want "$$(show cacheman-daemonset.yaml --set server.gc.enabled=$$v)" "                --kv \"gc-keepalive=$$v\" \\" \
+	    "the cacheman DaemonSet with server.gc.enabled $$v"; \
+	  want "$$(show bootstrap-configmap.yaml --set server.gc.enabled=$$v)" "        gc-keepalive: $$v" \
+	    "the client config with server.gc.enabled $$v"; \
+	done; \
+	echo "OK: the client config and cacheman's local config carry gc-keepalive of server.gc.enabled, true or false"; \
+	co() { show "$$1" --set server.enabled=false --set bootstrap.computeClass= --set tests.computeClass= "$${@:2}"; } ; \
+	for v in true false; do \
+	  if co cacheman-daemonset.yaml --set server.gc.enabled=$$v | grep -qF -- '--kv "gc-keepalive='; then \
+	    echo "FAIL: a release without server.enabled writes gc-keepalive into cacheman's local config" >&2; exit 1; \
+	  fi; \
+	done; \
+	if co bootstrap-configmap.yaml | grep -q '^  clients-configs:' || co bootstrap-job.yaml | grep -qF 'config:clients/configs='; then \
+	  echo "FAIL: a release without server.enabled writes config:clients/configs" >&2; exit 1; \
+	fi; \
+	want "$$(co bootstrap-job.yaml)" '              set -- "config:git-pusher/default=/config/git-pusher-default"' "the bootstrap Job without server.enabled"; \
+	b=$$(show bootstrap-job.yaml); \
+	want "$$b" '              set -- "config:git-pusher/default=/config/git-pusher-default" "config:clients/configs=/config/clients-configs"' "the bootstrap Job"; \
+	want "$$b" '    "helm.sh/hook": post-install,post-upgrade,post-rollback' "the bootstrap Job"; \
+	helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $(CI)/fail-gc-keepalive-overlay.yaml \
+	  --set bootstrap.clientConfig.gc-keepalive=null >/dev/null || \
+	  { echo "FAIL: --set bootstrap.clientConfig.gc-keepalive=null does not clear the value" >&2; exit 1; }; \
+	echo "OK: a release without server.enabled writes no gc-keepalive and no client config, the bootstrap Job also runs after a rollback, and a null gc-keepalive counts as unset"; \
 	v=$$(show cacheman-vpa.yaml); \
 	for w in '    kind: DaemonSet' '    updateMode: "Off"' '        controlledResources: ["memory"]'; do \
 	  want "$$v" "$$w" "the cacheman VerticalPodAutoscaler"; \
@@ -177,6 +216,13 @@ template:
 	t=$$(tiers ci <<<"$$(show computeclasses.yaml)"); \
 	[[ $$t == 'false ["europe-west4-b"];' ]] || { echo "FAIL: without fallback zones the CI class is not on the primary zone only: $$t" >&2; exit 1; }; \
 	echo "OK: the CI and server classes try nodepools, then the primary zone (Spot first), then the fallback zones with locationPolicy ANY; without fallback zones the primary zone only"; \
+	sg() { awk '/^  name: abfs-ci$$/ { c = 1 } /^---$$/ { c = 0 } c && /^    - / { if (r != "") print r; r = "" } \
+	  c && /^      spot:/ { r = $$2 } c && /^          shutdownGracePeriodSeconds:/ { r = r "/" $$2 } END { if (r != "") print r }' | sort -u | tr '\n' ';'; } ; \
+	t=$$(sg <<<"$$cc"); \
+	[[ $$t == 'false;true/120;' ]] || { echo "FAIL: not every Spot rule of the CI class, and no other rule, sets shutdownGracePeriodSeconds 120: $$t" >&2; exit 1; }; \
+	t=$$(sg <<<"$$(show computeclasses.yaml)"); \
+	[[ $$t == 'false;' ]] || { echo "FAIL: without Spot a CI class rule sets shutdownGracePeriodSeconds: $$t" >&2; exit 1; }; \
+	echo "OK: the Spot rules of the CI class, and only they, give pods 120 s at node shutdown"; \
 	for t in cacheman-daemonset.yaml casfs-loader-daemonset.yaml; do \
 	  if show $$t | grep -qF 'buffer.gke.io/standby-capacity-node-suspended'; then \
 	    echo "FAIL: templates/$$t tolerates suspended standby nodes without ci.capacityBuffer" >&2; exit 1; \
@@ -187,10 +233,27 @@ template:
 	echo "OK: cacheman and the casfs loader tolerate suspended standby nodes only with ci.capacityBuffer"; \
 	j=$$(show ci-example-job.yaml --set ci.exampleJob.enabled=true --set ci.exampleJob.image=example.com/android-build:1); \
 	want "$$j" '              set -euo pipefail' "the example Job"; \
-	[[ $$(grep -A2 -xF '              cd "$$WORK/src"' <<<"$$j" | tail -n 2 | tr '\n' '|') == \
-	    '              set +u|              source build/envsetup.sh && lunch "$$TARGET" && m|' ]] || \
-	  { echo "FAIL: the example Job does not run its default command after set +u" >&2; exit 1; }; \
-	echo "OK: the example Job runs the ABFS steps under set -euo pipefail and its command after set +u"; \
+	[[ $$(grep -A5 -xF '              cd "$$WORK/src"' <<<"$$j" | tail -n 5 | tr '\n' '|') == \
+	    '              set +u|              {|                source build/envsetup.sh && lunch "$$TARGET" && m|              } &|              wait $$!|' ]] || \
+	  { echo "FAIL: the example Job does not run its default command in the background after set +u" >&2; exit 1; }; \
+	echo "OK: the example Job runs the ABFS steps under set -euo pipefail and its command in the background after set +u"; \
+	want "$$j" '      terminationGracePeriodSeconds: 90' "the example Job"; \
+	e="              trap '[ -n \"\$${in_exit:-}\" ] || exit 143' TERM|              trap '[ -n \"\$${in_exit:-}\" ] || exit 131' QUIT|"; \
+	e+="              trap 'rc=\$$? in_exit=1; cd /; if [ \"\$$(stat -f -c %t \"\$$WORK/src\" 2>/dev/null)\" = ca5f5000 ]; then abfs -i ci unmount --kill \"\$$WORK/src\" || abfs -i ci unmount --kill \"\$$WORK/src\" || echo \"unmount failed\" >&2; fi; exit \$$rc' EXIT|"; \
+	e+='              set -euo pipefail|              mkdir -p "$$HOME" "$$WORK/src"|'; \
+	e+='              abfs -i ci ready -b "$$BRANCH" --wait --timeout 2h -o "$$WORK/pinned.xml" &|              wait $$!|'; \
+	t=$$(awk '/^        - name: build$$/ { b = 1 } b && /^            - [|]$$/ { b = 0; n = 7; next } n-- > 0' <<<"$$j" | tr '\n' '|'); \
+	[[ $$t == "$$e" ]] || \
+	  { echo "FAIL: the example Job does not start with the TERM, QUIT and EXIT traps, then set, mkdir and ready in the background: $$t" >&2; exit 1; }; \
+	echo "OK: the example Job sets its traps first, ignores signals during the EXIT trap, unmounts a casfs mount with --kill and once more if that fails, keeps the exit status of the build, waits for ready in the background and has 90 s to stop"; \
+	c=$$(show cacheman-daemonset.yaml); \
+	want "$$c" '      terminationGracePeriodSeconds: 105' "the cacheman DaemonSet"; \
+	for w in '            preStop:' '                    end=$$((SECONDS + 90))' \
+	    '                    while [ "$$(cat /sys/module/casfs/refcnt 2>/dev/null || echo 0)" != 0 ] && [ "$$SECONDS" -lt "$$end" ]; do' \
+	    '                      timeout -k 2 "$$left" abfs -i ci cacheman wait -t "$$left" || true'; do \
+	  want "$$c" "$$w" "the cacheman preStop hook"; \
+	done; \
+	echo "OK: cacheman has 105 s to stop, and its preStop hook serves the node's casfs mounts, then pushes its queue, 90 s at most"; \
 	wc=$$(awk '/^        - name: wait-for-cacheman$$/ { c = 1; print; next } c && /^        - name: |^      containers:$$/ { c = 0 } c' <<<"$$j"); \
 	for w in \
 	    '              until [ -x /var/lib/abfs/bin/abfs ] && timeout -k 2 8 /var/lib/abfs/bin/abfs -i ci cacheman ping -t 5s; do' \
@@ -221,13 +284,42 @@ template:
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml); \
 	grep -qxF -- '                - --dry-run' <<<"$$c" || { echo "FAIL: the default collector does not run --dry-run" >&2; exit 1; }; \
 	if grep -qE -- '--(min-replicas|delete-types)' <<<"$$c"; then echo "FAIL: the dry run passes --min-replicas or --delete-types" >&2; exit 1; fi; \
+	if grep -qF -- '--retention' <<<"$$c"; then echo "FAIL: the default collector passes --retention" >&2; exit 1; fi; \
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=condemn); \
 	grep -qxF -- '                - --min-replicas=2' <<<"$$c" || { echo "FAIL: condemn mode lacks --min-replicas=2" >&2; exit 1; }; \
-	if grep -qF -- '--delete-types' <<<"$$c"; then echo "FAIL: condemn mode passes --delete-types" >&2; exit 1; fi; \
+	if grep -qE -- '--(delete-types|deadline)' <<<"$$c"; then echo "FAIL: condemn mode passes --delete-types or --deadline" >&2; exit 1; fi; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set 'gcCollector.deleteTypes={commit}'); \
+	grep -qxF -- '                - --deadline=14400s' <<<"$$c" || { echo "FAIL: delete mode lacks --deadline=14400s" >&2; exit 1; }; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set 'gcCollector.deleteTypes={commit}' \
+	  --set-json gcCollector.deadlineSeconds=1000000); \
+	grep -qxF -- '      activeDeadlineSeconds: 1000000' <<<"$$c" && grep -qxF -- '                - --deadline=1000000s' <<<"$$c" || \
+	  { echo "FAIL: a deadlineSeconds of 1000000 from a values file does not render as an integer" >&2; exit 1; }; \
+	for m in dry-run condemn delete; do \
+	  c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=$$m --set 'gcCollector.deleteTypes={commit}' \
+	    --set gcCollector.retention=360h); \
+	  grep -qxF -- '                - --retention=360h' <<<"$$c" || { echo "FAIL: $$m mode lacks --retention=360h" >&2; exit 1; }; \
+	  if grep -qE -- '--(mount-idle|grace|build-retention|snapshot-retention|map-retention|longest-push|accept-mounts-without-keepalive)' <<<"$$c"; then \
+	    echo "FAIL: $$m mode passes a collector flag the chart does not set" >&2; exit 1; \
+	  fi; \
+	done; \
+	bad() { if gc --set "$$1" >/dev/null 2>$(OUT)/template/fail.err; then echo "FAIL: $$1 rendered, but must fail" >&2; exit 1; fi; \
+	  grep -qF -- "$$2" $(OUT)/template/fail.err || { echo "FAIL: $$1: the error lacks '$$2': $$(cat $(OUT)/template/fail.err)" >&2; exit 1; }; } ; \
+	bad gcCollector.retention=1000000h "at '/gcCollector/retention'"; \
+	bad gcCollector.retention=0h "at '/gcCollector/retention'"; \
+	bad gcCollector.deadlineSeconds=3599 "at '/gcCollector/deadlineSeconds': minimum"; \
+	bad gcCollector.bigtableAppProfile=abfs-gc "additional properties 'bigtableAppProfile' not allowed"; \
+	bad 'gcCollector.deleteTypes={build}' "at '/gcCollector/deleteTypes/0'"; \
+	bad 'server.extraArgs={--gc=true}' 'server.extraArgs "--gc=true": set server.gc.enabled'; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set gcCollector.retention=999999h \
+	  --set 'gcCollector.deleteTypes={commit,tag,project-status,build-start,build-info,build-request,build-result,tree,deeptree,blob}'); \
+	grep -qxF -- '                - --delete-types=commit,tag,project-status,build-start,build-info,build-request,build-result,tree,deeptree,blob' <<<"$$c" && \
+	  grep -qxF -- '                - --retention=999999h' <<<"$$c" || \
+	  { echo "FAIL: the documented delete types or a retention of 999999h do not render" >&2; exit 1; }; \
+	echo "OK: the schema refuses a retention of 7 digits or 0, a deadlineSeconds below 3600, gcCollector.bigtableAppProfile and an unknown delete type; --gc in server.extraArgs fails; the documented delete types render"; \
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set otel.enabled=false --set alerts.enabled=false); \
 	if grep -qE -- 'metrics-provider|OTEL_' <<<"$$c"; then echo "FAIL: the collector exports telemetry with otel.enabled=false" >&2; exit 1; fi; \
 	if gc --set alerts.enabled=false | grep -qF 'alert: AbfsGc'; then echo "FAIL: alerts.enabled=false renders the GC rules" >&2; exit 1; fi; \
-	echo "OK: the collector runs --dry-run by default, condemn adds only --min-replicas, otel.enabled=false drops telemetry, and no GC rules without alerts"
+	echo "OK: the collector runs --dry-run by default with the binary's retention, condemn adds only --min-replicas, delete passes --deadline from deadlineSeconds, both deadlines render as integers, every mode passes gcCollector.retention, otel.enabled=false drops telemetry, and no GC rules without alerts"
 
 # The smoke test values render on the example values, replace its pool, and give the
 # clients the server and project of the manifest host; the host file builds, and its

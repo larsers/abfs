@@ -17,12 +17,23 @@
 {{- $base := printf "%s/base" $ci.hostCacheDir }}
 {{- $bin := printf "%s/bin" $ci.hostCacheDir }}
 {{- $vip := include "abfs.vip" . }}
+{{- /* The local config: the manifest keys, and gc-keepalive with server.enabled. */}}
+{{- $local := fromYaml (include "abfs.clientManifest" .) }}
+{{- with include "abfs.gcKeepalive" . }}
+{{- $_ := set $local "gc-keepalive" . }}
+{{- end }}
 # One cacheman per CI node, cache on the boot disk, shared by every build pod on the node.
 # It runs as ci.uid:ci.gid, unprivileged and without hostPID: it listens on a unix socket
 # and starts no mount. Build pods use the same host path and the tools this pod copies to
 # <hostCacheDir>/bin, so a node's tools always match its cacheman. The cache lives in the
 # hostPath, which kubelet does not count, so its ephemeral-storage request only reserves
 # the disk at scheduling time; there is no limit.
+# config -w writes the local config of the instance ci, which the mounts of build pods read
+# too and which wins over the remote config. With server.enabled it carries gc-keepalive,
+# true with server.gc.enabled and false without, so a mount on a new node gets keep-alive
+# before cacheman has the remote config. config -w keeps the keys of the file already on
+# the node, so the key is always written. Without server.enabled it carries no
+# gc-keepalive: the remote config of the server release decides it.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -48,6 +59,8 @@ spec:
       automountServiceAccountToken: false
       # Preempts build pods on its node, which cannot run a build without it.
       priorityClassName: {{ include "abfs.ciPriorityClass" . }}
+      # The preStop hook takes up to 90 s; Spot nodes of the CI class give pods 105 s.
+      terminationGracePeriodSeconds: 105
       {{- include "abfs.ci.scheduling" . | nindent 6 }}
       initContainers:
         # Root: copies the static tools with their file capabilities (cp -a keeps the
@@ -106,7 +119,7 @@ spec:
               abfs -i ci {{ include "abfs.gatewayClientFlags" . }} \
                 --evict-threshold {{ include "abfs.cachemanEvictThreshold" . }} \
                 --fsync-objects={{ $ci.cacheman.fsyncObjects }} \
-                {{- range $k, $v := fromYaml (include "abfs.clientManifest" .) }}
+                {{- range $k, $v := $local }}
                 --kv {{ printf "%s=%s" $k $v | quote }} \
                 {{- end }}
                 {{ include "abfs.otelKv" . }} config -w
@@ -116,6 +129,27 @@ spec:
                 abfs -i ci init
               fi
               exec abfs --instance ci cacheman run
+          # At a node shutdown kubelet stops cacheman together with the build pods: only
+          # the system classes stop later. A build's unmount needs cacheman to run and to
+          # write the unmount ref, and cacheman pushes that ref to the server later. So
+          # cacheman keeps serving while a casfs mount on the node remains (each holds a
+          # reference on the module), then pushes what is queued; 90 s at most. With no
+          # mount and nothing queued it ends at once.
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/bash
+                  - -c
+                  - |
+                    end=$((SECONDS + 90))
+                    while [ "$(cat /sys/module/casfs/refcnt 2>/dev/null || echo 0)" != 0 ] && [ "$SECONDS" -lt "$end" ]; do
+                      sleep 1
+                    done
+                    left=$((end - SECONDS))
+                    if [ "$left" -gt 0 ]; then
+                      timeout -k 2 "$left" abfs -i ci cacheman wait -t "$left" || true
+                    fi
           env:
             - name: ABFS_BASE_DIR
               value: {{ $base }}

@@ -15,10 +15,12 @@
 {{- if .Values.bootstrap.enabled }}
 {{- $b := .Values.bootstrap }}
 {{- $srv := include "abfs.server.service" . }}
-# Writes config:git-pusher/default and config:clients/configs into the store through the
-# ClusterIP Service, and with bootstrap.repoSetup the patched repo tool when the store has
-# none. It runs a client with its own cacheman on an emptyDir; it needs no
-# casfs and no privileges. Install with --timeout 30m: the hook waits for the server.
+# Writes config:git-pusher/default (with pusher.enabled) and config:clients/configs (with
+# server.enabled) into the store through the ClusterIP Service, and with
+# bootstrap.repoSetup the patched repo tool when the store has none. A run writes the
+# files of its revision again and seeds nothing twice, so it also runs after a rollback.
+# It runs a client with its own cacheman on an emptyDir; it needs no casfs and no
+# privileges. Install with --timeout 30m: the hook waits for the server.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -27,7 +29,7 @@ metadata:
     {{- include "abfs.labels" . | nindent 4 }}
     {{- include "abfs.selectorLabels" "bootstrap" | nindent 4 }}
   annotations:
-    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook": post-install,post-upgrade,post-rollback
     "helm.sh/hook-delete-policy": before-hook-creation
 spec:
   backoffLimit: {{ $b.backoffLimit }}
@@ -79,7 +81,7 @@ spec:
                 fi
               }
               strip() { grep -v '^ *#' | grep -v '^ *$' || true; }
-              set -- {{ if .Values.pusher.enabled }}"config:git-pusher/default=/config/git-pusher-default" {{ end }}"config:clients/configs=/config/clients-configs"
+              set --{{ if .Values.pusher.enabled }} "config:git-pusher/default=/config/git-pusher-default"{{ end }}{{ if .Values.server.enabled }} "config:clients/configs=/config/clients-configs"{{ end }}
               for pair in "$@"; do write "${pair%%=*}" "${pair#*=}"; done
               "${A[@]}" cacheman wait -t 600
               for pair in "$@"; do

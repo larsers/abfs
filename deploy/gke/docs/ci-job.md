@@ -22,6 +22,7 @@ The values assume the chart defaults (`ci.uid` and `ci.gid` 1000, `ci.hostCacheD
 - [ ] **A priority below 1000000000**, the value of the chart's PriorityClass `<release>-ci-node` (`abfs-ci-node` for the release `abfs`). A pod without a `priorityClassName` has priority 0 unless the cluster has a global default class. cacheman and the casfs loader run at that class and preempt build pods; a build pod at the same priority can keep cacheman Pending.
 - [ ] **A PID 1 that reaps orphaned processes**, such as a shell that runs the build steps (`/bin/bash -c ...`) or `tini`. With `sleep` as PID 1, `abfs unmount` waits 30 s and prints "process did not die in 30s".
 - [ ] **The annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`**.
+- [ ] **`terminationGracePeriodSeconds: 90`** and an unmount with `--kill` on every exit path ([Unmount on every exit](#unmount-on-every-exit)).
 - [ ] **Retries in the CI system** for a build whose node went away. Auto-repair can replace a node during a build, and a drain waits at most one hour ([prerequisites](prerequisites.md#node-upgrades)).
 - [ ] **No copy of the ABFS tools into the image.** The preflight fails a mount when the CLI and cacheman interface versions differ.
 
@@ -33,12 +34,30 @@ abfs -i ci mount -b "$BRANCH" -f "$WORK/pinned.xml" -r "ci/$JOB_ID" --tmp-ws "$W
 cd "$WORK/src"
 # the build
 cd /
-abfs -i ci unmount "$WORK/src"
+abfs -i ci unmount --kill "$WORK/src"
 ```
 
-`ready` waits until the branch's projects are in the store and writes the pinned manifest. `-r` gives each job its own meta ref prefix; use a unique job id. Unmount in every exit path, for example in a shell `trap`.
+`ready` waits until the branch's projects are in the store and writes the pinned manifest. `-r` gives each job its own meta ref prefix; use a unique job id. Unmount on every exit path ([Unmount on every exit](#unmount-on-every-exit)).
 
 Every mount, remount and unmount pings cacheman over its socket, so the build pod needs no host PID namespace. When cacheman does not answer, the command fails with "could not detect a running cacheman" ([troubleshooting](troubleshooting.md#could-not-detect-a-running-cacheman)).
+
+### Unmount on every exit
+
+`abfs unmount` writes the unmount ref that ends the mount for the garbage collector. Without it the mount counts as live for 14 days after its last mount ref write: its pinned commits stay, and while a mount without `gc-keepalive` counts as live, delete cycles refuse to delete blobs, trees and eval objects.
+
+The example Job unmounts in an `EXIT` trap with `--kill`, which stops the build processes that keep the mount busy; without `--kill`, `unmount` exits 1 on a busy mount and writes no ref. bash as PID 1 ignores SIGTERM and SIGQUIT without a trap, and runs a trap only after its foreground command ends, so the Job sets its traps on the first lines, runs `ready` and the build in the background and waits for them. A second signal during the `EXIT` trap does not stop it. The unmount waits up to 30 s for the mount daemon and 30 s for the unmount; a build that keeps the mount busy that long gets a second unmount, all within `terminationGracePeriodSeconds: 90`. The trap unmounts only when `stat -f` reports the casfs type `ca5f5000` for `$WORK/src`, which also holds when `WORK` is a symlink, so a failed `ready` or `mount` exits with its own error. The pod exits with the status of the build, or 143 on SIGTERM and 131 on SIGQUIT; a failed unmount prints `unmount failed` and does not change it.
+
+The unmount needs cacheman, which writes the unmount ref and later pushes it to the server. cacheman's preStop hook keeps it serving while a casfs mount on the node remains (`/sys/module/casfs/refcnt` above 0), then waits until its uploads are done (`abfs -i ci cacheman wait`), 90 s at most within its `terminationGracePeriodSeconds: 105`. A delete of an idle cacheman pod on a node without mounts ends at once; with uploads pending or failed, or a server that does not answer, it takes up to 90 s.
+
+| The pod ends by | Unmount |
+| --- | --- |
+| The Job deadline, a delete of the pod or Job | yes |
+| Preemption by the scheduler | yes, unless the preemptor is the node's own cacheman pod: then no cacheman runs |
+| A node drain or upgrade | yes; the drain leaves cacheman running |
+| Spot preemption, `computeClasses.ci.spot` | yes: the Spot rules of the class set the node shutdown grace to 120 s, so pods get 105 s, not the GKE default of 15 s, and cacheman's preStop hook keeps it serving the unmounts. Pools of `computeClasses.ci.nodepools` keep their own setting. |
+| Node-pressure eviction, an OOM kill, node loss | no: no grace period, or no trap runs |
+
+A mount that ends without `unmount` stays live for 14 days after its last mount ref write.
 
 ### Build cache hits
 
@@ -77,6 +96,7 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
       nodeSelector:
         cloud.google.com/compute-class: abfs-ci
       initContainers:
@@ -137,14 +157,20 @@ spec:
             - /bin/bash
             - -c
             - |
+              trap '[ -n "${in_exit:-}" ] || exit 143' TERM
+              trap '[ -n "${in_exit:-}" ] || exit 131' QUIT
+              trap 'rc=$? in_exit=1; cd /; if [ "$(stat -f -c %t "$WORK/src" 2>/dev/null)" = ca5f5000 ]; then abfs -i ci unmount --kill "$WORK/src" || abfs -i ci unmount --kill "$WORK/src" || echo "unmount failed" >&2; fi; exit $rc' EXIT
               set -euo pipefail
               mkdir -p "$HOME" "$WORK/src"
-              abfs -i ci ready -b "$BRANCH" --wait --timeout 2h -o "$WORK/pinned.xml"
+              abfs -i ci ready -b "$BRANCH" --wait --timeout 2h -o "$WORK/pinned.xml" &
+              wait $!
               abfs -i ci mount -b "$BRANCH" -f "$WORK/pinned.xml" -r "ci/$JOB_ID" --tmp-ws "$WORK/src"
-              trap 'cd /; abfs -i ci unmount "$WORK/src"' EXIT
               cd "$WORK/src"
               set +u
-              source build/envsetup.sh && lunch "$TARGET" && m
+              {
+                source build/envsetup.sh && lunch "$TARGET" && m
+              } &
+              wait $!
           env:
             - {name: BRANCH, value: "main"}
             - {name: TARGET, value: "aosp_cf_x86_64_phone-trunk_staging-userdebug"}
@@ -176,7 +202,7 @@ spec:
           emptyDir: {}
 ```
 
-The build image needs `bash` and the Android build host tools. The Job's pod name is the job id. The ABFS steps run under `set -euo pipefail`, so a failed `ready` or `mount` ends the pod. The build command (`ci.exampleJob.command`) runs after `set +u`, because `build/envsetup.sh`, `lunch` and `m` read unset variables (`TOP: unbound variable`). A build script of your own needs the same `set +u` before it sources `build/envsetup.sh`. `-e` and `pipefail` stay on: join `source build/envsetup.sh`, `lunch` and the build with `&&`, as the default command does.
+The build image needs `bash`, `stat` (coreutils) and the Android build host tools. The Job's pod name is the job id. The ABFS steps run under `set -euo pipefail`, so a failed `ready` or `mount` ends the pod. The build command (`ci.exampleJob.command`) runs after `set +u`, because `build/envsetup.sh`, `lunch` and `m` read unset variables (`TOP: unbound variable`). A build script of your own needs the same `set +u` before it sources `build/envsetup.sh`. `-e` and `pipefail` stay on: join `source build/envsetup.sh`, `lunch` and the build with `&&`, as the default command does.
 
 `backoffLimit: 2` counts build failures. A pod that was preempted, lost its node, or was evicted by kubelet gets the condition `DisruptionTarget` and the `podFailurePolicy` rule retries it without counting. `activeDeadlineSeconds` (`ci.exampleJob.deadlineSeconds`, 12 hours) ends the Job, retries included. A CI system of your own needs the same distinction in its retries, and a limit on the retries it does not count.
 

@@ -107,6 +107,8 @@ server:
   healthProbeInterval: 10s
   shutdownTimeout: 25s
   logSampleRate: 0.01
+  # --gc. Also sets gc-keepalive of the clients, in config:clients/configs and in the local
+  # config of cacheman on each CI node.
   gc:
     enabled: false
   # --links-content: objects above thresholdBytes go to the client as signed Cloud Storage
@@ -152,10 +154,10 @@ gcCollector:
   schedule: "0 2 * * *"
   # true for `gc undo` and `gc backfill`; then wait for or delete the active Job.
   suspend: false
-  # The collector's app profile; must equal the one of components/gc.
-  bigtableAppProfile: abfs-gc
   # Delete mode only, as --delete-types; required there. Widen from the top of the graph
-  # down: commit, project-status and build types, then trees and deep trees, then blobs.
+  # down, each step after clean cycles, in the three stages of GCP_GC.md "Operator
+  # rules": the commit, build and other metadata types, then add the tree, eval and
+  # patch types, then blob.
   deleteTypes: []
   # Memory request and limit. GOMEMLIMIT is 90 % of it. At least 1.4 x the report's
   # keys_bytes + edges_bytes + map_rows_bytes; 24Gi covers about 10^8 objects.
@@ -164,6 +166,10 @@ gcCollector:
   cpuRequest: 4
   # activeDeadlineSeconds of each Job. The window of the GC alerts grows with it.
   deadlineSeconds: 14400
+  # --retention, up to six digits and m or h, such as 360h: how long build, build-start and
+  # unmount refs, and what they reach, stay after they were written, and eval map rows
+  # after they were written or used. Empty passes no flag: the binary default, 720h.
+  retention: ""
   # Placement, as for bootstrap.computeClass. The server class runs in the Bigtable zone.
   computeClass: abfs-server
   nodeSelector: {}
@@ -261,9 +267,10 @@ bootstrap:
   enabled: true
   deadlineSeconds: 1500
   backoffLimit: 3
-  # Written to config:clients/configs. Never disable-tls, root-ca-file or
-  # partial-clone here. manifest-server, manifest-scheme and manifest-project-name come
-  # from pusher.pool.manifest; set them here only to override that.
+  # Written to config:clients/configs by a release with server.enabled. Never disable-tls,
+  # root-ca-file or partial-clone here. manifest-server, manifest-scheme and
+  # manifest-project-name come from pusher.pool.manifest; set them here only to override
+  # that. gc-keepalive follows server.gc.enabled and cannot be set here.
   clientConfig:
     sync.auto-setup: true
     force-workspaces: true
@@ -359,7 +366,9 @@ ci:
     image: ""
     branch: main
     target: aosp_cf_x86_64_phone-trunk_staging-userdebug
-    # Runs in bash in the mounted tree after set +u, with -e and pipefail (docs/ci-job.md).
+    # Runs in bash in the mounted tree after set +u, with -e and pipefail, in the
+    # background so a SIGTERM unmounts at once (docs/ci-job.md). Needs a line that is
+    # neither blank nor a comment.
     command: "source build/envsetup.sh && lunch \"$TARGET\" && m"
     # activeDeadlineSeconds of the Job, retries included: 12 hours.
     deadlineSeconds: 43200
@@ -400,7 +409,9 @@ computeClasses:
     # IOPS and throughput. 1100 fits ci.cacheman.cacheDisk plus one ci.buildDisk; two
     # builds per node need 1600 (docs/ci-job.md, "Node disk").
     bootDiskGb: 1100
-    # Spot rules before the on-demand ones. Only if the CI retries preempted builds.
+    # Spot rules before the on-demand ones. Only if the CI retries preempted builds. The
+    # Spot rules set the node shutdown grace to 120 s, so pods get 105 s: build pods
+    # unmount while cacheman's preStop hook keeps cacheman serving them.
     spot: false
     # How long an empty CI node stays. A node that stays keeps its object cache; its map
     # entries expire 6 to 8 hours after they were written, whatever the delay (docs/sizing.md).
@@ -449,7 +460,8 @@ networkPolicy:
 # Managed Service for Prometheus rules. Off by default: the pusher pool rules and the GC
 # collector rules (Rules object abfs-gc-collector, with gcCollector.enabled) read the OTLP
 # metrics the managed collector stores, which is not checked on a cluster yet. The node
-# disk and pusher restart rules read GKE system metrics through a GlobalRules object.
+# disk, restart and Bigtable storage rules read system metrics through a GlobalRules
+# object.
 alerts:
   enabled: false
   for: 30m

@@ -33,6 +33,11 @@
 # with secure boot off for the module the loader builds. The shielded instance settings
 # apply to new CI node pools only. Upgrades of existing pools are held back, because a new
 # node image or kernel can change or drop the module.
+{{- if $cc.ci.spot }}
+# Spot nodes give pods 105 s at preemption (120 s less 15 s for critical pods), not 15 s,
+# so a build pod can unmount while cacheman's preStop hook keeps cacheman serving
+# (docs/ci-job.md, "Unmount on every exit").
+{{- end }}
 apiVersion: cloud.google.com/v1
 kind: ComputeClass
 metadata:
@@ -57,6 +62,11 @@ spec:
       storage:
         bootDiskType: hyperdisk-balanced
         bootDiskSize: {{ $cc.ci.bootDiskGb }}
+      {{- if $spot }}
+      nodeSystemConfig:
+        kubeletConfig:
+          shutdownGracePeriodSeconds: 120
+      {{- end }}
       {{- with $loc }}
       location:
         zones: {{ toJson .zones }}
@@ -74,6 +84,11 @@ spec:
       storage:
         bootDiskType: hyperdisk-balanced
         bootDiskSize: {{ $cc.ci.bootDiskGb }}
+      {{- if $spot }}
+      nodeSystemConfig:
+        kubeletConfig:
+          shutdownGracePeriodSeconds: 120
+      {{- end }}
       {{- with $loc }}
       location:
         zones: {{ toJson .zones }}
