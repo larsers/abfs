@@ -48,6 +48,8 @@ spec:
       automountServiceAccountToken: false
       # Preempts build pods on its node, which cannot run a build without it.
       priorityClassName: {{ include "abfs.ciPriorityClass" . }}
+      # The preStop hook takes up to 90 s; Spot nodes of the CI class give pods 105 s.
+      terminationGracePeriodSeconds: 105
       {{- include "abfs.ci.scheduling" . | nindent 6 }}
       initContainers:
         # Root: copies the static tools with their file capabilities (cp -a keeps the
@@ -116,6 +118,27 @@ spec:
                 abfs -i ci init
               fi
               exec abfs --instance ci cacheman run
+          # At a node shutdown kubelet stops cacheman together with the build pods: only
+          # the system classes stop later. A build's unmount needs cacheman to run and to
+          # write the unmount ref, and cacheman pushes that ref to the server later. So
+          # cacheman keeps serving while a casfs mount on the node remains (each holds a
+          # reference on the module), then pushes what is queued; 90 s at most. With no
+          # mount and nothing queued it ends at once.
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/bash
+                  - -c
+                  - |
+                    end=$((SECONDS + 90))
+                    while [ "$(cat /sys/module/casfs/refcnt 2>/dev/null || echo 0)" != 0 ] && [ "$SECONDS" -lt "$end" ]; do
+                      sleep 1
+                    done
+                    left=$((end - SECONDS))
+                    if [ "$left" -gt 0 ]; then
+                      timeout -k 2 "$left" abfs -i ci cacheman wait -t "$left" || true
+                    fi
           env:
             - name: ABFS_BASE_DIR
               value: {{ $base }}

@@ -359,7 +359,9 @@ ci:
     image: ""
     branch: main
     target: aosp_cf_x86_64_phone-trunk_staging-userdebug
-    # Runs in bash in the mounted tree after set +u, with -e and pipefail (docs/ci-job.md).
+    # Runs in bash in the mounted tree after set +u, with -e and pipefail, in the
+    # background so a SIGTERM unmounts at once (docs/ci-job.md). Needs a line that is
+    # neither blank nor a comment.
     command: "source build/envsetup.sh && lunch \"$TARGET\" && m"
     # activeDeadlineSeconds of the Job, retries included: 12 hours.
     deadlineSeconds: 43200
@@ -400,7 +402,9 @@ computeClasses:
     # IOPS and throughput. 1100 fits ci.cacheman.cacheDisk plus one ci.buildDisk; two
     # builds per node need 1600 (docs/ci-job.md, "Node disk").
     bootDiskGb: 1100
-    # Spot rules before the on-demand ones. Only if the CI retries preempted builds.
+    # Spot rules before the on-demand ones. Only if the CI retries preempted builds. The
+    # Spot rules set the node shutdown grace to 120 s, so pods get 105 s: build pods
+    # unmount while cacheman's preStop hook keeps cacheman serving them.
     spot: false
     # How long an empty CI node stays. A node that stays keeps its object cache; its map
     # entries expire 6 to 8 hours after they were written, whatever the delay (docs/sizing.md).

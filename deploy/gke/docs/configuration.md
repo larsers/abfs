@@ -202,7 +202,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `ci.capacityBuffer.initTime`, `.refresh` | `5m`, `24h` | Annotations `buffer.gke.io/standby-capacity-init-time` and `-refresh-frequency`; `refresh` at most `120h` |
 | `ci.exampleJob.enabled` | `false` | Render the example build Job ([ci-job.md](ci-job.md)) |
 | `ci.exampleJob.image` | `""` | Build image of the CI system |
-| `ci.exampleJob.branch`, `.target`, `.command` | `main`, `aosp_cf_x86_64_phone-trunk_staging-userdebug`, envsetup, lunch and `m` | Runs in bash in the mounted tree after `set +u`, with `-e` and `pipefail` on ([Example Job](ci-job.md#example-job)) |
+| `ci.exampleJob.branch`, `.target`, `.command` | `main`, `aosp_cf_x86_64_phone-trunk_staging-userdebug`, envsetup, lunch and `m` | Runs in bash in the mounted tree after `set +u`, with `-e` and `pipefail` on, in the background so a SIGTERM unmounts at once ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). The render fails when `command` has no line that is neither blank nor a comment. |
 | `ci.exampleJob.deadlineSeconds` | `43200` | `activeDeadlineSeconds` of the example Job, retries included: 12 hours ([example Job](ci-job.md#example-job)) |
 | `ci.exampleJob.resources` | 28 CPU, 80Gi request and limit | One pod per 32-vCPU, 128 GB node of the class floor ([sizing](ci-job.md#sizing)). The chart adds the `ephemeral-storage` request `ci.buildDisk`. |
 
@@ -219,7 +219,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.ci.machineTypes` | `[]` | Exact machine types in place of `families` (then `minCores` and `minMemoryGb` do not apply). Required with `ci.capacityBuffer`: types of at most 208 GB. No Local SSD (`-lssd`) types: the render fails. |
 | `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `120` | Node floor; 120 GB keeps highcpu shapes out |
 | `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
-| `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. |
+| `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. The Spot rules set `kubeletConfig.shutdownGracePeriodSeconds: 120` (GKE 1.36.0-gke.3204000 or later), so pods get 105 s at preemption: build pods unmount, and cacheman's preStop hook keeps cacheman serving them for up to 90 s ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). New CI node pools only. |
 | `computeClasses.ci.consolidationDelayMinutes` | `30` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
 | `computeClasses.ci.consolidationThreshold` | `""` | Empty keeps the GKE default |
 | `computeClasses.ci.activeMigration` | `false` | Moving a fallback node to the preferred family costs its warm cache |

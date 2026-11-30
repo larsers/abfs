@@ -18,8 +18,10 @@
 # cacheman pod recreated under running builds, could leave cacheman Pending on its disk
 # request. With this class the scheduler preempts build pods for them. 1000000000 is the
 # highest value GKE allows for a class of your own; at a scale-down the cluster autoscaler
-# evicts pods of that priority after all others, so cacheman outlives the builds. Build
-# pods need a lower priority than this class.
+# evicts pods of that priority after all others, so cacheman outlives the builds. At a
+# node shutdown kubelet stops it with the build pods, since only the system classes
+# (2000000000 and above) stop later; cacheman's preStop hook keeps it serving their
+# unmounts. Build pods need a lower priority than this class.
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
 metadata:

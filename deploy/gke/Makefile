@@ -177,6 +177,13 @@ template:
 	t=$$(tiers ci <<<"$$(show computeclasses.yaml)"); \
 	[[ $$t == 'false ["europe-west4-b"];' ]] || { echo "FAIL: without fallback zones the CI class is not on the primary zone only: $$t" >&2; exit 1; }; \
 	echo "OK: the CI and server classes try nodepools, then the primary zone (Spot first), then the fallback zones with locationPolicy ANY; without fallback zones the primary zone only"; \
+	sg() { awk '/^  name: abfs-ci$$/ { c = 1 } /^---$$/ { c = 0 } c && /^    - / { if (r != "") print r; r = "" } \
+	  c && /^      spot:/ { r = $$2 } c && /^          shutdownGracePeriodSeconds:/ { r = r "/" $$2 } END { if (r != "") print r }' | sort -u | tr '\n' ';'; } ; \
+	t=$$(sg <<<"$$cc"); \
+	[[ $$t == 'false;true/120;' ]] || { echo "FAIL: not every Spot rule of the CI class, and no other rule, sets shutdownGracePeriodSeconds 120: $$t" >&2; exit 1; }; \
+	t=$$(sg <<<"$$(show computeclasses.yaml)"); \
+	[[ $$t == 'false;' ]] || { echo "FAIL: without Spot a CI class rule sets shutdownGracePeriodSeconds: $$t" >&2; exit 1; }; \
+	echo "OK: the Spot rules of the CI class, and only they, give pods 120 s at node shutdown"; \
 	for t in cacheman-daemonset.yaml casfs-loader-daemonset.yaml; do \
 	  if show $$t | grep -qF 'buffer.gke.io/standby-capacity-node-suspended'; then \
 	    echo "FAIL: templates/$$t tolerates suspended standby nodes without ci.capacityBuffer" >&2; exit 1; \
@@ -187,10 +194,27 @@ template:
 	echo "OK: cacheman and the casfs loader tolerate suspended standby nodes only with ci.capacityBuffer"; \
 	j=$$(show ci-example-job.yaml --set ci.exampleJob.enabled=true --set ci.exampleJob.image=example.com/android-build:1); \
 	want "$$j" '              set -euo pipefail' "the example Job"; \
-	[[ $$(grep -A2 -xF '              cd "$$WORK/src"' <<<"$$j" | tail -n 2 | tr '\n' '|') == \
-	    '              set +u|              source build/envsetup.sh && lunch "$$TARGET" && m|' ]] || \
-	  { echo "FAIL: the example Job does not run its default command after set +u" >&2; exit 1; }; \
-	echo "OK: the example Job runs the ABFS steps under set -euo pipefail and its command after set +u"; \
+	[[ $$(grep -A5 -xF '              cd "$$WORK/src"' <<<"$$j" | tail -n 5 | tr '\n' '|') == \
+	    '              set +u|              {|                source build/envsetup.sh && lunch "$$TARGET" && m|              } &|              wait $$!|' ]] || \
+	  { echo "FAIL: the example Job does not run its default command in the background after set +u" >&2; exit 1; }; \
+	echo "OK: the example Job runs the ABFS steps under set -euo pipefail and its command in the background after set +u"; \
+	want "$$j" '      terminationGracePeriodSeconds: 90' "the example Job"; \
+	e="              trap '[ -n \"\$${in_exit:-}\" ] || exit 143' TERM|              trap '[ -n \"\$${in_exit:-}\" ] || exit 131' QUIT|"; \
+	e+="              trap 'rc=\$$? in_exit=1; cd /; if [ \"\$$(stat -f -c %t \"\$$WORK/src\" 2>/dev/null)\" = ca5f5000 ]; then abfs -i ci unmount --kill \"\$$WORK/src\" || abfs -i ci unmount --kill \"\$$WORK/src\" || echo \"unmount failed\" >&2; fi; exit \$$rc' EXIT|"; \
+	e+='              set -euo pipefail|              mkdir -p "$$HOME" "$$WORK/src"|'; \
+	e+='              abfs -i ci ready -b "$$BRANCH" --wait --timeout 2h -o "$$WORK/pinned.xml" &|              wait $$!|'; \
+	t=$$(awk '/^        - name: build$$/ { b = 1 } b && /^            - [|]$$/ { b = 0; n = 7; next } n-- > 0' <<<"$$j" | tr '\n' '|'); \
+	[[ $$t == "$$e" ]] || \
+	  { echo "FAIL: the example Job does not start with the TERM, QUIT and EXIT traps, then set, mkdir and ready in the background: $$t" >&2; exit 1; }; \
+	echo "OK: the example Job sets its traps first, ignores signals during the EXIT trap, unmounts a casfs mount with --kill and once more if that fails, keeps the exit status of the build, waits for ready in the background and has 90 s to stop"; \
+	c=$$(show cacheman-daemonset.yaml); \
+	want "$$c" '      terminationGracePeriodSeconds: 105' "the cacheman DaemonSet"; \
+	for w in '            preStop:' '                    end=$$((SECONDS + 90))' \
+	    '                    while [ "$$(cat /sys/module/casfs/refcnt 2>/dev/null || echo 0)" != 0 ] && [ "$$SECONDS" -lt "$$end" ]; do' \
+	    '                      timeout -k 2 "$$left" abfs -i ci cacheman wait -t "$$left" || true'; do \
+	  want "$$c" "$$w" "the cacheman preStop hook"; \
+	done; \
+	echo "OK: cacheman has 105 s to stop, and its preStop hook serves the node's casfs mounts, then pushes its queue, 90 s at most"; \
 	wc=$$(awk '/^        - name: wait-for-cacheman$$/ { c = 1; print; next } c && /^        - name: |^      containers:$$/ { c = 0 } c' <<<"$$j"); \
 	for w in \
 	    '              until [ -x /var/lib/abfs/bin/abfs ] && timeout -k 2 8 /var/lib/abfs/bin/abfs -i ci cacheman ping -t 5s; do' \

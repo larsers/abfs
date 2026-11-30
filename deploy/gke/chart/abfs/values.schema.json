@@ -302,7 +302,7 @@
             "image": {"type": "string"},
             "branch": {"type": "string", "minLength": 1},
             "target": {"type": "string"},
-            "command": {"type": "string", "minLength": 1},
+            "command": {"type": "string", "pattern": "(^|\\n)[ \\t]*[^#\\s]"},
             "deadlineSeconds": {"type": "integer", "minimum": 60},
             "resources": {"$ref": "#/definitions/resources"}
           }

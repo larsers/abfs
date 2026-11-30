@@ -35,6 +35,16 @@
 #     (condition DisruptionTarget) does not count against backoffLimit; the Job starts a new
 #     pod. Build failures do count. activeDeadlineSeconds ends the Job, retries included, so
 #     a pod that stays Pending or is evicted again and again does not run forever.
+#   - Every exit path unmounts, so the garbage collector sees the mount end. bash as PID 1
+#     ignores SIGTERM and SIGQUIT without a trap, and runs a trap only after its
+#     foreground command ends; wait returns at once on a trapped signal, so ready and the
+#     build run in the background. The traps come before every step, and a signal during
+#     the EXIT trap does not stop it. unmount --kill stops the build processes that
+#     keep the mount busy; it waits up to 30 s for the mount daemon and 30 s for the
+#     unmount, and a busy mount gets a second unmount, within the 90 s grace period. The
+#     trap unmounts only a casfs mount (statfs type ca5f5000), so a failed ready or mount
+#     exits with its own error. The pod exits with the status of the build, or 143 on
+#     SIGTERM and 131 on SIGQUIT, even when the unmount fails.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -62,6 +72,7 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
       nodeSelector:
         cloud.google.com/compute-class: abfs-ci
       initContainers:
@@ -105,14 +116,20 @@ spec:
             - /bin/bash
             - -c
             - |
+              trap '[ -n "${in_exit:-}" ] || exit 143' TERM
+              trap '[ -n "${in_exit:-}" ] || exit 131' QUIT
+              trap 'rc=$? in_exit=1; cd /; if [ "$(stat -f -c %t "$WORK/src" 2>/dev/null)" = ca5f5000 ]; then abfs -i ci unmount --kill "$WORK/src" || abfs -i ci unmount --kill "$WORK/src" || echo "unmount failed" >&2; fi; exit $rc' EXIT
               set -euo pipefail
               mkdir -p "$HOME" "$WORK/src"
-              abfs -i ci ready -b "$BRANCH" --wait --timeout 2h -o "$WORK/pinned.xml"
+              abfs -i ci ready -b "$BRANCH" --wait --timeout 2h -o "$WORK/pinned.xml" &
+              wait $!
               abfs -i ci mount -b "$BRANCH" -f "$WORK/pinned.xml" -r "ci/$JOB_ID" --tmp-ws "$WORK/src"
-              trap 'cd /; abfs -i ci unmount "$WORK/src"' EXIT
               cd "$WORK/src"
               set +u
-              {{- $j.command | trim | nindent 14 }}
+              {
+                {{- $j.command | trim | nindent 16 }}
+              } &
+              wait $!
           env:
             - name: BRANCH
               value: {{ $j.branch | quote }}
