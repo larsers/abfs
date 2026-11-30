@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Overlay on seed-values.yaml that must fail: the collector without its app profile.
-# expect-error: gcCollector.bigtableAppProfile is required
-server:
-  gc:
-    enabled: true
-gcCollector:
-  enabled: true
-  bigtableAppProfile: ""
+# Overlay on seed-values.yaml that must fail: gc-keepalive in the client config, which the
+# chart writes from server.gc.enabled.
+# expect-error: bootstrap.clientConfig.gc-keepalive cannot be set
+bootstrap:
+  clientConfig:
+    gc-keepalive: true

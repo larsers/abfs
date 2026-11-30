@@ -14,6 +14,7 @@
     },
     "quantity": {"type": ["string", "integer"], "pattern": "^[0-9]+(Ki|Mi|Gi|Ti|K|M|G|T)?$"},
     "duration": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h)$"},
+    "gcDuration": {"type": "string", "pattern": "^$|^[1-9][0-9]{0,5}(m|h)$"},
     "families": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
     "resources": {
       "type": "object",
@@ -128,11 +129,11 @@
         "mode": {"enum": ["dry-run", "condemn", "delete"]},
         "schedule": {"type": "string", "minLength": 1},
         "suspend": {"type": "boolean"},
-        "bigtableAppProfile": {"type": "string", "pattern": "^$|^[_a-zA-Z0-9][-_.a-zA-Z0-9]*$"},
-        "deleteTypes": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "deleteTypes": {"type": "array", "items": {"enum": ["blob", "build-info", "build-request", "build-result", "build-start", "commit", "deeptree", "deeptree-request", "digestmap", "digestmap-request", "env-vars", "eval-request", "eval-response", "index-snap-object", "lfs-request", "lfs-result", "mount-details", "pack-files", "patch", "project-status", "symref", "tag", "tree", "unmount-details", "ws-snapshot"]}},
         "memoryLimit": {"$ref": "#/definitions/quantity"},
         "cpuRequest": {"type": ["integer", "string"]},
         "deadlineSeconds": {"type": "integer", "minimum": 3600},
+        "retention": {"$ref": "#/definitions/gcDuration"},
         "computeClass": {"type": "string"},
         "nodeSelector": {"type": "object"},
         "tolerations": {"type": "array"}

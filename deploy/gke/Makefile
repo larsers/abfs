@@ -128,6 +128,30 @@ template:
 	  echo "FAIL: ci.enabled=false still renders AbfsCachemanRestarted" >&2; exit 1; \
 	fi; \
 	echo "OK: AbfsCachemanRestarted matches cacheman in abfs-ci and only renders with ci.enabled"; \
+	for v in true false; do \
+	  want "$$(show cacheman-daemonset.yaml --set server.gc.enabled=$$v)" "                --kv \"gc-keepalive=$$v\" \\" \
+	    "the cacheman DaemonSet with server.gc.enabled $$v"; \
+	  want "$$(show bootstrap-configmap.yaml --set server.gc.enabled=$$v)" "        gc-keepalive: $$v" \
+	    "the client config with server.gc.enabled $$v"; \
+	done; \
+	echo "OK: the client config and cacheman's local config carry gc-keepalive of server.gc.enabled, true or false"; \
+	co() { show "$$1" --set server.enabled=false --set bootstrap.computeClass= --set tests.computeClass= "$${@:2}"; } ; \
+	for v in true false; do \
+	  if co cacheman-daemonset.yaml --set server.gc.enabled=$$v | grep -qF -- '--kv "gc-keepalive='; then \
+	    echo "FAIL: a release without server.enabled writes gc-keepalive into cacheman's local config" >&2; exit 1; \
+	  fi; \
+	done; \
+	if co bootstrap-configmap.yaml | grep -q '^  clients-configs:' || co bootstrap-job.yaml | grep -qF 'config:clients/configs='; then \
+	  echo "FAIL: a release without server.enabled writes config:clients/configs" >&2; exit 1; \
+	fi; \
+	want "$$(co bootstrap-job.yaml)" '              set -- "config:git-pusher/default=/config/git-pusher-default"' "the bootstrap Job without server.enabled"; \
+	b=$$(show bootstrap-job.yaml); \
+	want "$$b" '              set -- "config:git-pusher/default=/config/git-pusher-default" "config:clients/configs=/config/clients-configs"' "the bootstrap Job"; \
+	want "$$b" '    "helm.sh/hook": post-install,post-upgrade,post-rollback' "the bootstrap Job"; \
+	helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $(CI)/fail-gc-keepalive-overlay.yaml \
+	  --set bootstrap.clientConfig.gc-keepalive=null >/dev/null || \
+	  { echo "FAIL: --set bootstrap.clientConfig.gc-keepalive=null does not clear the value" >&2; exit 1; }; \
+	echo "OK: a release without server.enabled writes no gc-keepalive and no client config, the bootstrap Job also runs after a rollback, and a null gc-keepalive counts as unset"; \
 	v=$$(show cacheman-vpa.yaml); \
 	for w in '    kind: DaemonSet' '    updateMode: "Off"' '        controlledResources: ["memory"]'; do \
 	  want "$$v" "$$w" "the cacheman VerticalPodAutoscaler"; \
@@ -245,13 +269,42 @@ template:
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml); \
 	grep -qxF -- '                - --dry-run' <<<"$$c" || { echo "FAIL: the default collector does not run --dry-run" >&2; exit 1; }; \
 	if grep -qE -- '--(min-replicas|delete-types)' <<<"$$c"; then echo "FAIL: the dry run passes --min-replicas or --delete-types" >&2; exit 1; fi; \
+	if grep -qF -- '--retention' <<<"$$c"; then echo "FAIL: the default collector passes --retention" >&2; exit 1; fi; \
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=condemn); \
 	grep -qxF -- '                - --min-replicas=2' <<<"$$c" || { echo "FAIL: condemn mode lacks --min-replicas=2" >&2; exit 1; }; \
-	if grep -qF -- '--delete-types' <<<"$$c"; then echo "FAIL: condemn mode passes --delete-types" >&2; exit 1; fi; \
+	if grep -qE -- '--(delete-types|deadline)' <<<"$$c"; then echo "FAIL: condemn mode passes --delete-types or --deadline" >&2; exit 1; fi; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set 'gcCollector.deleteTypes={commit}'); \
+	grep -qxF -- '                - --deadline=14400s' <<<"$$c" || { echo "FAIL: delete mode lacks --deadline=14400s" >&2; exit 1; }; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set 'gcCollector.deleteTypes={commit}' \
+	  --set-json gcCollector.deadlineSeconds=1000000); \
+	grep -qxF -- '      activeDeadlineSeconds: 1000000' <<<"$$c" && grep -qxF -- '                - --deadline=1000000s' <<<"$$c" || \
+	  { echo "FAIL: a deadlineSeconds of 1000000 from a values file does not render as an integer" >&2; exit 1; }; \
+	for m in dry-run condemn delete; do \
+	  c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=$$m --set 'gcCollector.deleteTypes={commit}' \
+	    --set gcCollector.retention=360h); \
+	  grep -qxF -- '                - --retention=360h' <<<"$$c" || { echo "FAIL: $$m mode lacks --retention=360h" >&2; exit 1; }; \
+	  if grep -qE -- '--(mount-idle|grace|build-retention|snapshot-retention|map-retention|longest-push|accept-mounts-without-keepalive)' <<<"$$c"; then \
+	    echo "FAIL: $$m mode passes a collector flag the chart does not set" >&2; exit 1; \
+	  fi; \
+	done; \
+	bad() { if gc --set "$$1" >/dev/null 2>$(OUT)/template/fail.err; then echo "FAIL: $$1 rendered, but must fail" >&2; exit 1; fi; \
+	  grep -qF -- "$$2" $(OUT)/template/fail.err || { echo "FAIL: $$1: the error lacks '$$2': $$(cat $(OUT)/template/fail.err)" >&2; exit 1; }; } ; \
+	bad gcCollector.retention=1000000h "at '/gcCollector/retention'"; \
+	bad gcCollector.retention=0h "at '/gcCollector/retention'"; \
+	bad gcCollector.deadlineSeconds=3599 "at '/gcCollector/deadlineSeconds': minimum"; \
+	bad gcCollector.bigtableAppProfile=abfs-gc "additional properties 'bigtableAppProfile' not allowed"; \
+	bad 'gcCollector.deleteTypes={build}' "at '/gcCollector/deleteTypes/0'"; \
+	bad 'server.extraArgs={--gc=true}' 'server.extraArgs "--gc=true": set server.gc.enabled'; \
+	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set gcCollector.mode=delete --set gcCollector.retention=999999h \
+	  --set 'gcCollector.deleteTypes={commit,tag,project-status,build-start,build-info,build-request,build-result,tree,deeptree,blob}'); \
+	grep -qxF -- '                - --delete-types=commit,tag,project-status,build-start,build-info,build-request,build-result,tree,deeptree,blob' <<<"$$c" && \
+	  grep -qxF -- '                - --retention=999999h' <<<"$$c" || \
+	  { echo "FAIL: the documented delete types or a retention of 999999h do not render" >&2; exit 1; }; \
+	echo "OK: the schema refuses a retention of 7 digits or 0, a deadlineSeconds below 3600, gcCollector.bigtableAppProfile and an unknown delete type; --gc in server.extraArgs fails; the documented delete types render"; \
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set otel.enabled=false --set alerts.enabled=false); \
 	if grep -qE -- 'metrics-provider|OTEL_' <<<"$$c"; then echo "FAIL: the collector exports telemetry with otel.enabled=false" >&2; exit 1; fi; \
 	if gc --set alerts.enabled=false | grep -qF 'alert: AbfsGc'; then echo "FAIL: alerts.enabled=false renders the GC rules" >&2; exit 1; fi; \
-	echo "OK: the collector runs --dry-run by default, condemn adds only --min-replicas, otel.enabled=false drops telemetry, and no GC rules without alerts"
+	echo "OK: the collector runs --dry-run by default with the binary's retention, condemn adds only --min-replicas, delete passes --deadline from deadlineSeconds, both deadlines render as integers, every mode passes gcCollector.retention, otel.enabled=false drops telemetry, and no GC rules without alerts"
 
 # The smoke test values render on the example values, replace its pool, and give the
 # clients the server and project of the manifest host; the host file builds, and its

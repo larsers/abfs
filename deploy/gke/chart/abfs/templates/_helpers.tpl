@@ -145,6 +145,24 @@ manifest-server or no manifest-project-name comes out.
 {{- end -}}
 
 {{/*
+gc-keepalive of the clients, "true" or "false": it follows server.gc.enabled. With
+server.enabled the remote client config and cacheman's local config always carry it,
+since config -w keeps the keys of a local config already on the node. Without
+server.enabled it is empty: the release does not run the servers, so it writes the key
+nowhere and its CI nodes take it from the remote config of the server release. A null
+value, as --set bootstrap.clientConfig.gc-keepalive=null leaves it to clear a key that
+--reuse-values keeps, counts as unset.
+*/}}
+{{- define "abfs.gcKeepalive" -}}
+{{- if and (hasKey .Values.bootstrap.clientConfig "gc-keepalive") (not (kindIs "invalid" (index .Values.bootstrap.clientConfig "gc-keepalive"))) -}}
+{{- fail "bootstrap.clientConfig.gc-keepalive cannot be set: the chart writes gc-keepalive from server.gc.enabled, into the client config and into cacheman's local config" -}}
+{{- end -}}
+{{- if .Values.server.enabled -}}
+{{- if .Values.server.gc.enabled }}true{{ else }}false{{ end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 A path as the pool cleans it: empty and "." segments dropped, no leading or trailing
 slash. ".." segments fail the render, because the chart does not resolve them.
 */}}
@@ -430,6 +448,11 @@ the CI node disk.
 {{- fail (printf "server.memoryLimit %s (%d bytes) is below the cache bounds plus %s (%d bytes): headers %d x 180 B, contents %d x 49 KB" (toString .Values.server.memoryLimit) $limit $what $need (int64 $c.headers) (int64 $c.contents)) -}}
 {{- end -}}
 {{- end -}}
+{{- range .Values.server.extraArgs -}}
+{{- if regexMatch "^--gc(=|$)" . -}}
+{{- fail (printf "server.extraArgs %q: set server.gc.enabled instead: it also sets gc-keepalive of the clients and counts the garbage collector in the server memory check" .) -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.ci.localSsd.enabled -}}
 {{- fail "ci.localSsd.enabled is not implemented in this chart version" -}}
 {{- end -}}
@@ -506,9 +529,6 @@ Checks of the garbage collector's CronJob, with gcCollector.enabled.
 {{- end -}}
 {{- if and (eq $g.mode "delete") (not $g.deleteTypes) -}}
 {{- fail "gcCollector.mode delete needs gcCollector.deleteTypes: empty would delete every type; widen it from the top of the graph down (docs/runbook.md, \"Garbage collection\")" -}}
-{{- end -}}
-{{- if not $g.bigtableAppProfile -}}
-{{- fail "gcCollector.bigtableAppProfile is required: the collector's Bigtable app profile of components/gc, abfs-gc" -}}
 {{- end -}}
 {{- if and .Values.alerts.enabled (not .Values.otel.enabled) -}}
 {{- fail "gcCollector with alerts.enabled needs otel.enabled: the GC alerts read the collector's OTLP metrics" -}}

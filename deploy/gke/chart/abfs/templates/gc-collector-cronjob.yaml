@@ -46,7 +46,7 @@ spec:
         {{- include "abfs.selectorLabels" "gc-collector" | nindent 8 }}
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: {{ $g.deadlineSeconds }}
+      activeDeadlineSeconds: {{ int $g.deadlineSeconds }}
       template:
         metadata:
           labels:
@@ -94,13 +94,18 @@ spec:
                 - --db={{ $b.spannerDatabase }}
                 - --bt-instance={{ $b.bigtableInstance }}
                 - --bucket={{ $b.bucket }}
-                - --bt-app-profile={{ $g.bigtableAppProfile }}
+                # The app profile of components/gc.
+                - --bt-app-profile=abfs-gc
                 {{- if ne $g.mode "dry-run" }}
                 # The PodDisruptionBudget lets one server stop.
                 - --min-replicas={{ sub (int .Values.server.replicas.min) 1 }}
                 {{- end }}
                 {{- if eq $g.mode "delete" }}
                 - --delete-types={{ join "," $g.deleteTypes }}
+                - --deadline={{ int $g.deadlineSeconds }}s
+                {{- end }}
+                {{- with $g.retention }}
+                - --retention={{ . }}
                 {{- end }}
               env:
                 {{- include "abfs.gomaxprocsEnv" . | nindent 16 }}

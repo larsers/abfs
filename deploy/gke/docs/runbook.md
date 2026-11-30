@@ -12,7 +12,7 @@ Every install command and check is in [install](install.md). Install Config Conn
 
 Never pass `--wait` to `helm install` or `helm upgrade`: the pushers wait for the pool config, which the post-install bootstrap Job writes, so the command blocks until it times out.
 
-The release namespace must be `abfs`: the KCC base binds Workload Identity to `abfs/abfs-server`. The bootstrap Job runs after every install and upgrade. It writes the pool and client configs, and seeds the patched `repo` tool on a new store ([Check the patched repo tool](install.md#check-the-patched-repo-tool)). Its log is in Cloud Logging after its node is gone ([install step 14](install.md#14-install-the-chart)).
+The release namespace must be `abfs`: the KCC base binds Workload Identity to `abfs/abfs-server`. The bootstrap Job runs after every install, upgrade and rollback. It writes the pool and client configs, and seeds the patched `repo` tool on a new store ([Check the patched repo tool](install.md#check-the-patched-repo-tool)). Its log is in Cloud Logging after its node is gone ([install step 14](install.md#14-install-the-chart)).
 
 ## Backend modes
 
@@ -108,12 +108,12 @@ Steps of `doc/sysadmin/GCP_GC.md`, "Enable or disable garbage collection":
 
 1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates.
 2. Run `init --gc` as in [Conformance check](#conformance-check), with `GC=--gc`; its files differ (with `backend-existing` the first describe of `abfsgc` fails). Rerun it; it must print `conformant`.
-3. `helm upgrade` with `server.gc.enabled=true`. A server with `--gc` stops at startup and names a missing resource.
-4. `abfs_admin server gcp gc backfill` with the backend flags of `init` and `--bt-app-profile abfs-gc`; then `gc-keepalive` on for the clients (`GCP_GC.md` steps 3 and 4).
+3. `helm upgrade` with `server.gc.enabled=true`. A server with `--gc` stops at startup and names a missing resource. The same upgrade turns keep-alive on for the clients (`GCP_GC.md` step 4): the chart writes `gc-keepalive: true` into the client config and into the local config of cacheman. Recycle each CI node's cacheman pod as in [Upgrades](#upgrades), since cacheman updates `OnDelete`. Check a node: `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config | grep '^gc-keepalive:'` prints `gc-keepalive: true`.
+4. `abfs_admin server gcp gc backfill` with the backend flags of `init` and `--bt-app-profile abfs-gc` (`GCP_GC.md` step 3).
 5. `helm upgrade` with `gcCollector.enabled=true` (mode `dry-run`).
 6. When the dry run reports are clean, `gcCollector.mode=condemn`, for at least 7 daily cycles under real use.
 7. Check the last condemn reports as `GCP_GC.md` step 8 lists.
-8. `gcCollector.mode=delete` with `gcCollector.deleteTypes`, widened from the top of the graph down (`GCP_GC.md`, "Operator rules").
+8. `gcCollector.mode=delete` with `gcCollector.deleteTypes`, widened from the top of the graph down after clean cycles of each step in the three stages that `GCP_GC.md` "Operator rules" lists by type name: the commit, build and other metadata types, then add the tree, eval and patch types, then `blob`.
 
 With `backend-existing`, create the app profile once; `<cluster>` is the cluster in `backend.zone`:
 
@@ -138,13 +138,15 @@ kubectl -n abfs get pods -l job-name=gc-manual-1 \
 | --- | --- | --- |
 | 0 | Clean | |
 | 1 | Cycle failed: flags, app profile, backend, lease, `condemn.not_completed` | the error line |
+| 2 | A flag the binary cannot parse: an unknown flag or a malformed value | the error line; a server image older than the chart |
 | 3 | `condemn.refused` | backfill, servers, pins |
 | 4 | `delete.refused`; the cycle condemned | server fleet, keep-alive, app profile |
 | 5 | `delete.step.error`: a worker error stopped the delete step | `error`; the next cycle retries |
 | 6 | `delete.chunks.skipped` with a due record, or `unflagged` | bucket reader grant, versioning, retention, `error_sample` |
+| 7 | `delete.budget.out_of_time`: the chunk or delete step ran out of `--deadline`; the cycle condemned, and the next cycle continues | backlog, `gcCollector.deadlineSeconds` |
 | 128+n | Signal n | `gcCollector.deadlineSeconds`, eviction |
 
-Several causes give the lowest of 3 to 6. Each report is one log line (over 16 KiB it may split: then `kubectl -n abfs logs job/<job>`):
+Several causes give the lowest of 3 to 7. Each report is one log line (over 16 KiB it may split: then `kubectl -n abfs logs job/<job>`):
 
 ```sh
 gcloud logging read 'resource.type="k8s_container" AND resource.labels.namespace_name="abfs" AND
@@ -154,13 +156,34 @@ gcloud logging read 'resource.type="k8s_container" AND resource.labels.namespace
 
 With `alerts.enabled`, the `Rules` object `abfs-gc-collector` has `AbfsGcCycleNotClean` (the last cycle was not clean; label `result` names the cause) and `AbfsGcNoCleanCycle` (no clean cycle in 31 hours; also after the first enable). Check both in Metrics Explorer once.
 
-For `gc undo` and `gc backfill`, `helm upgrade` with `gcCollector.suspend=true`, then wait for or delete the active Job. Undo reads the delete records (7 days), not backups.
+Exit 4 with `live mounts run without the GC keep-alive` names up to three mounts as `details <hash> of <user>@<host>`; `<host>` is the build pod. A mount whose pod is gone ended without `abfs unmount` and counts as live until 14 days after it started. End it now with an unmount ref of the same name, from any cacheman pod. Do this only for a pod that is gone: the unmount ref also drops the commits the mount pins.
+
+```sh
+kubectl -n abfs-ci get pod <host>   # must be NotFound
+TC=(kubectl -n abfs-ci exec -i <cacheman pod> -- abfs -i ci test-client)
+"${TC[@]}" search-ref -p abfs-meta -r refs/abfs/mount/ </dev/null | grep <hash>
+# prints: abfs-meta <hash> refs/abfs/mount/<name>
+echo "<hash> refs/abfs/unmount/<name>" | "${TC[@]}" put-ref -p abfs-meta
+```
+
+For `gc undo` and `gc backfill`, `helm upgrade` with `gcCollector.suspend=true`, then wait for or delete the active Job. Undo reads the delete records (7 days), not backups. Run `gc undo` as the collector, under the server's service account: it writes Bigtable rows and the metadata of bucket objects, which the admin credentials of the [conformance check](#conformance-check) cannot. `<n>` and `<m>` are the first and last cycle to undo (`GCP_GC.md`, "Undo"):
+
+```sh
+kubectl -n abfs create job gc-undo-1 --from=cronjob/abfs-gc-collector --dry-run=client -o json \
+  | jq --arg n <n> --arg m <m> '.spec.template.spec.containers[0].command |= (index("run") as $i
+      | .[:$i] + ["undo", "--cycle=\($n)", "--through=\($m)"]
+        + map(select(test("^--(project|instance|db|bt-instance|bucket|bt-app-profile)="))))' \
+  | kubectl apply -f -
+kubectl -n abfs logs -f job/gc-undo-1
+```
+
+The undo fails while anything was not restored; run it again as `gc-undo-2`.
 
 ### Upgrade and turn off
 
 - On every upgrade, run `init --gc` of the new release before the servers. With `backend-new`, apply a Bigtable change in `components/gc` or `backend-new` first; Config Connector deletes a table or family that `init` created alone.
-- Turn off: `gcCollector.enabled=false`, then `server.gc.enabled=false`, then `gc-keepalive` off. Keep `components/gc` while its resources exist, or Config Connector deletes the family `objects:abfsgc` and the five objects fail on every reconcile.
-- Turning it on again needs all garbage collector state removed first. A removal procedure exists for operators and is published after it is proven.
+- Turn off: `gcCollector.enabled=false`, then `server.gc.enabled=false`, which also writes `gc-keepalive: false`; then a new cacheman pod on each CI node. Keep `components/gc` while its resources exist, or Config Connector deletes the family `objects:abfsgc` and the five objects fail on every reconcile.
+- Turning it on again needs all garbage collector state removed first: `GCP_GC.md`, "Remove garbage collection".
 
 ## Seed and steady phase
 
@@ -301,7 +324,7 @@ kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
 helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
 ```
 
-The bootstrap Job rewrites the two configs when they changed.
+The bootstrap Job rewrites the two configs when they changed. `helm rollback abfs <revision> -n abfs --timeout 30m`, without `--wait`, runs it too and writes the configs of that revision again.
 
 - Server: a rolling update with one extra replica. Each pod drains for 120 s before SIGTERM (`server.preStopSleepSeconds`) and gets 240 s in all (`server.terminationGracePeriodSeconds`), which includes up to 105 s for the server's stop with `server.gc.enabled`.
 - Pushers: a rolling update, one pod at a time; two releases run in the pool meanwhile. When the new release changes how pushers split the projects or read the pool config, stop the pool first: `helm upgrade` with `--set pusher.enabled=false`, then the upgrade with the new images and `pusher.enabled` true. The PVCs stay.

@@ -17,7 +17,9 @@
 # The two configs the bootstrap Job writes into the store. The pool is rendered from
 # pusher.count, the same value as the StatefulSet replicas, so the two cannot drift in Helm.
 # The client config carries the manifest server and project of the pool, so clients find
-# the manifest ref the pushers write.
+# the manifest ref the pushers write, and gc-keepalive of server.gc.enabled. Only a
+# release with server.enabled writes it: the Job replaces the whole file, and only the
+# release of the servers knows server.gc.enabled.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -64,9 +66,12 @@ data:
           {{- toYaml . | nindent 10 }}
         {{- end }}
   {{- end }}
+  {{- if .Values.server.enabled }}
   {{- $client := merge (fromYaml (include "abfs.clientManifest" .)) (deepCopy .Values.bootstrap.clientConfig) }}
+  {{- $_ := set $client "gc-keepalive" (eq (include "abfs.gcKeepalive" .) "true") }}
   clients-configs: |
     - select:
       config:
         {{- toYaml $client | nindent 8 }}
+  {{- end }}
 {{- end }}

@@ -107,6 +107,8 @@ server:
   healthProbeInterval: 10s
   shutdownTimeout: 25s
   logSampleRate: 0.01
+  # --gc. Also sets gc-keepalive of the clients, in config:clients/configs and in the local
+  # config of cacheman on each CI node.
   gc:
     enabled: false
   # --links-content: objects above thresholdBytes go to the client as signed Cloud Storage
@@ -152,10 +154,10 @@ gcCollector:
   schedule: "0 2 * * *"
   # true for `gc undo` and `gc backfill`; then wait for or delete the active Job.
   suspend: false
-  # The collector's app profile; must equal the one of components/gc.
-  bigtableAppProfile: abfs-gc
   # Delete mode only, as --delete-types; required there. Widen from the top of the graph
-  # down: commit, project-status and build types, then trees and deep trees, then blobs.
+  # down, each step after clean cycles, in the three stages of GCP_GC.md "Operator
+  # rules": the commit, build and other metadata types, then add the tree, eval and
+  # patch types, then blob.
   deleteTypes: []
   # Memory request and limit. GOMEMLIMIT is 90 % of it. At least 1.4 x the report's
   # keys_bytes + edges_bytes + map_rows_bytes; 24Gi covers about 10^8 objects.
@@ -164,6 +166,10 @@ gcCollector:
   cpuRequest: 4
   # activeDeadlineSeconds of each Job. The window of the GC alerts grows with it.
   deadlineSeconds: 14400
+  # --retention, up to six digits and m or h, such as 360h: how long build, build-start and
+  # unmount refs, and what they reach, stay after they were written, and eval map rows
+  # after they were written or used. Empty passes no flag: the binary default, 720h.
+  retention: ""
   # Placement, as for bootstrap.computeClass. The server class runs in the Bigtable zone.
   computeClass: abfs-server
   nodeSelector: {}
@@ -261,9 +267,10 @@ bootstrap:
   enabled: true
   deadlineSeconds: 1500
   backoffLimit: 3
-  # Written to config:clients/configs. Never disable-tls, root-ca-file or
-  # partial-clone here. manifest-server, manifest-scheme and manifest-project-name come
-  # from pusher.pool.manifest; set them here only to override that.
+  # Written to config:clients/configs by a release with server.enabled. Never disable-tls,
+  # root-ca-file or partial-clone here. manifest-server, manifest-scheme and
+  # manifest-project-name come from pusher.pool.manifest; set them here only to override
+  # that. gc-keepalive follows server.gc.enabled and cannot be set here.
   clientConfig:
     sync.auto-setup: true
     force-workspaces: true
