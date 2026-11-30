@@ -299,6 +299,7 @@ The sections `live_mounts`, `workspaces` and `snapshots` report the pins:
 | 4 | The cycle refused to delete and only condemned (`delete.refused`) | delete |
 | 5 | A worker error stopped the delete step (`delete.step.error`); the next cycle deletes the keys it did not reach | delete |
 | 6 | The chunk step deleted no chunks of a delete record past the undo window (`delete.chunks.skipped`, `records_skipped`), could not list the records (`list_failed`), or left a record without its flag a day past the undo window (`unflagged`; the cause is in `errors`, `error_sample`, `record_errors`, `delete_refused` or `unknown_depot`) | delete |
+| 7 | The [time budget](#time-budget) of `--deadline` ran out before the chunk step or the delete step finished (`delete.budget.out_of_time`); the cycle condemned and completed its list, and the next cycle continues | delete |
 
 A chunk step that skips while every record is younger than the undo window, as in the first 7 days of delete mode, exits 0.
 
@@ -405,7 +406,7 @@ A delete cycle:
 2. Removes the refs past their retention (see [Ref removal](#ref-removal)).
 3. Runs the delete checks. When one fails, the cycle lists the reason in `delete.refused`, logs `GC cycle <n> does not delete and only condemns: <reason>` and goes on as a condemn cycle: it skips step 6 and still condemns and completes its list.
 4. Clears the markers of the live objects, as a condemn cycle does.
-5. Runs the [chunk step](#chunk-step) for the delete records of earlier cycles, also in a cycle whose deletes were refused.
+5. Runs the [chunk step](#chunk-step) for the delete records of earlier cycles, also in a cycle whose deletes were refused. With `--deadline`, steps 5 and 6 stop when their [time budget](#time-budget) runs out.
 6. Reads the heartbeats again; the checks of the servers must hold again on this read. Then it deletes: the map rows first, then the objects level by level, each object after its parents. Before the deletes of each batch of up to 2,000 keys it writes a [delete record](#delete-records) to the bucket. The `abfsgc` row of each deleted object goes too, unless the object was written again since the start of the grace. A key whose delete had no clear outcome is read again at the end of the step; one still present keeps its marker. A read that fails stops the cycle before its list; the next cycle plans from the markers and deletes.
 7. Condemns what is still unreachable, was not deleted and holds no marker of a complete list, as a condemn cycle does, and completes its list.
 8. Removes the lists, delete records and ref records of old cycles.
@@ -416,18 +417,34 @@ So an object is deleted at the earliest a hold after the list that condemned it 
 
 ### Flags of delete mode
 
-Only `--delete` takes `--delete-types` and `--accept-mounts-without-keepalive`; the other modes reject them. The flags of the dry run and the condemn mode apply as well.
+Only `--delete` takes `--delete-types`, `--accept-mounts-without-keepalive` and `--deadline`; the other modes reject them. The flags of the dry run and the condemn mode apply as well.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--expected-replicas`, `--min-replicas`, `--max-replicas` | | As in condemn mode; one of the first two is required |
 | `--delete-types` | every type | Object types, separated by commas, that the cycle may delete. Others are kept, with every object they link |
 | `--accept-mounts-without-keepalive` | off | Delete blobs, trees and eval objects while live mounts run without `gc-keepalive`; the check then only warns (see [Client caches](#client-caches)) |
+| `--deadline` | no limit | The time from the start of the command by which the run must end, such as the `activeDeadlineSeconds` of its Kubernetes Job; longer than 10 minutes. See [Time budget](#time-budget) |
 | `--mount-idle`, `--build-retention` | `336h`, `720h` | As in the dry run; delete mode removes the refs past them |
 | `--snapshot-retention` | `720h` | Keep what a snapshot ref reaches, with the commits its mount was pinned to, for this time after the ref was written; delete mode removes older snapshot refs. All modes read it |
 | `--gcp-client-metrics` | off | Export the client library metrics to Cloud Monitoring |
 
 These are fixed: the delete step deletes at most 2,000 objects per second, with 32 conditional deletes in flight over the 16 key ranges; the chunk step deletes at most 500 chunks per second, and only those of records at least 7 days old, far longer than the 10 minute lifetime of signed chunk URLs, and repeats the `abfsgc` row deletes of a record from 15 minutes after it; one attempt of a Bigtable write has a deadline of 30 seconds, a list object that plus its size at 8 MiB/s.
+
+### Time budget
+
+A cycle that runs as a Job with a deadline must write its list before the Job is stopped, or no cycle condemns anything new until the backlog of deletes fits into one run. With `--deadline`, the chunk step and the delete step share one budget: they stop before the deadline by 10 minutes plus the time to write the list and the markers of the objects the cycle condemns, at 8 MiB/s and 5,000 markers per second. The 10 minutes cover the start of the pod, the batches in flight when the steps stop, and the steps after the markers. Ref removal and the steps before the chunk step have no budget; their time counts against it. Set `--deadline` to the deadline of the Job.
+
+When the budget runs out, the steps start no more batches and no more records, and the cycle condemns and completes its list as after a full step:
+
+* the delete step checks the budget between batches: a batch whose delete record is written is sent in full, so every key a record names is deleted by the cycle that wrote it, and the chunk step deletes its chunks no earlier than 7 days after that record;
+* keys not sent (`not_sent`) and map rows not sent (`map_rows_not_sent`), with the keys below them or at an end of such a map row (`blocked`), keep their markers and are deleted by a later cycle;
+* delete records the chunk step did not finish keep no flag and count in `delete.chunks.records_not_reached`; such a record counts in `unflagged` only when one of its keys failed before the stop;
+* when the stop left any of this work, `delete.budget.out_of_time` is true, the log has `GC cycle <n> ran out of its time budget of <s> s and leaves <r> delete records, <m> map rows and <k> keys not sent to the next cycle`, and the run exits 7. A budget that runs out after the last work the steps could do leaves the outcome as it was.
+
+The report has `delete.budget` with the `deadline`, the `reserve_seconds`, the budget in `seconds` and `out_of_time`.
+
+A backlog larger than one run, as in the first delete cycles on an old store, after a pause of the collector or after `--delete-types` was widened, takes several cycles, and no cycle ends with the result `ok` until it is gone; the sum of `delete.step.not_sent` and `delete.step.blocked` falls from one cycle to the next. When it does not, the store gets more garbage a day than one run deletes, about 2,000 objects per second of budget: give the Job a longer deadline. Without `--deadline` the steps run to the end.
 
 ### The hold
 
@@ -563,8 +580,9 @@ The section `delete` holds:
 | `refused`, `warnings` | why the cycle did not delete, and the checks that options turned into warnings |
 | `too_new` | the check of the objects the consistency scan found without an `abfsgc` row because they were written during it: `keys` checked, which equals `consistency.too_new` unless the scan stopped waiting for the checks; `not_hashes`; `gone`, deleted again before the check; `without_gc_row`, with up to 10 `samples`, which are a sample and not the lowest keys. When the check failed, it counts the objects checked before, and the reason is in `refused` |
 | `plan` | what the cycle planned to delete |
-| `step` | the record prefix; the objects deleted per type and their bytes; `not_matched` with samples, each of which should have a rescue log line of a server; `gone`; `blocked` (below a key that was not deleted); `type_not_allowed`; keys of unknown outcome; `abfsgc` rows and map rows deleted and kept; the time of the first 100 levels per key range |
+| `step` | the record prefix; the objects deleted per type and their bytes; `not_matched` with samples, each of which should have a rescue log line of a server; `gone`; `blocked` (below a key that was not deleted); `type_not_allowed`; `not_sent` and `map_rows_not_sent` (left by the [time budget](#time-budget)); keys of unknown outcome; `abfsgc` rows and map rows deleted and kept; the time of the first 100 levels per key range |
 | `chunks` | the chunk step |
+| `budget` | with `--deadline`: the deadline, the reserve for the list and the markers, the budget of the chunk and delete steps in seconds, and `out_of_time` when it ran out (see [Time budget](#time-budget)) |
 | `refs` | the ref removal |
 | `records_removed` | the delete records removed |
 
@@ -743,7 +761,7 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 
 | Metric | Labels | Value |
 | --- | --- | --- |
-| `abfs_gc_cycle_end_timestamp_seconds` | `mode`, `result` | The end of the cycle in seconds since the epoch; `result` is `ok`, `condemn_refused`, `delete_refused`, `delete_stopped`, `chunks_skipped` (status 3 to 6) or `error` (status 1, or a signal) |
+| `abfs_gc_cycle_end_timestamp_seconds` | `mode`, `result` | The end of the cycle in seconds since the epoch; `result` is `ok`, `condemn_refused`, `delete_refused`, `delete_stopped`, `chunks_skipped`, `delete_out_of_time` (status 3 to 7) or `error` (status 1, or a signal) |
 | `abfs_gc_cycle_keys` | `mode`, `action` | `condemned`: `condemn.condemned`, in condemn and delete mode; `deleted`: `delete.step.deleted`, in delete mode |
 | `abfs_gc_cycle_chunks_deleted` | `depot` | `bigtable`: `delete.chunks.chunk_rows_deleted`; `bucket`: `delete.chunks.bucket_objects_deleted`; delete mode only |
 

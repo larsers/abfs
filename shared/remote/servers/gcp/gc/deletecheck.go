@@ -53,8 +53,13 @@ type DeleteOpts struct {
 	DeleteRate    float64
 	DeleteWorkers int
 	ChunkRate     float64
+	// Deadline is when the run must end. The chunk and delete steps stop in
+	// time for the cycle to condemn; zero means no limit.
+	Deadline time.Time
 	// StartDelay pauses the cycle before the delete step, for tests.
 	StartDelay time.Duration
+	// Now replaces the clock of the time budget, for tests.
+	Now func() time.Time
 }
 
 // DefaultDeleteOpts returns the default options.
@@ -105,6 +110,7 @@ type DeleteReport struct {
 	PlanError string            `json:"plan_error,omitempty"`
 	Step      *DeleteStepReport `json:"step,omitempty"`
 	Chunks    *ChunkStepReport  `json:"chunks,omitempty"`
+	Budget    *BudgetReport     `json:"budget,omitempty"`
 	Refs      *RefRemovalReport `json:"refs,omitempty"`
 	// RecordsRemoved counts the flagged delete records of older cycles removed.
 	RecordsRemoved int64 `json:"records_removed"`

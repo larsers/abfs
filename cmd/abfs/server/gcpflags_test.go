@@ -98,6 +98,7 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--dry-run", "--accept-mounts-without-keepalive"}, "only delete mode takes --accept-mounts-without-keepalive"},
 		{[]string{"--dry-run", "--delete-types=commit"}, "only delete mode takes --delete-types"},
 		{[]string{"--condemn", "--min-replicas=2", "--delete-start-delay=5m"}, "only delete mode takes --delete-start-delay"},
+		{[]string{"--condemn", "--min-replicas=2", "--deadline=4h"}, "only delete mode takes --deadline"},
 		// Delete mode implies the condemn and takes its checks.
 		{[]string{"--delete"}, "invalid expected replicas 0"},
 		{[]string{"--delete", "--condemn", "--min-replicas=2"}, "pass one of --dry-run, --condemn and --delete"},
@@ -105,6 +106,10 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--delete", "--min-replicas=2"}, ""},
 		{[]string{"--delete", "--min-replicas=2", "--delete-types=commit,blob", "--accept-mounts-without-keepalive", "--delete-start-delay=5m"}, ""},
 		{[]string{"--delete", "--min-replicas=2", "--delete-types=commits"}, `invalid object type "commits"`},
+		// The deadline must leave the steps some time after the reserve.
+		{[]string{"--delete", "--min-replicas=2", "--deadline=4h"}, ""},
+		{[]string{"--delete", "--min-replicas=2", "--deadline=10m"}, "invalid deadline 10m0s: it must be longer than the reserve of 10m0s"},
+		{[]string{"--delete", "--min-replicas=2", "--deadline=-1h"}, "invalid deadline -1h0m0s"},
 		{[]string{"--delete", "--min-replicas=2", "--chunk-delay=1h"}, "unknown flag: --chunk-delay"},
 	}
 	for _, tt := range tests {
@@ -136,6 +141,8 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 	require.Equal(t, 30*time.Second, c.opts.WriteDeadline)
 	require.True(t, c.opts.Consistency)
 	require.Zero(t, c.opts.StartDelay)
+	require.Zero(t, c.deadline)
+	require.True(t, c.opts.Deadline.IsZero())
 	// The pause before the delete step is for tests and not in the help.
 	require.True(t, fl.Lookup("delete-start-delay").Hidden)
 	require.NotContains(t, fl.FlagUsages(), "delete-start-delay")
