@@ -33,12 +33,11 @@ import (
 )
 
 const (
-	DefaultGrace          = 72 * time.Hour
-	DefaultMountIdle      = 336 * time.Hour
-	DefaultBuildRetention = 720 * time.Hour
-	DefaultMapRetention   = 720 * time.Hour
-	DefaultLongestPush    = 3 * time.Hour
-	DefaultScanShards     = 16
+	DefaultGrace       = 72 * time.Hour
+	DefaultMountIdle   = 336 * time.Hour
+	DefaultRetention   = 720 * time.Hour
+	DefaultLongestPush = 3 * time.Hour
+	DefaultScanShards  = 16
 
 	DefaultSnapshotRetention = 720 * time.Hour
 
@@ -51,12 +50,12 @@ type DryRunOpts struct {
 	// Grace keeps every object written or touched within it before the
 	// snapshot, and everything such an object reaches.
 	Grace time.Duration
-	// MountIdle, BuildRetention, SnapshotRetention and MapRetention are how
-	// long the refs and map rows stay roots after their last write or use.
+	// MountIdle, Retention and SnapshotRetention are how long the refs and
+	// map rows stay roots after their last write or use. Retention covers
+	// the build, build-start and unmount refs and the eval map rows.
 	MountIdle         time.Duration
-	BuildRetention    time.Duration
+	Retention         time.Duration
 	SnapshotRetention time.Duration
-	MapRetention      time.Duration
 	LongestPush       time.Duration
 	// Consistency reads the meta family of every object row; tests turn it off.
 	Consistency   bool
@@ -77,9 +76,8 @@ func DefaultDryRunOpts() DryRunOpts {
 	return DryRunOpts{
 		Grace:             DefaultGrace,
 		MountIdle:         DefaultMountIdle,
-		BuildRetention:    DefaultBuildRetention,
+		Retention:         DefaultRetention,
 		SnapshotRetention: DefaultSnapshotRetention,
-		MapRetention:      DefaultMapRetention,
 		LongestPush:       DefaultLongestPush,
 		Consistency:       true,
 		Shards:            DefaultScanShards,
@@ -94,9 +92,8 @@ func (o *DryRunOpts) Validate() error {
 		name  string
 		value time.Duration
 	}{
-		{"grace", o.Grace}, {"mount idle time", o.MountIdle}, {"build retention", o.BuildRetention},
-		{"snapshot retention", o.SnapshotRetention},
-		{"map retention", o.MapRetention}, {"lease duration", o.LeaseDuration},
+		{"grace", o.Grace}, {"mount idle time", o.MountIdle}, {"retention", o.Retention},
+		{"snapshot retention", o.SnapshotRetention}, {"lease duration", o.LeaseDuration},
 		{"write deadline", o.WriteDeadline},
 	} {
 		if d.value <= 0 {
@@ -157,9 +154,8 @@ type Report struct {
 type Settings struct {
 	GraceHours             float64 `json:"grace_hours"`
 	MountIdleHours         float64 `json:"mount_idle_hours"`
-	BuildRetentionHours    float64 `json:"build_retention_hours"`
+	RetentionHours         float64 `json:"retention_hours"`
 	SnapshotRetentionHours float64 `json:"snapshot_retention_hours"`
-	MapRetentionHours      float64 `json:"map_retention_hours"`
 	// CacheTTLHours is the largest cache TTL of the servers that may have
 	// run within the grace.
 	CacheTTLHours    float64 `json:"cache_ttl_hours"`
@@ -318,7 +314,7 @@ func runCycle(ctx context.Context, sp *spanner.Client, bt *bigtable.Client, objs
 			res.Report.Delete = &DeleteReport{PlanError: holds.describe()}
 		default:
 			eligible, lists := holds.eligible(res.markers, res.unreachable, res.Report.SnapshotTime, res.Report.LiveMounts.longestTouch, o)
-			res.plan = planDeletes(res, eligible, lists, res.Report.SnapshotTime.Add(-o.MapRetention).UnixMicro(), allows)
+			res.plan = planDeletes(res, eligible, lists, res.Report.SnapshotTime.Add(-o.Retention).UnixMicro(), allows)
 			res.Report.Delete = &DeleteReport{Plan: res.plan.report}
 		}
 	}
@@ -358,9 +354,8 @@ func (d *dryRun) run(ctx context.Context) (*Result, error) {
 		Settings: Settings{
 			GraceHours:             o.Grace.Hours(),
 			MountIdleHours:         o.MountIdle.Hours(),
-			BuildRetentionHours:    o.BuildRetention.Hours(),
+			RetentionHours:         o.Retention.Hours(),
 			SnapshotRetentionHours: o.SnapshotRetention.Hours(),
-			MapRetentionHours:      o.MapRetention.Hours(),
 			LongestPushHours:       o.LongestPush.Hours(),
 			Shards:                 o.Shards,
 		},
@@ -486,7 +481,7 @@ func (d *dryRun) run(ctx context.Context) (*Result, error) {
 			recent.Roots++
 		}
 	}
-	r.Maps = m.markMaps(g, maps.rows, snapshot.Add(-o.MapRetention).UnixMicro())
+	r.Maps = m.markMaps(g, maps.rows, snapshot.Add(-o.Retention).UnixMicro())
 	for class, mc := range r.Maps {
 		d.root(rootMapPrefix + string(class)).Roots = mc.Live
 	}

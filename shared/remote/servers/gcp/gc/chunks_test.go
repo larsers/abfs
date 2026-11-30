@@ -517,6 +517,163 @@ func TestChunkStep_StopsBeforeLeaseExpiry(t *testing.T) {
 	}
 }
 
+// A chunk step whose budget runs out starts no key after that and flags no
+// record it did not finish. Those records do not count as unflagged, also a
+// day past the undo window, and the next step finishes them.
+func TestChunkStep_StopsWhenOutOfTime(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	var f *chunkFixture
+	var end time.Time
+	log := &callLog{rangeOf: func(string) int { return 0 }}
+	var rowDeletes atomic.Int32
+	log.after = func(c call) {
+		if c.table == chunksTableName && rowDeletes.Add(1) == 1 {
+			f.clock.Store(end.UnixNano())
+		}
+	}
+	f = newChunkFixture(t, log.options()...)
+	h := testHashes(4)
+	descs := make(map[Hash][]byte)
+	for _, k := range h {
+		descs[k] = f.chunked(k, "u")
+		f.deleteRow(objectsTable, k)
+	}
+	names := []string{f.record(0, h[:2], descs), f.record(1, h[2:], descs)}
+	f.later()
+	f.clock.Add(int64(24 * time.Hour))
+	end = time.Unix(0, f.clock.Load()).Add(time.Minute)
+
+	d := f.deleter(f.lease, func(o *DeleteOpts) { o.DeleteWorkers = 1 })
+	d.end = end
+	require.NoError(d.deleteChunks(ctx, stepCycle+1))
+	require.True(d.timeUp.Load())
+	rep := d.rep.Chunks
+	require.Equal(int64(2), rep.RecordsNotReached)
+	require.Zero(rep.RecordsDone)
+	require.Zero(rep.Unflagged)
+	require.Equal(int64(1), rep.ChunkRowsDeleted)
+	require.Equal(int64(1), rep.BucketObjectsDeleted)
+	for _, name := range names {
+		require.Empty(f.flagOf(name))
+	}
+
+	d = f.deleter(f.lease, func(o *DeleteOpts) { o.DeleteWorkers = 1 })
+	require.NoError(d.deleteChunks(ctx, stepCycle+2))
+	rep = d.rep.Chunks
+	require.Zero(rep.RecordsNotReached)
+	require.Equal(int64(2), rep.RecordsDone)
+	for _, name := range names {
+		require.Equal(fmt.Sprint(stepCycle+2), f.flagOf(name))
+	}
+	for _, k := range h {
+		row, obj := chunkNames(k, "u")
+		require.False(f.rowExists(chunksTableName, row))
+		require.False(f.objectExists(obj))
+	}
+}
+
+// A record with a key that failed before the budget ran out stays unflagged
+// a day past the undo window, so the cycle exits as for any such record and
+// not as out of time. Here the first key names a chunk of a depot the step
+// does not know.
+func TestChunkStep_OutOfTimeKeepsAFailedRecordUnflagged(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	var f *chunkFixture
+	var end time.Time
+	log := &callLog{rangeOf: func(string) int { return 0 }}
+	var gcRowDeletes atomic.Int32
+	log.after = func(c call) {
+		// The first key has only its gc row delete.
+		if c.table == TableName && gcRowDeletes.Add(1) == 1 {
+			f.clock.Store(end.UnixNano())
+		}
+	}
+	f = newChunkFixture(t, log.options()...)
+	h := testHashes(3)
+	descs := make(map[Hash][]byte)
+	f.object(h[0], "blob", nil)
+	descs[h[0]] = f.descriptor(h[0], []byte(`[{"size":3,"depot":"mem","id":"x"}]`))
+	f.deleteRow(objectsTable, h[0])
+	for _, k := range h[1:] {
+		descs[k] = f.chunked(k, "u")
+		f.deleteRow(objectsTable, k)
+	}
+	name := f.record(0, h, descs)
+	f.later()
+	f.clock.Add(int64(24 * time.Hour))
+	end = time.Unix(0, f.clock.Load()).Add(time.Minute)
+
+	d := f.deleter(f.lease, func(o *DeleteOpts) { o.DeleteWorkers = 1 })
+	d.end = end
+	d.rep.Budget = &BudgetReport{}
+	require.NoError(d.deleteChunks(ctx, stepCycle+1))
+	require.True(d.timeUp.Load())
+	c := d.rep.Chunks
+	require.Equal(int64(1), c.UnknownDepot)
+	require.Equal(int64(1), c.RecordsNotReached)
+	require.Equal(int64(1), c.Unflagged)
+	require.Empty(f.flagOf(name))
+	d.endBudget(stepCycle + 1)
+	require.True(d.rep.Budget.OutOfTime)
+	r := &Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: d.rep}
+	require.Equal(OutcomeChunksSkipped, r.Outcome())
+}
+
+// A delete step whose budget runs out during the first delete of its only
+// batch deletes every key of the batch, so no key of its record is left to a
+// later cycle, and the cycle is not out of time. The chunk step deletes the
+// chunks of the keys no earlier than an undo window after their record.
+func TestDeleteStep_OutOfTimeKeepsTheUndoWindow(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	var f *chunkFixture
+	var end time.Time
+	var armed atomic.Bool
+	log := &callLog{rangeOf: func(string) int { return 0 }}
+	var objectDeletes atomic.Int32
+	log.after = func(c call) {
+		if armed.Load() && c.table == objectsTable && objectDeletes.Add(1) == 1 {
+			f.clock.Store(end.UnixNano())
+		}
+	}
+	f = newChunkFixture(t, log.options()...)
+	h := testHashes(4)
+	for _, k := range h {
+		f.chunked(k, "u")
+	}
+	res := f.mark(nil)
+	d := f.deleter(f.lease, func(o *DeleteOpts) { o.DeleteWorkers = 1 })
+	end = time.Unix(0, f.clock.Load()).Add(time.Minute)
+	d.end = end
+	d.rep.Budget = &BudgetReport{}
+	armed.Store(true)
+	_, err := d.deleteStep(ctx, f.lease, res)
+	armed.Store(false)
+	require.NoError(err)
+	require.Equal(int32(len(h)), objectDeletes.Load())
+	require.Equal(int64(len(h)), d.rep.Step.Deleted)
+	require.Zero(d.rep.Step.NotSent)
+	require.Equal(int64(1), d.rep.Step.RecordsWritten)
+	d.endBudget(stepCycle)
+	require.False(d.rep.Budget.OutOfTime)
+	for _, k := range h {
+		require.False(f.rowExists(objectsTable, k.String()), k)
+	}
+	attrs, err := f.bucket.Object(recordObjectName(DefaultStateName, stepCycle, 1, 0, 0)).Attrs(ctx)
+	require.NoError(err)
+
+	f.clock.Store(attrs.Created.Add(undoWindow - time.Minute).UnixNano())
+	rep := f.chunkStepOK(nil)
+	require.Equal(int64(1), rep.RecordsWaiting)
+	require.Zero(rep.ChunkRowsDeleted)
+	f.clock.Store(attrs.Created.Add(undoWindow + time.Minute).UnixNano())
+	rep = f.chunkStepOK(nil)
+	require.Equal(int64(1), rep.RecordsDone)
+	require.Equal(int64(len(h)), rep.ChunkRowsDeleted)
+}
+
 // A bucket chunk under a hold or a retention is not deleted, and one whose
 // delete the bucket refuses stays: a refusal answered as a failed
 // precondition while the generation and metageneration are the ones read,

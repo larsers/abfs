@@ -13,13 +13,13 @@ Garbage collection is off by default. Three parts take part when it is on:
 **Roots.** The collector keeps everything that a root reaches:
 
 * every ref of every project, such as branches, tags and `HEAD`;
-* the refs that clients write in the project `abfs-meta`: mount refs within `--mount-idle` and workspace refs, snapshot refs for `--snapshot-retention` after their last write, and build and unmount refs within their retention; the mount refs of live mounts, workspace refs and snapshot refs also keep the commits that the pinned manifest of their mount names. The mount ref of a mount that `abfs unmount` ended keeps only its mount details, until it goes with its unmount ref after `--build-retention` or at `--mount-idle`, whichever comes first;
-* map rows, such as cached build results, within their retention;
+* the refs that clients write in the project `abfs-meta`: mount refs written within 14 days and workspace refs, snapshot refs for 30 days after their last write, and build and unmount refs within `--retention` (default `720h`); the mount refs of live mounts, workspace refs and snapshot refs also keep the commits that the pinned manifest of their mount names. The mount ref of a mount that `abfs unmount` ended keeps only its mount details, until it goes with its unmount ref after `--retention` or 14 days after its last write, whichever comes first;
+* map rows, such as cached build results, within their retention: eval map rows for `--retention` after their last use;
 * every object written or used within the grace period (`--grace`, default `72h`).
 
 **Mark.** Each server writes, for every object it stores, a row in the Bigtable table `abfsgc` with the objects it links (its GC edges). The collector reads every ref at one snapshot time, scans the `abfsgc` table and marks in memory everything the roots reach. What stays unmarked is unreachable. It reads no object content.
 
-**Grace.** A new object is unreachable for a while: an upload stores the children of a commit before the ref that links it, clients reuse hashes they hold, and a server records a use of an object at most once per `--gc-touch-interval`. So an object counts as garbage only when it was neither written nor used within `--grace`; [Root classes](#root-classes) gives the smallest value the command accepts.
+**Grace.** A new object is unreachable for a while: an upload stores the children of a commit before the ref that links it, clients reuse hashes they hold, and a server records a use of an object at most once per touch interval of 36 hours. So an object counts as garbage only when it was neither written nor used within `--grace`, which must be at least `72h` (see [Operator rules](#operator-rules)).
 
 **Condemn, rescue, delete.** Nothing is deleted in the cycle that finds it unreachable, nor for a hold after that:
 
@@ -36,7 +36,7 @@ cycle D+8   delete the chunks recorded in cycle D, in the first cycle whose chun
 
 A rescue shows that an object was still in use, so the delete, a conditional write on the marker, does not match. A marker of a complete list is never written again, so an object that stays unreachable keeps the number of the cycle that first condemned it. Large objects keep chunks in the table `chunks` and in the bucket; these go 7 days or more after the first delete record that names their object, so that a reader that already started still finds them and `gc undo` can bring the object back.
 
-**Client content.** A mount of a client with `gc-keepalive` rewrites its mount ref every 15 minutes and sends the hashes of what it holds to the server every 18 hours, which keeps them used. Cacheman with `gc-keepalive` keeps content a client wrote out of eviction until a server confirmed it holds the object. At a start it checks its cache without touching it, and keeps what the server lacks out of eviction for 96 hours without pushing it, so that a mount that holds it can name it. `abfs ws snapshot` writes a ref for the snapshot, which keeps it for `--snapshot-retention` after its last `ws snapshot` or `--restore`.
+**Client content.** A mount of a client with `gc-keepalive` rewrites its mount ref every 15 minutes and sends the hashes of what it holds to the server every 18 hours, which keeps them used. Cacheman with `gc-keepalive` keeps content a client wrote out of eviction until a server confirmed it holds the object. At a start it checks its cache without touching it, and keeps what the server lacks out of eviction for 96 hours without pushing it, so that a mount that holds it can name it. `abfs ws snapshot` writes a ref for the snapshot, which keeps it for 30 days after its last `ws snapshot` or `--restore`.
 
 **Servers.** Each server with `--gc` writes a heartbeat row to the Spanner table `AbfsGcServers` with the version of the GC rules it follows, its settings, whether it lost a record of a use (a touch) of an object or of a map row, and its stop. The collector refuses to condemn when the number of server hosts does not match, and refuses to delete when any server that ran within the grace followed an older version of the GC rules or ran with settings that break the timing rules. The hold of the markers rests on no touch that a server buffers, so a crash, a lost touch or a pause of a server refuses nothing; lost touches are reported in the heartbeat row and the metrics.
 
@@ -64,7 +64,7 @@ Garbage collection is off unless it is turned on, on the servers and on the clie
 1. Run `abfs server gcp init --gc` to add the garbage collector resources. A server with `--gc` refuses to start without them.
 2. Restart every server with `--gc`. From then on each new object gets its `abfsgc` row.
 3. Run `abfs server gcp gc backfill` for the objects added before. Start it after the last server was restarted with `--gc`, so that no object is added without a row after the scan passed its key.
-4. Turn on the client option `gc-keepalive`, for all clients at once in the central client configuration (`abfs edit config:clients/configs`, see the [System Admin doc](README.md)) with `gc-keepalive: true` under `config:`, or per client with `abfs config`. Set it in the configuration cacheman starts from as well as in the one the mounts start from. Mounts started after the change rewrite their mount ref every 15 minutes, a fixed interval that their mount details record (a configuration that still sets `gc-keepalive-ref-interval` loads, and the key is ignored), and send the hashes of what they hold to the server every `gc-keepalive-touch-interval` (default `18h`), at most 10,000 hashes per second. A send that fails is tried again after 5 minutes, then after twice the previous wait, up to half the touch interval, until one works. The touch interval applies only with `gc-keepalive`; `0` turns the sends off.
+4. Turn on the client option `gc-keepalive`, for all clients at once in the central client configuration (`abfs edit config:clients/configs`, see the [System Admin doc](README.md)) with `gc-keepalive: true` under `config:`, or per client with `abfs config`. Set it in the configuration cacheman starts from as well as in the one the mounts start from. Mounts started after the change rewrite their mount ref every 15 minutes, a fixed interval that their mount details record (a configuration that still sets `gc-keepalive-ref-interval` loads, and the key is ignored), and send the hashes of what they hold to the server every 18 hours, at most 10,000 hashes per second. A send that fails is tried again after 5 minutes, then after twice the previous wait, up to 9 hours, until one works.
 5. Run `abfs server gcp gc run --dry-run` on the job's schedule while seeding and builds run, and check each report: no `replicas.warnings`, no `consistency.missing_gc_rows`, no `objects.outdated_rows`, and the dangling edges and roots.
 6. When the dry runs are clean, run `abfs server gcp gc run --condemn` on the same schedule instead (see [Condemn mode](#condemn-mode)).
 7. Prepare delete mode: a Bigtable instance with one cluster (see [Delete checks](#delete-checks)), an [app profile](#app-profile-of-the-collector) and the [permissions](#permissions-of-the-collector) of the collector, and a bucket with versioning off and no retention policy.
@@ -130,7 +130,7 @@ After the removal, `objects` has the families `data` and `meta`, the instance ha
 
 ### Upgrades
 
-* Each server writes the version of the GC rules it follows into its heartbeat row (version 3 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
+* Each server writes the version of the GC rules it follows into its heartbeat row (version 4 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
 * A server change that the delete rule depends on raises the version, so the rule above covers later upgrades too.
 * Use the same or a newer version for the collector than for the servers: an `abfsgc` row with an object type the collector does not know, or of newer edge rules, stops the condemn.
 
@@ -189,6 +189,13 @@ The service account that runs the `gc` commands needs:
 
 Role contents: [Bigtable roles](https://docs.cloud.google.com/iam/docs/roles-permissions/bigtable) and [Cloud Storage roles](https://docs.cloud.google.com/iam/docs/roles-permissions/storage). A missing permission on a delete check refuses the deletes of the cycle and names the permission. Without `storage.buckets.get` the chunk step deletes no chunks.
 
+Run `gc undo` with this service account too. It takes the lease in `AbfsGcState`, writes the `objects`, `abfsgc`, `chunks` and map rows back and sets the `abfs-undo` metadata on bucket chunks, so an identity that can only read, such as one with `roles/storage.objectViewer`, cannot run it. From a workstation, have the Application Default Credentials impersonate the account, which needs `roles/iam.serviceAccountTokenCreator` on it, then run the undo (see [Undo](#undo)):
+
+```sh
+gcloud auth application-default login --impersonate-service-account=<collector-service-account>
+abfs server gcp gc undo --cycle <n> [--through <m>] --project <project> --instance <spanner-instance> --bucket <bucket> --bt-app-profile abfs-gc
+```
+
 ## Fill the abfsgc table
 
 With `--gc` on, the server writes the `abfsgc` row of each object it adds. Objects added before that, or while it was off, have none. `abfs server gcp gc backfill` scans the `objects` table and writes the missing rows, and the rows whose edge rules are outdated for their object type; it reads every such object that is not a blob:
@@ -219,11 +226,11 @@ abfs server gcp gc run --dry-run --project <project> --instance <spanner-instanc
 
 1. Takes the lease in `AbfsGcState`, increments the cycle number and records the start and snapshot times. While another process holds a valid lease the command fails. The lease (5 minutes) is renewed while the cycle runs, and the cycle stops itself if the lease is lost or cannot be renewed in time.
 2. Reads the list records in `AbfsGcLists` and the server heartbeats (see [Heartbeat](#heartbeat)) in `AbfsGcServers`. It warns about each live server whose settings break the timing rules:
-   * a `--gc-touch-interval` of 0 or longer than half of `--grace`;
-   * a `--cache-ttl` of 0;
+   * a touch interval of 0 or longer than half of `--grace`;
+   * a cache TTL of 0;
    * GC rules older than the command's.
 
-   A live server is one that did not record a stop and whose last heartbeat is within its serve limit: two heartbeat intervals, 30 seconds and a minute of clock skew, 11 minutes 30 seconds at the default interval. A server stops serving 10 minutes 30 seconds after its last successful heartbeat, so a crashed server stops counting as live soon after. It also warns when `--grace` is shorter than the largest `--cache-ttl` of the servers that may have run within the grace plus `--longest-push`, and when no such server wrote a heartbeat; `settings.cache_ttl_hours` reports that largest TTL. A server may have run within the grace while it did not record a stop and its last heartbeat is less than 30 minutes before the start of the grace, or it stopped after that start. The warnings are in the report and the log; the condemn and delete modes refuse to run with any of them. The report counts the distinct host names among the live servers (`replicas.hosts`, the part of each ID before its last `-`) and their live rows per host (`replicas.rows_per_host`). A server that stops cleanly records the stop in its row, which then no longer counts as live (`replicas.stopped`).
+   A live server is one that did not record a stop and whose last heartbeat is within its serve limit: two heartbeat intervals, 30 seconds and a minute of clock skew, 11 minutes 30 seconds at the default interval. A server stops serving 10 minutes 30 seconds after its last successful heartbeat, so a crashed server stops counting as live soon after. It also warns when `--grace` is shorter than the largest cache TTL of the servers that may have run within the grace plus the longest push, and when no such server wrote a heartbeat; `settings.cache_ttl_hours` reports that largest TTL. A server may have run within the grace while it did not record a stop and its last heartbeat is less than 30 minutes before the start of the grace, or it stopped after that start. The warnings are in the report and the log; the condemn and delete modes refuse to run with any of them. The report counts the distinct host names among the live servers (`replicas.hosts`, the part of each ID before its last `-`) and their live rows per host (`replicas.rows_per_host`). A server that stops cleanly records the stop in its row, which then no longer counts as live (`replicas.stopped`).
 
    The command deletes the `AbfsGcServers` rows whose last heartbeat and stop are older than the longest of a day, the largest `--grace` of any condemn or delete cycle plus 10 hours, and its own `--grace` plus 10 hours (`replicas.servers_removed`); the 10 hours are an hour and the 9 hours before the window in which a lost map row touch is still reported (`replicas.map_row_loss_time`). Lost touches are reported, not checked.
 3. Reads every ref at one snapshot time, with low priority, and sorts the refs into retention classes (below).
@@ -239,24 +246,24 @@ abfs server gcp gc run --dry-run --project <project> --instance <spanner-instanc
 | --- | --- | --- |
 | Source | every ref outside the classes below, such as branches, tags and `HEAD`; `abfs/project-status`, `abfs/pushed-packs`, `config` and `acl` are counted separately | while the ref exists |
 | Workspaces | `refs/abfs/ws/...` of the project `abfs-meta`, and the revisions of the pinned manifest of the mount each snapshot was taken from | while the ref exists |
-| Snapshots | `refs/abfs/snapshot/...` of `abfs-meta` (see [Snapshot refs](#snapshot-refs)), and the revisions of the pinned manifest of the mount each snapshot was taken from | `--snapshot-retention` (default `720h`) since the ref was written |
-| Mounts | `refs/abfs/mount/...` of `abfs-meta`, and for live mounts the revisions of their pinned manifests (see [Mounts and unmounts](#mounts-and-unmounts)) | while the client rewrote the ref within `--mount-idle` (default `336h`); the ref of an ended mount, which keeps only its mount details, until it goes with its unmount ref after `--build-retention` or at `--mount-idle`, whichever comes first |
-| Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--build-retention` since the ref was written |
-| Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--build-retention` (default `720h`) since the ref was written |
-| Eval map rows | the request and the result | `--map-retention` (default `720h`) since the row was written or used |
+| Snapshots | `refs/abfs/snapshot/...` of `abfs-meta` (see [Snapshot refs](#snapshot-refs)), and the revisions of the pinned manifest of the mount each snapshot was taken from | 30 days since the ref was written |
+| Mounts | `refs/abfs/mount/...` of `abfs-meta`, and for live mounts the revisions of their pinned manifests (see [Mounts and unmounts](#mounts-and-unmounts)) | while the client rewrote the ref within 14 days; the ref of an ended mount, which keeps only its mount details, until it goes with its unmount ref after `--retention` or 14 days after its last write, whichever comes first |
+| Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--retention` since the ref was written |
+| Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--retention` (default `720h`) since the ref was written |
+| Eval map rows | the request and the result | `--retention` since the row was written or used |
 | Deep tree and digest map rows | the request and the result | while the tree of the request is reachable |
 | LFS map rows | the request and the result | always |
 | Recent objects | objects whose `abfsgc` row was written or touched within `--grace` (default `72h`) before the snapshot | `--grace` |
 | Empty objects | the empty file and the empty directory, which every server writes at start | always |
 
-Map rows with request types not listed are kept. A ref past its retention is no root; delete mode removes it (see [Ref removal](#ref-removal)). `--grace` must be longer than `--longest-push` (default `3h`, the longest git-pusher push or build upload), or the command refuses to run. It must also cover the largest `--cache-ttl` of the servers that may have run within it plus `--longest-push`, or condemn and delete cycles refuse (step 2 of [A cycle](#a-cycle)). Each server records its cache TTL in its heartbeat row, and the collector reads it there, as the [hold](#the-hold) of delete mode does. `--mount-idle` must be at least 1 hour, four times the interval at which clients rewrite their mount ref.
+Map rows with request types not listed are kept. A ref past its retention is no root; delete mode removes it (see [Ref removal](#ref-removal)). Condemn and delete cycles refuse when `--grace` is less than twice the touch interval of a server, or shorter than the largest cache TTL of the servers that may have run within it plus the longest push, 3 hours for the longest git-pusher push or build upload (step 2 of [A cycle](#a-cycle)). Each server records its touch interval and cache TTL in its heartbeat row, and the collector reads them there, as the [hold](#the-hold) of delete mode does.
 
 #### Mounts and unmounts
 
 A mount writes the ref `refs/abfs/mount/<prefix>/<start>` when it starts, where `<prefix>` is its `--ref-prefix` (default `user/<user>`) and `<start>` its start time in nanoseconds. `abfs unmount` writes `refs/abfs/unmount/<prefix>/<start>` after it stopped the processes that used the mount point, the mount daemon among them, unmounted it and, with `--rm`, removed the workspace. It sees and stops only the processes of the user who runs it: a copy of the mount in another mount namespace that processes of another user use, such as a container running as root with a bind mount of the workspace, does not keep the unmount from succeeding and outlives it (see [Limits of the garbage collector](#limits-of-the-garbage-collector)). A failed or refused unmount writes none, nor does an unmount that cannot read the mount details at the mount point or runs with `--no-mount-details`.
 
-* A mount ref without an unmount ref of the same name in the same project is a live mount: the revisions of its pinned manifest are roots, the [client cache checks](#client-caches) count it, and it stays live while the client rewrote the ref within `--mount-idle`. A mount that ended without `abfs unmount`, such as a crashed client, a killed daemon or a deleted pod, stays live that long.
-* A mount ref with such an unmount ref is an ended mount. It stays a root of its mount details, but its revisions are no roots and it counts in none of the `live_mounts` fields, so it refuses no deletes in the [client cache checks](#client-caches). The report counts these refs in `refs.mount.ended`. Delete mode removes the mount ref together with its unmount ref once that ref is past `--build-retention`, or when the mount ref is past `--mount-idle`, whichever comes first.
+* A mount ref without an unmount ref of the same name in the same project is a live mount: the revisions of its pinned manifest are roots, the [client cache checks](#client-caches) count it, and it stays live while the client rewrote the ref within 14 days. A mount that ended without `abfs unmount`, such as a crashed client, a killed daemon or a deleted pod, stays live that long.
+* A mount ref with such an unmount ref is an ended mount. It stays a root of its mount details, but its revisions are no roots and it counts in none of the `live_mounts` fields, so it refuses no deletes in the [client cache checks](#client-caches). The report counts these refs in `refs.mount.ended`. Delete mode removes the mount ref together with its unmount ref once that ref is past `--retention`, or when the mount ref was not written for 14 days, whichever comes first.
 * A workspace keeps the revisions of its mount through its workspace ref, not through the mount ref, so ending the mount does not affect it. A later mount of the same workspace or revision writes its own mount ref.
 
 ### Report
@@ -289,16 +296,18 @@ The sections `live_mounts`, `workspaces` and `snapshots` report the pins:
 
 ### Exit status
 
-`gc run` writes the report, then exits with the status of the first cause in this table. A dry run exits 0 or 1.
+`gc run` writes the report, then exits with the status of the first cause in this table. A dry run exits 0, 1 or 2.
 
 | Status | Cause | Modes |
 | --- | --- | --- |
 | 0 | Nothing refused, stopped or skipped | all |
-| 1 | The cycle failed: flags, app profile, backend, lease, a list not completed (`condemn.not_completed`), or the report could not be written | all |
+| 1 | The cycle failed: flag values the command rejects, such as a flag of another mode, app profile, backend, lease, a list not completed (`condemn.not_completed`), or the report could not be written | all |
+| 2 | A flag did not parse, such as an unknown flag or a value of the wrong type; the usage is on stderr, and no cycle ran and no report was written | all |
 | 3 | The cycle refused to condemn (`condemn.refused`) | condemn, delete |
 | 4 | The cycle refused to delete and only condemned (`delete.refused`) | delete |
 | 5 | A worker error stopped the delete step (`delete.step.error`); the next cycle deletes the keys it did not reach | delete |
 | 6 | The chunk step deleted no chunks of a delete record past the undo window (`delete.chunks.skipped`, `records_skipped`), could not list the records (`list_failed`), or left a record without its flag a day past the undo window (`unflagged`; the cause is in `errors`, `error_sample`, `record_errors`, `delete_refused` or `unknown_depot`) | delete |
+| 7 | The [time budget](#time-budget) of `--deadline` ran out before the chunk step or the delete step finished (`delete.budget.out_of_time`); the cycle condemned and completed its list, and the next cycle continues | delete |
 
 A chunk step that skips while every record is younger than the undo window, as in the first 7 days of delete mode, exits 0.
 
@@ -366,7 +375,7 @@ Give each server enough time to stop: the time the platform allows before it kil
 3. Deletes the rows of `AbfsGcLists` older than the cycle before whose marker no object holds (`condemn.records_removed`).
 4. Writes the list of the objects it condemns to `abfsgc/condemned/<state>/<cycle>` (the state is `default`): the unreachable objects without a marker, and those whose marker is of a cycle without a complete record, such as a cycle that stopped midway. An object whose marker has a complete record keeps it (`condemn.kept`): that value is what a later delete of the object matches. It records the list in `AbfsGcState` (`ListLocation`, `ListSnapshotTime`, `ListComplete` false) and inserts its row in `AbfsGcLists` without a completion time. The list is a binary object: a header with the cycle, the snapshot time, the run and the type names, then per object its 20-byte key, its type and its size, in key order, 29 bytes per object.
 5. Writes the markers of the objects of the list, in key order, in batches of 2,000, at most 5,000 per second. It marks only objects whose `objects` row the consistency scan read, so it never creates a row.
-6. Reads `AbfsGcServers` again after the last marker batch returned and takes the largest `--cache-ttl` of the servers that may have run within the grace before its snapshot. When one of them runs without the garbage collector hooks, has a `--cache-ttl` of 0 or follows an older version of the GC rules, or none wrote a row, the cycle does not complete its list: it lists the reasons in `condemn.not_completed` and fails, and a later cycle writes those markers again. Otherwise it sets `ListComplete` and the completion time in `AbfsGcState`, and the completion time (a commit time), the TTL and the number of markers in `AbfsGcLists`; `condemn.cache_ttl_hours` reports the TTL.
+6. Reads `AbfsGcServers` again after the last marker batch returned and takes the largest cache TTL of the servers that may have run within the grace before its snapshot. When one of them runs without the garbage collector hooks, has a cache TTL of 0 or follows an older version of the GC rules, or none wrote a row, the cycle does not complete its list: it lists the reasons in `condemn.not_completed` and fails, and a later cycle writes those markers again. Otherwise it sets `ListComplete` and the completion time in `AbfsGcState`, and the completion time (a commit time), the TTL and the number of markers in `AbfsGcLists`; `condemn.cache_ttl_hours` reports the TTL.
 7. Removes the list and `.live` objects of all but the newest 7 cycles.
 
 The list and its row in `AbfsGcLists` are written before any marker, and only a complete row makes a marker count for a delete. So a cycle that stops midway leaves markers without a complete record, which the next cycle writes again with its own number. The report section `condemn` counts the objects marked, per type, and their bytes.
@@ -405,7 +414,7 @@ A delete cycle:
 2. Removes the refs past their retention (see [Ref removal](#ref-removal)).
 3. Runs the delete checks. When one fails, the cycle lists the reason in `delete.refused`, logs `GC cycle <n> does not delete and only condemns: <reason>` and goes on as a condemn cycle: it skips step 6 and still condemns and completes its list.
 4. Clears the markers of the live objects, as a condemn cycle does.
-5. Runs the [chunk step](#chunk-step) for the delete records of earlier cycles, also in a cycle whose deletes were refused.
+5. Runs the [chunk step](#chunk-step) for the delete records of earlier cycles, also in a cycle whose deletes were refused. With `--deadline`, steps 5 and 6 stop when their [time budget](#time-budget) runs out.
 6. Reads the heartbeats again; the checks of the servers must hold again on this read. Then it deletes: the map rows first, then the objects level by level, each object after its parents. Before the deletes of each batch of up to 2,000 keys it writes a [delete record](#delete-records) to the bucket. The `abfsgc` row of each deleted object goes too, unless the object was written again since the start of the grace. A key whose delete had no clear outcome is read again at the end of the step; one still present keeps its marker. A read that fails stops the cycle before its list; the next cycle plans from the markers and deletes.
 7. Condemns what is still unreachable, was not deleted and holds no marker of a complete list, as a condemn cycle does, and completes its list.
 8. Removes the lists, delete records and ref records of old cycles.
@@ -416,35 +425,49 @@ So an object is deleted at the earliest a hold after the list that condemned it 
 
 ### Flags of delete mode
 
-Only `--delete` takes `--delete-types` and `--accept-mounts-without-keepalive`; the other modes reject them. The flags of the dry run and the condemn mode apply as well.
+Only `--delete` takes `--delete-types`, `--accept-mounts-without-keepalive` and `--deadline`; the other modes reject them. The flags of the dry run and the condemn mode apply as well.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--expected-replicas`, `--min-replicas`, `--max-replicas` | | As in condemn mode; one of the first two is required |
 | `--delete-types` | every type | Object types, separated by commas, that the cycle may delete. Others are kept, with every object they link |
 | `--accept-mounts-without-keepalive` | off | Delete blobs, trees and eval objects while live mounts run without `gc-keepalive`; the check then only warns (see [Client caches](#client-caches)) |
-| `--mount-idle`, `--build-retention` | `336h`, `720h` | As in the dry run; delete mode removes the refs past them |
-| `--snapshot-retention` | `720h` | Keep what a snapshot ref reaches, with the commits its mount was pinned to, for this time after the ref was written; delete mode removes older snapshot refs. All modes read it |
+| `--deadline` | no limit | The time from the start of the command by which the run must end, such as the `activeDeadlineSeconds` of its Kubernetes Job; longer than 10 minutes. See [Time budget](#time-budget) |
+| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start and unmount refs and the eval map rows past it |
 | `--gcp-client-metrics` | off | Export the client library metrics to Cloud Monitoring |
 
 These are fixed: the delete step deletes at most 2,000 objects per second, with 32 conditional deletes in flight over the 16 key ranges; the chunk step deletes at most 500 chunks per second, and only those of records at least 7 days old, far longer than the 10 minute lifetime of signed chunk URLs, and repeats the `abfsgc` row deletes of a record from 15 minutes after it; one attempt of a Bigtable write has a deadline of 30 seconds, a list object that plus its size at 8 MiB/s.
+
+### Time budget
+
+A cycle that runs as a Job with a deadline must write its list before the Job is stopped, or no cycle condemns anything new until the backlog of deletes fits into one run. With `--deadline`, the chunk step and the delete step share one budget: they stop before the deadline by 10 minutes plus the time to write the list and the markers of the objects the cycle condemns, at 8 MiB/s and 5,000 markers per second. The 10 minutes cover the start of the pod, the batches in flight when the steps stop, and the steps after the markers. Ref removal and the steps before the chunk step have no budget; their time counts against it. Set `--deadline` to the deadline of the Job.
+
+When the budget runs out, the steps start no more batches and no more records, and the cycle condemns and completes its list as after a full step:
+
+* the delete step checks the budget between batches: a batch whose delete record is written is sent in full, so every key a record names is deleted by the cycle that wrote it, and the chunk step deletes its chunks no earlier than 7 days after that record;
+* keys not sent (`not_sent`) and map rows not sent (`map_rows_not_sent`), with the keys below them or at an end of such a map row (`blocked`), keep their markers and are deleted by a later cycle;
+* delete records the chunk step did not finish keep no flag and count in `delete.chunks.records_not_reached`; such a record counts in `unflagged` only when one of its keys failed before the stop;
+* when the stop left any of this work, `delete.budget.out_of_time` is true, the log has `GC cycle <n> ran out of its time budget of <s> s and leaves <r> delete records, <m> map rows and <k> keys not sent to the next cycle`, and the run exits 7. A budget that runs out after the last work the steps could do leaves the outcome as it was.
+
+The report has `delete.budget` with the `deadline`, the `reserve_seconds`, the budget in `seconds` and `out_of_time`.
+
+A backlog larger than one run, as in the first delete cycles on an old store, after a pause of the collector or after `--delete-types` was widened, takes several cycles, and no cycle ends with the result `ok` until it is gone; the sum of `delete.step.not_sent` and `delete.step.blocked` falls from one cycle to the next. When it does not, the store gets more garbage a day than one run deletes, about 2,000 objects per second of budget: give the Job a longer deadline. Without `--deadline` the steps run to the end.
 
 ### The hold
 
 A delete cycle deletes the objects that hold the marker of a list only once its snapshot is at least the hold of that list after the list was completed. The hold is the longer of:
 
 * `--grace` plus 16 hours;
-* the cache TTL recorded with the list, plus 2 minutes, plus the longest time a client relies on an answer that an object is present, plus a minute of clock skew. That time is `--longest-push`, or, when longer, 8 hours (cacheman reuses map results that long), plus the longest `gc-keepalive-touch-interval` of the live mounts of the delete cycle and a tenth of it, plus an hour for the keep-alive pass.
+* the cache TTL recorded with the list, plus 2 minutes, plus the longest time a client relies on an answer that an object is present, plus a minute of clock skew. That time is the longest push, 3 hours, or, when longer, 8 hours (cacheman reuses map results that long), plus the longest keep-alive touch interval of the live mounts of the delete cycle and a tenth of it, plus an hour for the keep-alive pass.
 
 A server answers present from information read before a marker landed for at most its cache TTL and 2 minutes after the list was completed, and a client relies on such an answer for at most the time above, so no client relies on an object once its hold has ended. The hold rests on no touch that a server buffers. The cache TTL recorded with a list is the largest of the servers that may have run within the grace before its snapshot, read after its last marker was written. The 16 hours keep the outputs of a map result that a mount without `gc-keepalive` applies, under `--accept-mounts-without-keepalive`, for as long as earlier versions did at a cache TTL of up to 6 hours 39 minutes.
 
-At the defaults (`--cache-ttl 6h`, `--grace 72h`, `gc-keepalive-touch-interval 18h`) the second term is about 34.9 hours and the hold is 88 hours. `delete.plan.lists` reports the hold of each list and when it ends.
+At the defaults (a cache TTL of 6 hours, a keep-alive touch interval of 18 hours) the second term is about 34 hours 51 minutes, so the hold is `--grace` plus 16 hours: 88 hours at `--grace 72h`. `delete.plan.lists` reports the hold of each list and when it ends.
 
 The collector does not take the schedule as a setting, and a late or missed cycle costs nothing but its own deletes: any cycle after the hold deletes. At one cycle a day, the objects of list N are deleted in cycle N+4 when the list was completed within about 8 hours of its snapshot, else in cycle N+5.
 
 The window of a cycle starts `--grace` plus a minute before its snapshot; the checks of the servers cover every server process that may have run in it.
 
-For a trial on a small store, servers at `--cache-ttl 5m --gc-touch-interval 30m` and the collector at `--grace 90m --longest-push 20m` fit these rules. The margin of 16 hours is fixed, so the first deletes come 17.5 hours after the first complete list.
 
 ### Delete checks
 
@@ -456,7 +479,7 @@ Each reason in `delete.refused` stops the deletes of that cycle only; the cycle 
 | A server of an older version of the GC rules may have run within the grace | Stop it; deletes wait until it stopped `--grace` plus a minute ago |
 | A server runs without link validation | Restart it without `--no-link-validation` |
 | A server's settings break the timing rules | Fix the setting; deletes wait until the server with the old setting stopped `--grace` plus a minute ago |
-| `--grace` is shorter than the largest cache TTL of the servers in the window plus `--longest-push` | Lower the servers' `--cache-ttl` or raise `--grace`; deletes wait until the server with the longer TTL stopped `--grace` plus a minute ago |
+| `--grace` is shorter than the largest cache TTL of the servers in the window plus the longest push | Raise `--grace`, or lower the servers' cache TTL; deletes wait until the server with the longer TTL stopped `--grace` plus a minute ago |
 | The number of live server hosts does not match, on the second read of the servers | As for a [condemn refusal](#condemn-refusals); a crashed pod replaced under a new name counts for about 11 minutes |
 | The Bigtable instance has more than one cluster, or its clusters cannot be listed | Delete mode needs an instance with one cluster: conditional writes sent to different clusters can both succeed |
 | The app profile refused a conditional write, or the probe failed | Use a profile with single-cluster routing and single-row transactions; check the [permissions](#permissions-of-the-collector) |
@@ -472,9 +495,18 @@ A crash, an out-of-memory kill, a preemption, a pause of a VM or a lost touch of
 
 A client cache can hold the only copy of content a client wrote, such as build outputs equal to an old, unreachable blob. A cacheman with `gc-keepalive` on in its own configuration keeps such content out of eviction until a server confirmed the object after the write, and pushes it when the server lacks it and a write or the keep-alive of a mount names it; the mount records this in its mount details. When `--delete-types` allows blobs, trees, eval requests or eval responses, the cycle refuses its deletes while:
 
-* a live mount runs without `gc-keepalive` or with one of its intervals `0` (`live_mounts.without_keepalive`). Turn `gc-keepalive` on as step 4 of [Enable or disable garbage collection](#enable-or-disable-garbage-collection) says. `--accept-mounts-without-keepalive` turns this check into a warning: content such mounts wrote and their cache evicted is then lost once deleted. The outputs of a map result such a mount applies are kept by the eval map row, or, when a server lost the touch of that row, by the 16 hours of the [hold](#the-hold) beyond the grace. A mount without keep-alive writes its mount ref only when it starts, so it counts until `abfs unmount` ends it or for `--mount-idle` after it started, whichever comes first. After such a mount ended without `abfs unmount`, these deletes wait up to 14 days;
+* a live mount runs without `gc-keepalive` or with one of its intervals `0` (`live_mounts.without_keepalive`). Turn `gc-keepalive` on as step 4 of [Enable or disable garbage collection](#enable-or-disable-garbage-collection) says. `--accept-mounts-without-keepalive` turns this check into a warning: content such mounts wrote and their cache evicted is then lost once deleted. The outputs of a map result such a mount applies are kept by the eval map row, or, when a server lost the touch of that row, by the 16 hours of the [hold](#the-hold) beyond the grace. A mount without keep-alive writes its mount ref only when it starts, so it counts until `abfs unmount` ends it or for 14 days after it started, whichever comes first. After such a mount ended without `abfs unmount`, these deletes wait up to 14 days;
 * a live mount with `gc-keepalive` runs with a cacheman that does not check local writes (`live_mounts.without_local_write_check`): an older cacheman, or one started with `gc-keepalive` off. A cacheman restarted with `gc-keepalive` off under a live mount turns that mount's field false for good; restart the mount;
-* a live mount touches its objects less often than the grace allows (`live_mounts.touch_interval_too_long`): its `gc-keepalive-touch-interval` plus a tenth must be shorter than `--grace` less the longest touch interval and cache TTL of the servers and a minute. A mount within this limit keeps what it holds recent, so the condemn does not mark it and no read needs a rescue. At the defaults the limit is about 30 hours, and the default `gc-keepalive-touch-interval` of `18h` fits it.
+* a live mount touches its objects less often than the grace allows (`live_mounts.touch_interval_too_long`): its keep-alive touch interval plus a tenth must be shorter than `--grace` less the longest touch interval and cache TTL of the servers and a minute. A mount within this limit keeps what it holds recent, so the condemn does not mark it and no read needs a rescue. At the defaults the limit is about 30 hours, and the keep-alive touch interval of 18 hours fits it.
+
+A mount that ended without `abfs unmount`, such as one of a deleted pod, counts as live for 14 days after its last mount ref write and refuses these deletes that long (exit 4). When its client is gone for good, end it as `abfs unmount` would, with an unmount ref of the same name: find its mount ref by the mount details in `live_mounts.samples`, and write `refs/abfs/unmount/<prefix>/<start>` for `refs/abfs/mount/<prefix>/<start>`, pointing at the same mount details. Run both with the client configuration of the mounts, whose manifest server holds `abfs-meta`; with ACLs, write access to `abfs-meta` is needed:
+
+```sh
+abfs test-client search-ref -p abfs-meta -r refs/abfs/mount/ | grep <details>
+echo "<details> refs/abfs/unmount/<prefix>/<start>" | abfs test-client put-ref -p abfs-meta
+```
+
+The next cycle counts the mount as ended. Do this only for a mount whose client no longer runs: an ended mount pins no revisions and counts in no check, so content only its cache holds can be deleted.
 
 The longest touch interval of the live mounts also counts in the [hold](#the-hold): cacheman answers map lookups from its own copy of the results a server returned for up to 8 hours, so a build can put the outputs of a result in the mount that long after a server returned it, and the next keep-alive pass names them up to the touch interval and a tenth later, plus an hour for the pass itself. A pass sends at most 10,000 hashes a second, about 17 minutes for a mount of 10 million, and a failed pass is retried after 5 minutes.
 
@@ -486,9 +518,9 @@ Cacheman reports its checks in `remote_checks` of its stats. `skipped` counts th
 
 ### Map rows
 
-Before the objects, the step deletes the map rows that name a candidate, and the eval rows past `--map-retention` whose request stays live and whose result stays live or has no `abfsgc` row.
+Before the objects, the step deletes the map rows that name a candidate, and the eval rows past `--retention` whose request stays live and whose result stays live or has no `abfsgc` row.
 
-* Each delete is conditional: a row written or used since the start of the grace (for an expired eval row, since the start of the map retention) stays, and a row that stays keeps both its candidate ends.
+* Each delete is conditional: a row written or used since the start of the grace (for an expired eval row, since `--retention` before the snapshot) stays, and a row that stays keeps both its candidate ends.
 * A row goes only when both its ends are of types `--delete-types` allows; an end without an `abfsgc` row counts as allowed. Otherwise the row stays and keeps its candidate ends, so a cycle limited to some types drops no cached result of the others.
 * Readers that miss a deleted eval row compute the result again.
 
@@ -525,15 +557,15 @@ Each delete cycle that passes the condemn checks removes the refs that were past
 
 | Class | Removed when not written within |
 | --- | --- |
-| mount refs | `--mount-idle`; the ref of an ended mount also goes with its unmount ref, and is removed before it |
-| build, build-start and unmount refs | `--build-retention` |
-| snapshot refs | `--snapshot-retention` |
+| mount refs | 14 days; the ref of an ended mount also goes with its unmount ref, and is removed before it |
+| build, build-start and unmount refs | `--retention` |
+| snapshot refs | 30 days |
 
 * It first writes them to `abfsgc/refs/<state>/<cycle>` in the bucket, as JSON with the project ID, host, project, ref, update time and target of each.
 * Then it removes them in Spanner transactions of up to 500 refs, each ref only while its update time and target are still the ones of the snapshot; a ref written since stays a root.
 * The report counts per class in `delete.refs.classes` the refs recorded, `removed`, `changed` (written since) and `gone`.
 * A failed removal refuses the deletes of the cycle, and the next cycle tries again.
-* Ref records are kept like delete records, counted from their write.
+* A ref record is kept, counted from its write, for `--grace`, the [hold](#the-hold), the 7 days of the undo window, the 7 days the cycle keeps a flagged delete record and a day for each of these four waits for the next cycle: about 25 days at the defaults. After that it is kept while a delete record of its cycle or a later one, written within that time of the ref record, is kept. So it outlives the delete records of the cycles that delete what only its refs reached, also when those deletes come late, as after a backlog cut by `--deadline`, or their records stay without the flag because the chunk step does not finish them. The ref records of the newest 7 cycles that wrote one are kept as well. A cycle that deletes what its refs reached more than about 25 days after the ref record, for example because deletes stayed refused that long, can find the ref record gone.
 
 The mark of the cycle does not count these refs as roots, so the cycle condemns what only they reached, and a cycle after its hold deletes it. To put a ref back while its target exists, send its line again; this writes a new update time, so the ref is a root for its whole retention. With ACLs, the operator needs write access to the project of the ref, `abfs-meta` for the refs of clients:
 
@@ -547,7 +579,7 @@ Only clients with `gc-keepalive` write a snapshot ref: `refs/abfs/snapshot/user/
 
 Cacheman writes the ref only after the snapshot and the content it links are on the server. The command waits for this at most 30 seconds. When the write fails or is not confirmed in that time, the command logs a warning and still succeeds: the snapshot is stored, and a write still queued in cacheman usually lands later.
 
-* The ref keeps the snapshot, its mount details, their pinned manifest and the pinned commits for `--snapshot-retention` (default `720h`) after its last write.
+* The ref keeps the snapshot, its mount details, their pinned manifest and the pinned commits for 30 days after its last write.
 * Delete mode then removes the ref, records it in `abfsgc/refs/<state>/<cycle>`, and a hold later deletes what only the ref reached.
 * A snapshot taken without `gc-keepalive`, or by an older client, has no ref and is deleted once it is garbage. A `--restore` of it before the delete creates its ref.
 * The report has a section `snapshots` with the fields of `live_mounts`, counts the refs in `refs.snapshot`, and records `settings.snapshot_retention_hours`.
@@ -563,8 +595,9 @@ The section `delete` holds:
 | `refused`, `warnings` | why the cycle did not delete, and the checks that options turned into warnings |
 | `too_new` | the check of the objects the consistency scan found without an `abfsgc` row because they were written during it: `keys` checked, which equals `consistency.too_new` unless the scan stopped waiting for the checks; `not_hashes`; `gone`, deleted again before the check; `without_gc_row`, with up to 10 `samples`, which are a sample and not the lowest keys. When the check failed, it counts the objects checked before, and the reason is in `refused` |
 | `plan` | what the cycle planned to delete |
-| `step` | the record prefix; the objects deleted per type and their bytes; `not_matched` with samples, each of which should have a rescue log line of a server; `gone`; `blocked` (below a key that was not deleted); `type_not_allowed`; keys of unknown outcome; `abfsgc` rows and map rows deleted and kept; the time of the first 100 levels per key range |
+| `step` | the record prefix; the objects deleted per type and their bytes; `not_matched` with samples, each of which should have a rescue log line of a server; `gone`; `blocked` (below a key that was not deleted); `type_not_allowed`; `not_sent` and `map_rows_not_sent` (left by the [time budget](#time-budget)); keys of unknown outcome; `abfsgc` rows and map rows deleted and kept; the time of the first 100 levels per key range |
 | `chunks` | the chunk step |
+| `budget` | with `--deadline`: the deadline, the reserve for the list and the markers, the budget of the chunk and delete steps in seconds, and `out_of_time` when it ran out (see [Time budget](#time-budget)) |
 | `refs` | the ref removal |
 | `records_removed` | the delete records removed |
 
@@ -600,26 +633,34 @@ A batch writes its record before its deletes, so a record can name a key that it
    ```
 
 3. When it reports objects blocked by a child, follow the reason: undo the cycle it names too, or run the same undo again. The command fails while anything was not restored. Run a failed undo again: chunks it kept for an object it did not finish stay in the store for good otherwise.
-4. Undo restores no refs. It names the ref records of the cycle before `--cycle` through `--through`; put back the refs that were removed by mistake with `test-client put-ref` (see [Ref removal](#ref-removal)).
+4. Undo restores no refs. It prints every ref record up to `--through` as a `ref record:` line, also those of cycles long before `--cycle`: a cycle deletes what removed refs reached a hold or more after their removal, and every run of the collector, the undo included, counts a cycle. Put back the refs that were removed by mistake with `test-client put-ref` (see [Ref removal](#ref-removal)).
 5. Fix the cause of the wrong delete before the delete job runs again.
 
 What the undo does:
 
-* It fails when a cycle in the range has pruned records, or a record of the range is of format version 1. When a restored object links an absent object, it reads the keys of the records of every cycle, and then any record of format version 1 under `abfsgc/deleted/<state>/` fails it. Delete those records first (see [Upgrades](#upgrades)).
+* It fails when a cycle in the range has pruned records, or a record of the range is of format version 1. When a restored object links an absent object, it reads the keys of the records of every cycle from `--cycle` on, and then any record of format version 1 of those cycles fails it. Delete those records first (see [Upgrades](#upgrades)). A cycle deletes an object only after its present parents, so an earlier cycle deleted no child that an object the undo restores was written with.
 * It takes the lease in the phase `undo`, which does not raise the largest grace, and lists the records again then, so that no collector removes them meanwhile. A range it refuses fails before the lease and leaves the GC state as it was. Before its first write it waits until a collector that lost the lease has stopped writing: the expiry of that lease, or the time of its own lease when that lease was released, plus two write attempts of 30 seconds each and a minute.
 * It restores the newest cycle first and in each cycle the deepest level first, so children come back before their parents.
 * For each object whose row is absent: its chunks must exist; its bucket chunks get the custom metadata `abfs-undo=<cycle>` and its chunk rows a cell `data:undo` with a new time, so that a chunk step that read them earlier cannot delete them; its `abfsgc` row is written from the record with a new time and a touch, so it is recent for `--grace`; its `objects` row comes last, with the cells and times of the record, without the marker.
-* An object is not restored, nor anything that links it, when a chunk is gone (`missing_chunks`; the log names the chunk), it had no `abfsgc` row when it was deleted (`without_gc_row`), or it links an absent object that this run did not restore and that a delete record of another cycle names, or, when the records of a cycle were pruned, any absent object (`blocked_by_child`).
+* An object is not restored, nor anything that links it, when a chunk is gone (`missing_chunks`; the log names the chunk), it had no `abfsgc` row when it was deleted (`without_gc_row`), or it links an absent object that this run did not restore and that a delete record of a cycle from `--cycle` on names, or, when the records of such a cycle were pruned, any absent object (`blocked_by_child`).
+* An object that links an absent object that no record from `--cycle` on names is restored, as it was before its delete, and counted in `absent_child`; the output lists up to 20 of them as `absent child:` lines and the log names each. A build-info or build-start can be written without the logs and trees it names, so most of these are expected. When an earlier cycle deleted the child, an undo from that cycle restores it.
 * Map rows come back with a new time. A map row is not restored when an end was not restored, or is absent under the same rules as a linked object (`map_rows_blocked`; the log names the end). What is present stays as it is.
 
 ## Operator rules
 
-* Raise `--grace` only with care. The collector keeps a server row for the largest grace of any earlier condemn or delete cycle plus an hour, and a delete cycle with a larger grace needs rows from further back, which earlier cycles may have removed. After raising `--grace`, run condemn cycles instead of delete cycles until the increase has passed since the last cycle with the old grace. Lowering it needs no wait.
+* Raise `--grace` only with care. The collector keeps a server row for at least a day and for the largest grace of any earlier condemn or delete cycle plus 10 hours (see [A cycle](#a-cycle)), and a delete cycle with a larger grace needs rows from further back, which earlier cycles may have removed. After raising `--grace`, run condemn cycles instead of delete cycles until the increase has passed since the last cycle with the old grace. Lowering it needs no wait.
 * A server of an older version of the GC rules refuses the deletes of every cycle whose grace it may have run in, and the completion of every such list (see [Upgrades](#upgrades)). A server that writes no heartbeat row is seen only by the host count.
 * A map row is deleted only when every end that has an `abfsgc` row is of a type `--delete-types` allows.
-* Widen `--delete-types` from the top of the graph down: commits, `project-status` and build objects first, then trees and deep trees, then blobs. Blobs, trees and eval objects need every live mount on `gc-keepalive` with a cacheman that checks local writes.
-* The servers' `--gc-touch-interval` must be at most half of the collector's `--grace`, and their largest `--cache-ttl` plus the collector's `--longest-push` at most `--grace`. A server with `--gc` refuses to start with either at `0`. The collector reads both from the heartbeat rows; the dry run warns when they break the rule.
+* Widen `--delete-types` from the top of the graph down, so that each stage deletes what the stage before set free. Every type a stage lists stays in the later stages:
+  1. `commit`, `tag`, `symref`, `project-status`, `pack-files`, `build-info`, `build-request`, `build-result`, `build-start`, `mount-details`, `unmount-details`, `ws-snapshot`, `index-snap-object`, `lfs-request`, `lfs-result`, `deeptree-request`, `digestmap-request`, `digestmap`;
+  2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`;
+  3. then also `blob`, which is every type, as without the flag.
+
+  `blob`, `tree`, `eval-request` and `eval-response` need every live mount on `gc-keepalive` with a cacheman that checks local writes (see [Client caches](#client-caches)).
+* Keep `--grace` at least `72h`, twice the touch interval of the servers, 36 hours. The hold of a list is then `--grace` plus 16 hours at the defaults (see [The hold](#the-hold)). The collector reads the touch interval and the cache TTL of each server from its heartbeat row; the dry run warns when they break the rules, and condemn and delete cycles refuse.
 * Deletes come a hold after each list, whatever the schedule of the cycles (see [The hold](#the-hold)).
+
+Some settings are flags hidden from the help, for tests and trials only; operators leave them at their defaults. They must keep these rules: the server's `--cache-ttl` (`6h`) above 0, and its `--gc-touch-interval` (`36h`) above 0 and at most half of `--grace`; the collector's `--longest-push` (`3h`) plus the largest cache TTL of the servers at most `--grace`; `--mount-idle` (`336h`) at least `1h`, four times the 15 minutes at which clients rewrite their mount ref; `--snapshot-retention` (`720h`) above 0. The client key `gc-keepalive-touch-interval` (`18h`, `0` turns the keep-alive sends off) plus a tenth must stay shorter than `--grace` less the touch interval and cache TTL of the servers and a minute. For a trial on a small store, servers at `--cache-ttl 5m --gc-touch-interval 30m`, clients at `gc-keepalive-touch-interval: 45m` and the collector at `--grace 90m --longest-push 20m` fit these rules. Run the servers with these settings for at least `--grace` and a minute before the first condemn cycle, 30 minutes more when a server with the defaults ended without a clean stop: the collector reads the heartbeat row of every server that may have run in that window, and a server that ran there with the defaults makes the cycle refuse. The margin of 16 hours is fixed, so the first deletes come 17.5 hours after the first complete list.
 
 ## What the server does for the garbage collector
 
@@ -629,11 +670,9 @@ The collector runs as a separate job. With `--gc`, the server records for it whi
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--gc` | off | Run the server side of the garbage collector. It needs the resources of `abfs server gcp init --gc`. Off, the server reads and writes only what a server without garbage collection does, and the flags below have no effect |
-| `--cache-ttl` | `6h` | With `--gc`, how long cached object headers and content are used before the server reads them again from Bigtable; above 0 |
-| `--gc-touch-interval` | `36h` | With `--gc`, length of the period in which the server writes at most one touch per object and map row; above 0 |
+| `--gc` | off | Run the server side of the garbage collector. It needs the resources of `abfs server gcp init --gc`. Off, the server reads and writes only what a server without garbage collection does |
 
-A server with `--gc` refuses to start with `--cache-ttl 0` or `--gc-touch-interval 0`. It writes its [heartbeat](#heartbeat) every 5 minutes, a fixed interval.
+With `--gc`, the server reads cached object headers and content again from Bigtable after the cache TTL of 6 hours, writes at most one touch per object and map row in each touch interval of 36 hours, and writes its [heartbeat](#heartbeat) every 5 minutes.
 
 ### GC edges
 
@@ -646,6 +685,8 @@ The collector marks an object it plans to delete with the cell `abfsgc:condemned
 1. writes a touch;
 2. clears the marker, but only while the marker still holds the value it read;
 3. answers as for any other object.
+
+The link checks of `PutObject` also read the GC edges of the new object that are not links, such as the mount details, trees and logs that a build-start or build-info names, and rescue a marked one in the same way. They accept such an edge when it is absent, since a client may upload it later or never.
 
 A rescue whose touch fails fails the call and leaves the marker, so that the client's retry rescues it again. A condemn write that is retried or lands late can set the marker again after a clear, and then only the touch keeps the next cycle from finding the object unreachable.
 
@@ -675,7 +716,7 @@ Each call that rescued an object, or failed to, logs lines that name the call an
 
 When a call finds an object (`Headers`, `GetObject`, the existence check of `PutObject`, the link checks, the results of `MapResults`), the server writes the cell `t:touch` of the object's row in the table `abfsgc`, with a Bigtable server timestamp.
 
-* Each server writes at most one touch per object in each period of `--gc-touch-interval`, so an object in use has a touch younger than the interval. The `abfsgc` row of an upload and the touch of a rescue, both written before the call answers, count as the touch of their period, so the next hit in that period writes none. The periods count from the server start, shifted for each object by an offset taken from its key, so the periods of different objects end at different times and their next touches spread over the interval.
+* Each server writes at most one touch per object in each touch interval, so an object in use has a touch younger than the interval. The `abfsgc` row of an upload and the touch of a rescue, both written before the call answers, count as the touch of their period, so the next hit in that period writes none. The periods count from the server start, shifted for each object by an offset taken from its key, so the periods of different objects end at different times and their next touches spread over the interval.
 * `MapResults` also writes the cell of each map row it returns again, with the same limit, so the timestamp of a map row is the time it was last used. Map results therefore come back in the order of their last use, oldest first, instead of the order they were added. ninjago tries the newest result first, so builds are not affected.
 * Each server remembers the last touch of up to 4,000,000 map rows, so that it rewrites each at most once per touch interval. A server that returns more distinct rows per touch period touches a row again once it was forgotten, so its map row touches follow the rate of `MapResults` calls rather than the period. The memory grows with the rows returned, about 225 bytes per row and 900 MB when full.
 
@@ -687,11 +728,11 @@ Touches wait in a buffer of 100,000, and four workers write them in batches of u
 * Map row touches never wait either, and are queued only while the buffer is less than half full, so they take at most about half of it and leave the rest to object touches. The next use of a row whose touch was dropped writes its touch.
 * A touch is written or counted as lost within 251 seconds of the use. A touch whose write starts later, because the process was frozen or starved, is written and also counted as failed.
 
-Every dropped or failed touch of an object is recorded in the server's heartbeat row and counted in the metrics; it refuses no delete. Touches decide only what a condemn marks: an object whose touch was lost can be marked while it is still used, and its next read rescues it. Map row touches are counted and recorded apart: a map row touch keeps an eval map row, and through it the outputs of its result, within `--map-retention`.
+Every dropped or failed touch of an object is recorded in the server's heartbeat row and counted in the metrics; it refuses no delete. Touches decide only what a condemn marks: an object whose touch was lost can be marked while it is still used, and its next read rescues it. Map row touches are counted and recorded apart: a map row touch keeps an eval map row, and through it the outputs of its result, within `--retention`.
 
 ### Cache TTL and write bound
 
-The header and content caches keep an entry for `--cache-ttl` and then read it again from Bigtable, so that every server sees a marker well before the collector deletes the object. The TTL counts from the start of the Bigtable read that loaded the entry, on a clock that keeps running while the VM is suspended. A read that itself took `--cache-ttl` or longer is not used: the call fails with `Unavailable` and the client retries. The hold of a list counts the largest TTL of the servers (see [The hold](#the-hold)), and the collector's `--grace` must cover the TTL plus its `--longest-push`. A shorter TTL costs more Bigtable reads on directory listings.
+The header and content caches keep an entry for the cache TTL, 6 hours, and then read it again from Bigtable, so that every server sees a marker well before the collector deletes the object. The TTL counts from the start of the Bigtable read that loaded the entry, on a clock that keeps running while the VM is suspended. A read that itself took the cache TTL or longer is not used: the call fails with `Unavailable` and the client retries. The hold of a list counts the largest TTL of the servers (see [The hold](#the-hold)), and the collector's `--grace` must cover the TTL plus the longest push, 3 hours.
 
 After a call validated the links of a new object, ref or map result, the writes that record it must end within 2 minutes of the start of the validation. An interceptor on the server's Bigtable and Spanner connections checks this before each attempt, the retries of the client libraries included, on the clock that keeps running while the VM is suspended. A write attempt later than that is not sent; the call fails with `Unavailable`, and the client sends it again, which validates again.
 
@@ -708,7 +749,7 @@ Each server writes its row in the Spanner table `AbfsGcServers` before it serves
 
 * an ID made of the host name and a random suffix, logged at start;
 * the version of the GC rules the server follows, which it also writes into the table `abfsgc`, and `GcEnabled`, always true;
-* its `--gc-touch-interval`, `--cache-ttl` and heartbeat interval;
+* its touch interval, cache TTL and heartbeat interval;
 * `LinkValidation`, false with `--no-link-validation`;
 * `LastSeen`, the commit time;
 * `TouchLossTime`, set by a heartbeat or the stop that records a loss: object touches dropped or failed since the last heartbeat, a pause of the process (the wall clock ran more than 10 seconds ahead of the monotonic clock, as in a VM suspend), or a gap between heartbeat attempts longer than the interval plus 251 seconds;
@@ -733,7 +774,7 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 | `abfs.gcp.gc.rescues_lost` | `call` | Marked objects that the collector deleted before the call could rescue them |
 | `abfs.gcp.gc.rescue_failures` | `call` | Rescues that failed, including those whose touch failed; each failed its call |
 | `abfs.gcp.gc.touches` | `kind`, `result` | Touches of an `object` or a `map_row`, `written`, `dropped` because the buffer was full (80% full for the touches of `Headers` and `MapResults`, about half full for map rows), or `failed` |
-| `abfs.gcp.cache.ttl_expiries` | `cache` | Cache lookups of `headers` or `content` that found an entry older than `--cache-ttl` |
+| `abfs.gcp.cache.ttl_expiries` | `cache` | Cache lookups of `headers` or `content` that found an entry older than the cache TTL |
 | `abfs.gcp.gc.map_results_dropped` | | Map results left out because their object is missing |
 | `abfs.gcp.gc.heartbeat_failures` | | Failed heartbeat writes |
 | `abfs.gcp.gc.answer_seconds` | `call` | Histogram of the seconds from the start of a call that can answer that objects are present to its answer, by call: `headers`, `put_object`, `get_object`, `map_results`; a call of 2 minutes or more fails |
@@ -742,7 +783,7 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 
 | Metric | Labels | Value |
 | --- | --- | --- |
-| `abfs_gc_cycle_end_timestamp_seconds` | `mode`, `result` | The end of the cycle in seconds since the epoch; `result` is `ok`, `condemn_refused`, `delete_refused`, `delete_stopped`, `chunks_skipped` (status 3 to 6) or `error` (status 1, or a signal) |
+| `abfs_gc_cycle_end_timestamp_seconds` | `mode`, `result` | The end of the cycle in seconds since the epoch; `result` is `ok`, `condemn_refused`, `delete_refused`, `delete_stopped`, `chunks_skipped`, `delete_out_of_time` (status 3 to 7) or `error` (status 1, or a signal) |
 | `abfs_gc_cycle_keys` | `mode`, `action` | `condemned`: `condemn.condemned`, in condemn and delete mode; `deleted`: `delete.step.deleted`, in delete mode |
 | `abfs_gc_cycle_chunks_deleted` | `depot` | `bigtable`: `delete.chunks.chunk_rows_deleted`; `bucket`: `delete.chunks.bucket_objects_deleted`; delete mode only |
 
@@ -750,15 +791,15 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 
 Mounts and pins:
 
-* A mount is kept alive only by a client with `gc-keepalive`. Mounts of clients without it, or of older clients, and mounts in remote read-only mode, which write no mount ref, are protected only by the refs they were mounted from and, for a mount that wrote its ref, until it was unmounted or for `--mount-idle` after it started, whichever comes first. What they loaded can go once those refs move and `--grace` has passed.
+* A mount is kept alive only by a client with `gc-keepalive`. Mounts of clients without it, or of older clients, and mounts in remote read-only mode, which write no mount ref, are protected only by the refs they were mounted from and, for a mount that wrote its ref, until it was unmounted or for 14 days after it started, whichever comes first. What they loaded can go once those refs move and `--grace` has passed.
 * With `gc-keepalive`, `abfs ws mount-repo -b <branch>` (used by `abfs mount --ws` and `--tmp-ws`) pins `default.xml` of the branch when it mounts and records the pinned manifest in the mount details. `abfs ws mount` and a mount of a snapshot pass on the pin of the mount the snapshot was taken from, and mounts made from a manifest hash or a manifest file pin it.
 * This version resolves `-b <name>` for the pin as `refs/heads/<name>`, then `refs/tags/<name>`, then as the full ref `<name>`. A version whose pin resolves only `refs/heads/<name>` records no pin for a tag or a full ref name, which the mount still checks out.
 * No pin is recorded when a project of the manifest, in any group, does not resolve on the server, with `--smart-sync` or `--smart-tag`, or for a snapshot whose mount had none; the mount goes on and logs a warning. A mount without `-b`, which checks out the HEAD of the manifest project, gets no pin either and logs nothing. Such a mount ref keeps only the mount details, so the commits and trees the mount reads stay only while the branch reaches them or within `--grace`; a force push or a deleted branch can leave them unreachable. The report counts these mounts in `live_mounts.without_pinned_manifest`.
 * The pin does not follow the checkouts: a branch that moves between the pin and `repo sync`, and a later `repo sync` in the workspace, check out commits that only their branch keeps.
 * The pin of a mount holds the revisions of the projects in its manifest, not the commit of the manifest project itself. When the manifest branch is force-pushed, the manifest commit the mount checked out is kept only by the manifest branch and by `--grace`.
-* A workspace snapshot without a snapshot ref (taken without `gc-keepalive` or by an older client) is kept, with work tree content only it holds, only for `--grace` after its last use, and one with a ref for `--snapshot-retention` after its last `ws snapshot` or `--restore`. For a snapshot without a ref, the commits its mount was pinned to stay pinned by the mount ref only until `abfs unmount` ends the mount, not for `--mount-idle` as in earlier versions. Use named workspaces for work that must stay.
-* A snapshot restored while a delete cycle runs, after its ref passed `--snapshot-retention`, can lose the commits its mount was pinned to; restore well within the retention.
-* An ended mount pins nothing from the time its unmount ref is written. `abfs unmount` sees and stops only the processes of the user who runs it, so a copy of the mount in another mount namespace that only processes of other users use, such as a container running as root with a bind mount of the workspace, outlives it. Those processes go on reading through cacheman. What they read is then protected only by the other roots and `--grace`, and each read touches what it reads; without the unmount ref, the pins of the mount kept it until `--mount-idle`. Stop containers and other users' processes that use the workspace before `abfs unmount`.
+* A workspace snapshot without a snapshot ref (taken without `gc-keepalive` or by an older client) is kept, with work tree content only it holds, only for `--grace` after its last use, and one with a ref for 30 days after its last `ws snapshot` or `--restore`. For a snapshot without a ref, the commits its mount was pinned to stay pinned by the mount ref only until `abfs unmount` ends the mount, not for 14 days as in earlier versions. Use named workspaces for work that must stay.
+* A snapshot restored while a delete cycle runs, after its ref passed its 30 days, can lose the commits its mount was pinned to; restore well within the retention.
+* An ended mount pins nothing from the time its unmount ref is written. `abfs unmount` sees and stops only the processes of the user who runs it, so a copy of the mount in another mount namespace that only processes of other users use, such as a container running as root with a bind mount of the workspace, outlives it. Those processes go on reading through cacheman. What they read is then protected only by the other roots and `--grace`, and each read touches what it reads; without the unmount ref, the pins of the mount kept it for 14 days. Stop containers and other users' processes that use the workspace before `abfs unmount`.
 * The collector matches a mount ref and an unmount ref by name: two mounts with the same `--ref-prefix` started in the same nanosecond share one name, and the unmount of either ends both.
 
 Servers:
@@ -781,13 +822,13 @@ Clients:
 * A cache whose eviction finds no other entry left evicts parked entries, oldest park first, down to 80 % of its threshold, including content a mount has not named yet; cacheman counts them in `remote_checks.evicted_parked`.
 * An entry a start finds missing after its park ended, and not used since, goes to the young end of the eviction order instead of a new park. When it is content a mount wrote that cacheman never indexed, the cache can still evict it if it turns over entirely before the mount's next keep-alive pass names it.
 * A local write the server lacks that cacheman cannot push, because it is over the offline threshold or marked not to be pushed, or because cacheman is remote read-only, is not parked: it keeps its check marker and stays out of eviction for good, and each start asks the server about it again.
-* After a server lost a map row touch, the outputs of a map result that a build applied up to 8 hours after a server returned it are kept by the hold until the next keep-alive pass names them, for a pass that reaches them up to the longest touch interval of the live mounts, a tenth and an hour after the answer. A longer keep-alive outage, such as a stopped cacheman or a server that cannot be reached, can lose them. Without a lost map row touch, the eval map row keeps them for `--map-retention`.
+* After a server lost a map row touch, the outputs of a map result that a build applied up to 8 hours after a server returned it are kept by the hold until the next keep-alive pass names them, for a pass that reaches them up to the longest touch interval of the live mounts, a tenth and an hour after the answer. A longer keep-alive outage, such as a stopped cacheman or a server that cannot be reached, can lose them. Without a lost map row touch, the eval map row keeps them for `--retention`.
 * Cacheman keeps map results for 8 hours for every mount it serves, and its start pass confirms entries before mounts connect, so a mount that starts after the snapshot of a delete cycle can apply a result while its touch interval does not count in that cycle's hold. The next cycle counts it; at the defaults any touch interval within the keep-alive limit fits the 53 hours by which the 88 hour hold exceeds what it needs.
 
 Builds and records:
 
-* `abfs rerun`, `abfs file-access` and `abfs export` on a build whose eval map rows are older than `--map-retention` fail on the missing eval responses, even while the build itself is kept by `--build-retention`.
-* A map row touch that a server dropped or failed to write leaves the row's last use earlier, so an eval map row in use can expire earlier than `--map-retention` after its last use. A build then runs the step again.
+* `abfs rerun`, `abfs file-access` and `abfs export` read eval responses that only their eval map rows keep. A response goes at the earliest a [hold](#the-hold) after its map row passed `--retention`, 88 hours at the defaults, and the last recorded use of a map row can be up to 44 hours before a build applied its result: a server records a use of a map row at most once per touch interval of 36 hours, and cacheman reuses map results for 8 hours without asking a server. So at the defaults the responses of a build outlast its build ref, unless a server lost the touch of the last use of a map row or the build ended more than about 44 hours after it applied the result; these commands can then fail on a missing eval response near the end of the build's `--retention`.
+* A map row touch that a server dropped or failed to write leaves the row's last use earlier, so an eval map row in use can expire earlier than `--retention` after its last use. A build then runs the step again.
 
 Leaks, left for a later orphan sweep:
 

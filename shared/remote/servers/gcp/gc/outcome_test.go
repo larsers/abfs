@@ -25,10 +25,12 @@ import (
 // dry run reports no cause, nor does a chunk step that skips while every
 // record still waits for the undo window, as in the first week of delete
 // mode. A record that the chunk step keeps failing on is a cause once it is
-// a day past the undo window.
+// a day past the undo window. A budget that ran out is the last cause, and
+// one that did not is none.
 func TestReport_Outcome(t *testing.T) {
 	skipped := &ChunkStepReport{Skipped: []string{"versioning"}, RecordsSkipped: 1}
 	stopped := &DeleteStepReport{Error: "worker failed"}
+	outOfTime := &BudgetReport{OutOfTime: true}
 	tests := []struct {
 		name string
 		r    Report
@@ -48,6 +50,10 @@ func TestReport_Outcome(t *testing.T) {
 		{"chunks skipped, no record due", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: &DeleteStepReport{}, Chunks: &ChunkStepReport{Skipped: []string{"versioning"}, RecordsWaiting: 4}}}, OutcomeOK},
 		{"delete refused and chunks skipped", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Refused: []string{"fleet"}, Chunks: skipped}}, OutcomeDeleteRefused},
 		{"delete step stopped and chunks skipped", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: stopped, Chunks: skipped}}, OutcomeDeleteStopped},
+		{"out of time", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: &DeleteStepReport{NotSent: 5}, Chunks: &ChunkStepReport{}, Budget: outOfTime}}, OutcomeDeleteOutOfTime},
+		{"budget left", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: &DeleteStepReport{}, Chunks: &ChunkStepReport{}, Budget: &BudgetReport{Seconds: 60}}}, OutcomeOK},
+		{"out of time and chunks skipped", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: &DeleteStepReport{}, Chunks: skipped, Budget: outOfTime}}, OutcomeChunksSkipped},
+		{"delete step stopped and out of time", Report{Phase: PhaseDelete, Condemn: &CondemnReport{}, Delete: &DeleteReport{Step: stopped, Chunks: &ChunkStepReport{}, Budget: outOfTime}}, OutcomeDeleteStopped},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

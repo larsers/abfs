@@ -158,7 +158,7 @@ func TestDeleteStep_PerKeyMarker(t *testing.T) {
 		stepListCycle - 1: {Cycle: stepListCycle - 1, CompleteTime: f.now.Add(-120 * time.Hour)},
 	}}
 	eligible, lists := holds.eligible(res.markers, res.unreachable, f.now, 0, &o)
-	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), func(string) bool { return true })
+	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
 	require.Equal(int64(3), res.plan.report.Candidates)
 
 	// h[2] gets the marker of the other list after the scan.

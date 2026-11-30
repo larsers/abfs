@@ -241,6 +241,33 @@ func TestEdges_MountDetailsUsesLinks(t *testing.T) {
 	requireEdges(t, typ, obj, []Hash{testHash("manifest"), testHash("pinned")}, 0)
 }
 
+// Of the types whose edges Edges picks itself, only the build types have edges
+// that are not links.
+func TestUnlinked(t *testing.T) {
+	require.Equal(t, []Hash{testHash("b")}, Unlinked(sorted(testHash("a"), testHash("b")), []Hash{testHash("c"), testHash("a")}))
+	tests := []struct {
+		obj          objects.Object
+		wantUnlinked bool
+	}{
+		{&binding.BuildStart{BuildStartData: binding.BuildStartData{MountDetails: testHash("details").String(), RootBegin: testHash("root").String()}}, true},
+		{&binding.BuildInfo{RootEnd: testHash("root").String(), NinjaLog: testHash("log").String()}, true},
+		{&binding.EvalResponse{EvalRequest: testHash("request"), WritePatch: entities.Patch{{Path: "out", Mode: entities.FileModeRegular, Hash: testHash("output")}}}, false},
+		{&gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: []*entities.DeepEntry{{Name: "big", Mode: entities.FileModeDeepTree, Hash: testHash("chunk")}}}}, false},
+		{&binding.DigestMap{DigestMaps: []Hash{testHash("sub map")}}, false},
+	}
+	for _, tt := range tests {
+		typ, obj := decoded(t, tt.obj)
+		edges, _, err := Edges(typ, obj)
+		require.NoError(t, err)
+		require.NotEmpty(t, edges, typ)
+		if tt.wantUnlinked {
+			require.Equal(t, edges, Unlinked(edges, obj.Links()), typ)
+		} else {
+			require.Empty(t, Unlinked(edges, obj.Links()), typ)
+		}
+	}
+}
+
 func TestPackEdges_RoundTrip(t *testing.T) {
 	tests := []struct {
 		name  string

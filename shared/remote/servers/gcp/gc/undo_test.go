@@ -603,33 +603,33 @@ func TestUndo_BlocksAParentOfAGoneChild(t *testing.T) {
 	parentBefore, childBefore, parentAfter, childAfter := h[0], h[1], h[2], h[3]
 	withMissing, missing, withPresent, present := h[4], h[5], h[6], h[7]
 	f.object(present, "blob", nil)
-	f.deleted(childBefore)
 	f.deleted(childAfter)
-	f.deleted(parentBefore, childBefore)
 	f.deleted(parentAfter, childAfter)
 	f.deleted(withMissing, missing)
 	f.deleted(withPresent, present)
-	f.recordOf(4, 2, []Hash{childBefore})
-	f.recordOf(5, 1, []Hash{parentBefore, parentAfter, withMissing, withPresent})
+	f.recordOf(5, 1, []Hash{parentAfter, withMissing, withPresent})
 	f.recordOf(6, 2, []Hash{childAfter})
 
 	rep := f.undo(undoLease(), 5, 5)
-	require.Equal(int64(2), rep.BlockedByChild)
+	require.Equal(int64(1), rep.BlockedByChild)
 	require.Equal(int64(2), rep.Restored)
-	require.ElementsMatch([]string{
-		parentBefore.String() + ": links " + childBefore.String() + ", which cycle 4 deleted; undo cycle 4 too",
-		parentAfter.String() + ": links " + childAfter.String() + ", which cycle 6 deleted; undo cycle 6 too",
-	}, rep.NotRestoredSample)
+	require.Equal(int64(1), rep.AbsentChild)
+	require.Contains(rep.AbsentChildSample[0], withMissing.String()+": links "+missing.String()+", which is absent")
+	require.Equal([]string{parentAfter.String() + ": links " + childAfter.String() + ", which cycle 6 deleted; undo cycle 6 too"}, rep.NotRestoredSample)
 	require.True(f.rowExists(objectsTable, withMissing.String()))
 	require.True(f.rowExists(objectsTable, withPresent.String()))
 
 	// Past the undo window the chunks of the child may be gone.
 	f.clock.Add(int64(undoWindow + time.Minute))
 	rep = f.undo(undoLease(), 5, 5)
-	require.Equal(int64(2), rep.BlockedByChild)
+	require.Equal(int64(1), rep.BlockedByChild)
 	require.Contains(rep.NotRestoredSample[0], "deleted more than 168h0m0s ago, so an undo of that cycle cannot restore it unless its content is inline")
 
 	// The child of cycle 4 comes back after its parent of cycle 5.
+	f.deleted(childBefore)
+	f.deleted(parentBefore, childBefore)
+	f.recordOf(4, 2, []Hash{childBefore})
+	f.recordOf(5, 2, []Hash{parentBefore})
 	rep = f.undo(undoLease(), 4, 6)
 	require.Equal(int64(1), rep.BlockedByChild)
 	require.Equal([]string{parentBefore.String() + ": links " + childBefore.String() + ", which cycle 4 deleted and this run had not restored yet; run the undo again"}, rep.NotRestoredSample)
@@ -666,7 +666,7 @@ func TestUndo_MapRowOfAnEndDeletedLater(t *testing.T) {
 	require.True(f.rowExists(objectsTable, to.String()))
 }
 
-// When the records of a cycle outside the run were pruned, a child that is
+// When the records of a cycle after the run were pruned, a child that is
 // absent, not restored by the run and named by no record may have been
 // deleted by that cycle, so its parent is not restored.
 func TestUndo_PrunedCycleBlocksAbsentChildren(t *testing.T) {
@@ -677,11 +677,11 @@ func TestUndo_PrunedCycleBlocksAbsentChildren(t *testing.T) {
 	parent, missing := h[0], h[1]
 	f.deleted(parent, missing)
 	f.recordOf(5, 1, []Hash{parent})
-	require.NoError(writePrunedMarker(ctx, writeBudget{deadline: DefaultWriteDeadline}, f.stepFixture.bucket, DefaultStateName, 3))
+	require.NoError(writePrunedMarker(ctx, writeBudget{deadline: DefaultWriteDeadline}, f.stepFixture.bucket, DefaultStateName, 7))
 
 	rep := f.undo(undoLease(), 5, 5)
 	require.Equal(int64(1), rep.BlockedByChild)
-	require.Equal([]string{parent.String() + ": links " + missing.String() + ", which is absent and may have been deleted by a cycle whose records were removed, such as cycle 3; an undo cannot tell"}, rep.NotRestoredSample)
+	require.Equal([]string{parent.String() + ": links " + missing.String() + ", which is absent and may have been deleted by a cycle whose records were removed, such as cycle 7; an undo cannot tell"}, rep.NotRestoredSample)
 	require.False(f.rowExists(objectsTable, parent.String()))
 }
 
@@ -792,9 +792,9 @@ func TestUndo_RecordOfAnotherCycle(t *testing.T) {
 	require.False(f.rowExists(objectsTable, key.String()))
 }
 
-// The undo restores no refs, and names the ref records of the cycle before
-// its range to its last cycle, which list the refs whose removal let those
-// cycles delete.
+// The undo restores no refs, and names every ref record up to its last
+// cycle: a cycle deletes what removed refs reached a hold or more after the
+// removal, here from the record of cycle 1, and every lease counts a cycle.
 func TestUndo_NamesTheRefRecords(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
@@ -802,10 +802,43 @@ func TestUndo_NamesTheRefRecords(t *testing.T) {
 	key := testHashes(1)[0]
 	f.deleted(key)
 	f.recordOf(5, 1, []Hash{key})
-	for _, cycle := range []int64{3, 4, 6, 7} {
+	for _, cycle := range []int64{1, 4, 6, 7} {
 		w := f.stepFixture.bucket.Object(refRecordName(DefaultStateName, cycle)).NewWriter(ctx)
 		require.NoError(w.Close())
 	}
 	rep := f.undo(undoLease(), 5, 6)
-	require.Equal([]string{refRecordName(DefaultStateName, 4), refRecordName(DefaultStateName, 6)}, rep.RefRecords)
+	require.Equal([]string{refRecordName(DefaultStateName, 1), refRecordName(DefaultStateName, 4), refRecordName(DefaultStateName, 6)}, rep.RefRecords)
+}
+
+// An undo reads the keys of the records from its first cycle on. A cycle
+// deletes no child before its parents, so a record of an earlier cycle, here
+// one it cannot read and one that names the absent child of a parent of the
+// run, blocks nothing: that parent is restored and reported. A later cycle
+// that deleted the child of a parent of the run still blocks that parent.
+func TestUndo_ReadsTheRecordsFromTheFirstCycle(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newUndoFixture(t)
+	h := testHashes(4)
+	parent, child, earlyParent, earlyChild := h[0], h[1], h[2], h[3]
+	f.deleted(child)
+	f.deleted(parent, child)
+	f.deleted(earlyChild)
+	f.deleted(earlyParent, earlyChild)
+	f.recordOf(3, 2, []Hash{earlyChild})
+	f.recordOf(5, 1, []Hash{parent, earlyParent})
+	f.recordOf(6, 2, []Hash{child})
+	w := f.stepFixture.bucket.Object(recordObjectName(DefaultStateName, 4, 1, 0, 0)).NewWriter(ctx)
+	_, err := w.Write([]byte("not a record"))
+	require.NoError(err)
+	require.NoError(w.Close())
+
+	rep := f.undo(undoLease(), 5, 5)
+	require.Equal(int64(1), rep.BlockedByChild)
+	require.Equal([]string{parent.String() + ": links " + child.String() + ", which cycle 6 deleted; undo cycle 6 too"}, rep.NotRestoredSample)
+	require.False(f.rowExists(objectsTable, parent.String()))
+	require.Equal(int64(1), rep.Restored)
+	require.True(f.rowExists(objectsTable, earlyParent.String()))
+	require.Equal(int64(1), rep.AbsentChild)
+	require.Equal([]string{earlyParent.String() + ": links " + earlyChild.String() + ", which is absent and named by no delete record from cycle 5 on: it was written without it, or an earlier cycle deleted it"}, rep.AbsentChildSample)
 }

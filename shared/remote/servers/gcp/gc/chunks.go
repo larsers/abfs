@@ -61,8 +61,10 @@ type ChunkStepReport struct {
 	RecordsWaiting    int64    `json:"records_waiting"`
 	RecordsGCRowsDone int64    `json:"records_gc_rows_done"`
 	RecordErrors      int64    `json:"record_errors,omitempty"`
+	RecordsNotReached int64    `json:"records_not_reached,omitempty"`
 	// Unflagged counts records past the undo window and a day still without
-	// the flag; they are never pruned.
+	// the flag, other than those the budget stopped before any key of them
+	// failed; they are never pruned.
 	Unflagged              int64   `json:"unflagged"`
 	OldestUnflaggedSeconds float64 `json:"oldest_unflagged_seconds,omitempty"`
 	Keys                   int64   `json:"keys"`
@@ -92,8 +94,11 @@ type chunkStep struct {
 	chunks  *bigtable.Table
 	gcTable *bigtable.Table
 	calls   chan struct{}
-	// mu guards the counts of rep.
+	// mu guards the counts of rep and notReached.
 	mu sync.Mutex
+	// notReached holds the records the budget stopped, with whether a key of
+	// the record failed before.
+	notReached map[string]bool
 }
 
 // deleteChunks deletes the chunks named by delete records past the undo
@@ -139,8 +144,12 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 			case len(s.rep.Skipped) > 0:
 				s.rep.RecordsSkipped++
 			}
+			due := chunksDue && len(s.rep.Skipped) == 0
+			rowsDue := !due && !attrs.Created.Add(gcRowPassDelay).After(now) && attrs.Metadata[gcRowsDoneMetadata] == ""
 			switch {
-			case chunksDue && len(s.rep.Skipped) == 0:
+			case (due || rowsDue) && d.outOfTime():
+				s.cut(attrs.Name, false)
+			case due:
 				eg.Go(func() error {
 					ok, err := s.record(ectx, attrs)
 					s.mu.Lock()
@@ -148,7 +157,7 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 					s.mu.Unlock()
 					return err
 				})
-			case !attrs.Created.Add(gcRowPassDelay).After(now) && attrs.Metadata[gcRowsDoneMetadata] == "":
+			case rowsDue:
 				eg.Go(func() error {
 					return s.gcRows(ectx, attrs)
 				})
@@ -163,12 +172,14 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 	}
 	for _, attrs := range unflagged {
 		age := wallNow().Sub(attrs.Created)
-		if done[attrs.Name] || age < undoWindow+24*time.Hour {
+		failed, cut := s.notReached[attrs.Name]
+		if done[attrs.Name] || (cut && !failed) || age < undoWindow+24*time.Hour {
 			continue
 		}
 		s.rep.Unflagged++
 		s.rep.OldestUnflaggedSeconds = max(s.rep.OldestUnflaggedSeconds, age.Seconds())
 	}
+	s.rep.RecordsNotReached = int64(len(s.notReached))
 	log.Printf("GC cycle %d deleted %d chunk rows and %d bucket objects of %d delete records; %d records wait for the undo window, %d stay without the flag past it",
 		cycle, s.rep.ChunkRowsDeleted, s.rep.BucketObjectsDeleted, s.rep.RecordsDone, s.rep.RecordsWaiting, s.rep.Unflagged)
 	return nil
@@ -245,12 +256,17 @@ func (s *chunkStep) gcRows(ctx context.Context, attrs *storage.ObjectAttrs) erro
 	gcRowDelete := conditionalDelete(newerCellPredicate(EdgesFamily, LinksColumn, h.gcRowsAfter), false)
 	eg, ectx := errgroup.WithContext(ctx)
 	var mu sync.Mutex
-	allDone := true
+	allDone, cut := true, false
 	for _, row := range rows {
 		if states[row].present {
 			continue
 		}
 		if !s.acquire(ectx) {
+			break
+		}
+		if s.d.outOfTime() {
+			<-s.calls
+			cut = true
 			break
 		}
 		eg.Go(func() error {
@@ -262,8 +278,14 @@ func (s *chunkStep) gcRows(ctx context.Context, attrs *storage.ObjectAttrs) erro
 			return err
 		})
 	}
-	if err := eg.Wait(); err != nil || !allDone {
+	if err := eg.Wait(); err != nil {
 		return err
+	}
+	if cut {
+		s.cut(attrs.Name, !allDone)
+	}
+	if !allDone || cut {
+		return nil
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -311,9 +333,14 @@ func (s *chunkStep) record(ctx context.Context, attrs *storage.ObjectAttrs) (boo
 	}
 	eg, ectx := errgroup.WithContext(ctx)
 	var mu sync.Mutex
-	allDone := true
+	allDone, cut := true, false
 	for _, e := range keys {
 		if !s.acquire(ectx) {
+			break
+		}
+		if s.d.outOfTime() {
+			<-s.calls
+			cut = true
 			break
 		}
 		eg.Go(func() error {
@@ -331,7 +358,10 @@ func (s *chunkStep) record(ctx context.Context, attrs *storage.ObjectAttrs) (boo
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if !allDone {
+	if cut {
+		s.cut(attrs.Name, !allDone)
+	}
+	if !allDone || cut {
 		return false, nil
 	}
 	if err := s.flag(ctx, attrs, chunksDoneMetadata); err != nil {
@@ -577,6 +607,17 @@ func bucketDeleteOutcome(err error) bucketOutcome {
 
 func stops(ctx context.Context, err error) bool {
 	return errors.Is(err, errLeaseExpiring) || (err != nil && ctx.Err() != nil)
+}
+
+// cut records that the budget ran out before the record was done. A record
+// with a key that failed still counts as unflagged.
+func (s *chunkStep) cut(name string, failed bool) {
+	s.mu.Lock()
+	if s.notReached == nil {
+		s.notReached = make(map[string]bool)
+	}
+	s.notReached[name] = failed
+	s.mu.Unlock()
 }
 
 func (s *chunkStep) count(n *int64) {

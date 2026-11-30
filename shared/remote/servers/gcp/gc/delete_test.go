@@ -127,7 +127,7 @@ func (f *stepFixture) mark(allows func(string) bool) *Result {
 		allows = func(string) bool { return true }
 	}
 	eligible, lists := f.eligible(res)
-	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), allows)
+	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), allows)
 	return res
 }
 
@@ -283,7 +283,7 @@ func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	}
 	eligible, lists := f.eligible(res)
 	plan := func(allows func(string) bool) *deletePlan {
-		return planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), allows)
+		return planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), allows)
 	}
 	rows := func(p *deletePlan) []string {
 		var keys []string
@@ -336,7 +336,7 @@ func TestPlanDeletes_ByMarker(t *testing.T) {
 		4: {Cycle: 4},
 	}}
 	eligible, lists := holds.eligible(res.markers, res.unreachable, f.now, 0, &o)
-	p := planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), func(string) bool { return true })
+	p := planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
 	require.Equal(int64(2), p.report.Candidates)
 	require.Equal(int64(1), p.report.Held)
 	require.Equal(int64(2), p.report.Unrecorded)
@@ -355,7 +355,7 @@ func TestPlanDeletes_ByMarker(t *testing.T) {
 	unread := &listHolds{err: errors.New("unavailable")}
 	eligible, lists = unread.eligible(res.markers, res.unreachable, f.now, 0, &o)
 	require.Empty(lists)
-	p = planDeletes(res, eligible, lists, f.now.Add(-DefaultMapRetention).UnixMicro(), func(string) bool { return true })
+	p = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
 	require.Zero(p.report.Candidates)
 	require.True(unread.recorded(markerValue(6)))
 }
@@ -858,6 +858,136 @@ func TestDeleteStep_StopsWhenCancelled(t *testing.T) {
 	require.Equal(int64(3), rep.Deleted)
 	require.Equal(int64(7), rep.NotSent)
 	require.Zero(rep.Unknown)
+}
+
+// A step whose budget runs out starts no batch after that and ends without an
+// error, so that the cycle goes on to its list. The batch it is in is sent in
+// full, so its record names only keys it deleted; a key of the record left to
+// a later cycle would lose its chunks an undo window after this record, before
+// the undo window of its delete ends. The keys of the batches not started
+// count as not sent and keep their rows for the next cycle.
+func TestDeleteStep_StopsWhenOutOfTime(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	start := time.Now()
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	orig := wallNow
+	wallNow = func() time.Time { return time.Unix(0, clock.Load()) }
+	t.Cleanup(func() { wallNow = orig })
+	end := start.Add(time.Minute)
+
+	log := &callLog{rangeOf: func(string) int { return 0 }}
+	var objectCalls atomic.Int32
+	log.after = func(c call) {
+		if c.table == objectsTable && objectCalls.Add(1) == 2 {
+			clock.Store(end.UnixNano())
+		}
+	}
+	f := newStepFixture(t, 1, log.options()...)
+	for _, k := range testHashes(10) {
+		f.object(k, "blob", nil)
+	}
+	res := f.mark(nil)
+	d := f.deleter(farLease(), func(o *DeleteOpts) { o.DeleteWorkers, o.BatchSize = 1, 4 })
+	d.end = end
+	d.rep.Budget = &BudgetReport{}
+	deleted, err := d.deleteStep(ctx, farLease(), res)
+	require.NoError(err)
+	require.True(d.timeUp.Load())
+	rep := d.rep.Step
+	require.Empty(rep.Error)
+	require.Equal(int32(4), objectCalls.Load())
+	require.Equal(int64(4), rep.Deleted)
+	require.Equal(int64(6), rep.NotSent)
+	require.Zero(rep.Unknown)
+	require.Equal(int64(1), rep.RecordsWritten)
+	_, entries, err := readRecord(ctx, f.bucket, recordObjectName(DefaultStateName, stepCycle, 1, 0, 0))
+	require.NoError(err)
+	require.Len(entries, 4)
+	for _, e := range entries {
+		require.False(f.rowExists(objectsTable, e.key.String()), e.key)
+	}
+	var present int
+	for _, k := range f.keys {
+		if f.rowExists(objectsTable, k.String()) {
+			present++
+			require.False(deleted.has(res.graph.find(k)))
+		}
+	}
+	require.Equal(6, present)
+	d.endBudget(stepCycle)
+	require.True(d.rep.Budget.OutOfTime)
+}
+
+// A budget that runs out after the last delete the step could send leaves
+// nothing to the next cycle, so the cycle is not out of time. A key blocked
+// by the plan, here by a parent that is no candidate, is no work left by the
+// budget.
+func TestDeleteStep_OutOfTimeWithNothingLeft(t *testing.T) {
+	require := require.New(t)
+	start := time.Now()
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	orig := wallNow
+	wallNow = func() time.Time { return time.Unix(0, clock.Load()) }
+	t.Cleanup(func() { wallNow = orig })
+	end := start.Add(time.Minute)
+
+	log := &callLog{rangeOf: func(string) int { return 0 }}
+	log.after = func(c call) {
+		if c.table == objectsTable {
+			clock.Store(end.UnixNano())
+		}
+	}
+	f := newStepFixture(t, 1, log.options()...)
+	h := testHashes(3)
+	parent, outside, child := h[0], h[1], h[2]
+	f.object(child, "blob", nil)
+	f.object(parent, "tree", []Hash{child})
+	f.objectWith(outside, "tree", []Hash{child}, nil, true)
+	res := f.mark(nil)
+	require.Equal(int64(1), res.plan.report.WouldDelete)
+
+	d := f.deleter(farLease(), func(o *DeleteOpts) { o.DeleteWorkers = 1 })
+	d.end = end
+	d.rep.Budget = &BudgetReport{}
+	_, err := d.deleteStep(context.Background(), farLease(), res)
+	require.NoError(err)
+	rep := d.rep.Step
+	require.Equal(int64(1), rep.Deleted)
+	require.Zero(rep.NotSent)
+	require.Equal(int64(1), rep.Blocked)
+	require.True(d.timeUp.Load())
+	d.endBudget(stepCycle)
+	require.False(d.rep.Budget.OutOfTime)
+}
+
+// A budget that runs out before the map rows leaves them and blocks their
+// ends. No key counts as not sent, and the cycle is still out of time.
+func TestDeleteStep_OutOfTimeBeforeTheMapRows(t *testing.T) {
+	require := require.New(t)
+	f := newStepFixture(t, 1)
+	h := testHashes(2)
+	for _, k := range h {
+		f.object(k, "blob", nil)
+	}
+	f.mapRow(h[0], h[1], f.now.Add(-1000*time.Hour))
+	res := f.mark(nil)
+	d := f.deleter(farLease(), nil)
+	d.end = time.Now().Add(-time.Minute)
+	d.rep.Budget = &BudgetReport{}
+	_, err := d.deleteStep(context.Background(), farLease(), res)
+	require.NoError(err)
+	rep := d.rep.Step
+	require.Equal(int64(1), rep.MapRowsNotSent)
+	require.Zero(rep.MapRowsDeleted)
+	require.Zero(rep.Deleted)
+	require.Zero(rep.NotSent)
+	require.Equal(int64(2), rep.Blocked)
+	require.True(f.rowExists(mapsTableName, h[0].String()+"#"+h[1].String()))
+	d.endBudget(stepCycle)
+	require.True(d.rep.Budget.OutOfTime)
 }
 
 // A delete that fails with an error that is not transient stops the step: no

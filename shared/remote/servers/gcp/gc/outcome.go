@@ -16,11 +16,12 @@ package gc
 
 // The outcomes of a cycle that ended without an error, in the order Outcome checks.
 const (
-	OutcomeOK             = "ok"
-	OutcomeCondemnRefused = "condemn_refused"
-	OutcomeDeleteRefused  = "delete_refused"
-	OutcomeDeleteStopped  = "delete_stopped"
-	OutcomeChunksSkipped  = "chunks_skipped"
+	OutcomeOK              = "ok"
+	OutcomeCondemnRefused  = "condemn_refused"
+	OutcomeDeleteRefused   = "delete_refused"
+	OutcomeDeleteStopped   = "delete_stopped"
+	OutcomeChunksSkipped   = "chunks_skipped"
+	OutcomeDeleteOutOfTime = "delete_out_of_time"
 )
 
 // Outcome returns the first outcome the cycle had, or OutcomeOK, as for a dry run.
@@ -36,6 +37,8 @@ func (r *Report) Outcome() string {
 		return OutcomeDeleteStopped
 	case r.Delete.Chunks != nil && (r.Delete.Chunks.ListFailed || r.Delete.Chunks.RecordsSkipped > 0 || r.Delete.Chunks.Unflagged > 0):
 		return OutcomeChunksSkipped
+	case r.Delete.Budget != nil && r.Delete.Budget.OutOfTime:
+		return OutcomeDeleteOutOfTime
 	}
 	return OutcomeOK
 }

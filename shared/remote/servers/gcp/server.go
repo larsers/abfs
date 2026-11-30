@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -587,8 +588,17 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	}
 
 	links := validator.Links()
+	var edges, unlinked []entities.Hash
+	if s.gcEdges != nil {
+		if edges, err = gc.ObjectEdges(key, validator.Type(), validator.Object()); err != nil {
+			return err
+		}
+		if s.gcHooks.on && s.validateLinks {
+			unlinked = gc.Unlinked(edges, links)
+		}
+	}
 	guard := s.validationGuard()
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	if err := s.validateObjectLinks(ctx, links, unlinked); err != nil {
 		return err
 	}
 	// The edges go first, so that no object row exists without them. Their
@@ -596,7 +606,7 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	written := cacheNow()
 	if s.gcEdges != nil {
 		if err := guard.do(ctx, func(ctx context.Context) error {
-			return s.gcEdges.Put(ctx, key, validator.Type(), validator.Object())
+			return s.gcEdges.Write(ctx, key, validator.Type(), edges)
 		}); err != nil {
 			return err
 		}
@@ -832,7 +842,7 @@ func (s *GCPServer) PutRefs(ctx context.Context, server string, project string, 
 		links[i] = ref.Hash
 	}
 	guard := s.validationGuard()
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	if err := s.validateObjectLinks(ctx, links, nil); err != nil {
 		return err
 	}
 	return guard.do(ctx, func(ctx context.Context) error { return s.casdb.AddRefs(ctx, id, refs) })
@@ -866,7 +876,7 @@ func (s *GCPServer) XchgRefs(ctx context.Context, server string, project string,
 		links[i] = ref.Desired
 	}
 	guard := s.validationGuard()
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	if err := s.validateObjectLinks(ctx, links, nil); err != nil {
 		return err
 	}
 	return guard.do(ctx, func(ctx context.Context) error { return s.casdb.XchgRefs(ctx, id, refs) })
@@ -1019,7 +1029,10 @@ func (s *GCPServer) getHeaders(ctx context.Context, path rescuePath, hashes []en
 	return result, nil
 }
 
-func (s *GCPServer) validateObjectLinks(ctx context.Context, links []entities.Hash) error {
+// validateObjectLinks reads the unlinked GC edges with the links, so that it
+// rescues them as links, but accepts them absent: a client may never upload
+// them.
+func (s *GCPServer) validateObjectLinks(ctx context.Context, links, unlinked []entities.Hash) error {
 	if !s.validateLinks {
 		return nil
 	}
@@ -1031,12 +1044,16 @@ func (s *GCPServer) validateObjectLinks(ctx context.Context, links []entities.Ha
 	}
 	links = nonZeroLinks
 
-	objs, err := s.getHeaders(ctx, pathValidation, links, false)
+	hashes := links
+	if len(unlinked) > 0 {
+		hashes = slices.Concat(links, unlinked)
+	}
+	objs, err := s.getHeaders(ctx, pathValidation, hashes, false)
 	if err != nil {
 		return err
 	}
 	var missing []entities.Hash
-	for i, o := range objs {
+	for i, o := range objs[:len(links)] {
 		if !o.Valid && !links[i].IsZero() {
 			missing = append(missing, links[i])
 		}

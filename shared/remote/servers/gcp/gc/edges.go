@@ -34,7 +34,7 @@ type Hash = entities.Hash
 // refuses to delete while an older server may have run. Bump it when Edges or a
 // server rule the delete depends on changes, and raise requiredVersion for the
 // types whose edges changed.
-const ExtractorVersion = 3
+const ExtractorVersion = 4
 
 func requiredVersion(typ string) int64 {
 	if typ == string(gitobjects.ObjectTypeDeepTree) {
@@ -86,6 +86,26 @@ func Edges(typ string, obj objects.Object) (edges []Hash, malformed int, err err
 		return nil, 0, fmt.Errorf("%w %q (%T)", errUnsupportedType, typ, obj)
 	}
 	return normalize(edges), malformed, nil
+}
+
+// Unlinked returns the edges, as Edges returns them, that links leaves out.
+// Link validation reads only the links of a new object, so a server reads
+// these too, to rescue them.
+func Unlinked(edges, links []Hash) []Hash {
+	if len(edges) == 0 {
+		return nil
+	}
+	rest := make(map[Hash]bool, len(edges))
+	for _, e := range edges {
+		rest[e] = true
+	}
+	for _, l := range links {
+		delete(rest, l)
+		if len(rest) == 0 {
+			return nil
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(edges), func(h Hash) bool { return !rest[h] })
 }
 
 func buildInfoEdges(o *binding.BuildInfo) ([]Hash, int) {

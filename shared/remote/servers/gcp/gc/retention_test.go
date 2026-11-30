@@ -17,6 +17,7 @@ package gc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -366,8 +367,8 @@ func TestRemoveExpiredRefs_EndedMountGoesWithUnmount(t *testing.T) {
 	require.ElementsMatch([]string{"refs/abfs/mount/user/u/2", "refs/abfs/unmount/user/u/2", "refs/abfs/unmount/user/u/3"}, slices.Collect(maps.Keys(f.refs())))
 }
 
-// The pruning keeps the ref records of the newest cycles and those younger
-// than seven days, and leaves other names and other states alone.
+// The pruning keeps the ref records of the newest cycles and those within
+// the retention, and leaves other names and other states alone.
 func TestPruneRefRecords(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
@@ -379,11 +380,12 @@ func TestPruneRefRecords(t *testing.T) {
 		require.NoError(err)
 		require.NoError(w.Close())
 	}
-	n, err := pruneRefRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 2)
+	retention := 48 * time.Hour
+	n, err := pruneRefRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 2, retention)
 	require.NoError(err)
 	require.Zero(n)
-	laterBy(t, undoWindow+time.Minute)
-	n, err = pruneRefRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 2)
+	laterBy(t, retention+time.Minute)
+	n, err = pruneRefRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 2, retention)
 	require.NoError(err)
 	require.Equal(int64(2), n)
 	for i, name := range names {
@@ -394,6 +396,102 @@ func TestPruneRefRecords(t *testing.T) {
 			require.NoError(err, name)
 		}
 	}
+}
+
+// At daily cycles and the default settings, a ref record stays while the
+// delete record of the cycle that deleted what only its refs reached can
+// still be read, and goes a little after it. The objects were used just
+// before the ref record was written, so a condemn takes them only after the
+// grace, and their list took longer than 8 hours to complete, which moves
+// the delete a cycle later. Real bucket times are all about the same, so
+// each pruning runs on a clock offset by the age the scenario gives its
+// objects.
+func TestPruneRefRecords_OutlivesTheDeleteRecord(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	bucket := newTestBucket(t)
+	o := DefaultDryRunOpts()
+	hold := holdOf(6*time.Hour, 18*time.Hour, &o)
+	retention := refRecordRetention(o.Grace, hold)
+	// cycleAt returns the first cycle that starts at or after d.
+	cycleAt := func(d time.Duration) time.Duration { return (d + cycleInterval - 1) / cycleInterval * cycleInterval }
+	deleteAt := cycleAt(cycleAt(o.Grace) + 9*time.Hour + hold)
+	// A record is written after the start of its cycle, so the chunk step of
+	// the cycle that starts the undo window later does not flag it yet.
+	flagAt := cycleAt(deleteAt + undoWindow + time.Minute)
+
+	record := recordObjectName(DefaultStateName, 8, 1, 0, 0)
+	ref := refRecordName(DefaultStateName, 1)
+	for _, name := range []string{ref, refRecordName(DefaultStateName, 30), record} {
+		w := bucket.Object(name).NewWriter(ctx)
+		if name == record {
+			w.Metadata = map[string]string{chunksDoneMetadata: "16"}
+		}
+		_, err := w.Write([]byte("{}"))
+		require.NoError(err)
+		require.NoError(w.Close())
+	}
+	exists := func(name string) bool {
+		_, err := bucket.Object(name).Attrs(ctx)
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return false
+		}
+		require.NoError(err)
+		return true
+	}
+	orig := wallNow
+	t.Cleanup(func() { wallNow = orig })
+	start := orig()
+	var recordGone, refGone int
+	for cycle := 1; cycle <= 30 && refGone == 0; cycle++ {
+		// The pruning runs at the end of a cycle, an hour after its start.
+		at := time.Duration(cycle)*cycleInterval + time.Hour
+		wallNow = func() time.Time { return start.Add(at - flagAt) }
+		_, err := pruneRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 0)
+		require.NoError(err)
+		wallNow = func() time.Time { return start.Add(at) }
+		_, err = pruneRefRecords(ctx, writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}, bucket, DefaultStateName, 1, retention)
+		require.NoError(err)
+		if recordGone == 0 && !exists(record) {
+			recordGone = cycle
+		}
+		if !exists(ref) {
+			refGone = cycle
+		}
+		require.True(recordGone > 0 || refGone == 0, "cycle %d removed the ref record before the delete record", cycle)
+	}
+	require.Equal(8*cycleInterval, deleteAt)
+	require.Equal(23, recordGone)
+	require.Equal(25, refGone)
+}
+
+// A ref record past its retention stays while a delete record of a later
+// cycle, here one the chunk step never flagged, is kept, and goes with it. A
+// delete record of an earlier cycle does not keep it.
+func TestPruneRefRecords_KeptWhileALaterDeleteRecordIs(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	bucket := newTestBucket(t)
+	ref := refRecordName(DefaultStateName, 5)
+	later := recordObjectName(DefaultStateName, 9, 1, 0, 0)
+	for _, name := range []string{ref, recordObjectName(DefaultStateName, 4, 1, 0, 0), later, prunedMarkerName(DefaultStateName, 12)} {
+		w := bucket.Object(name).NewWriter(ctx)
+		_, err := w.Write([]byte("{}"))
+		require.NoError(err)
+		require.NoError(w.Close())
+	}
+	retention := 48 * time.Hour
+	laterBy(t, 10*retention)
+	b := writeBudget{deadline: DefaultWriteDeadline, lease: leaseAt()}
+	n, err := pruneRefRecords(ctx, b, bucket, DefaultStateName, 0, retention)
+	require.NoError(err)
+	require.Zero(n)
+	require.NoError(bucket.Object(later).Delete(ctx))
+	n, err = pruneRefRecords(ctx, b, bucket, DefaultStateName, 0, retention)
+	require.NoError(err)
+	require.Equal(int64(1), n)
+	_, err = bucket.Object(ref).Attrs(ctx)
+	require.ErrorIs(err, storage.ErrObjectNotExist)
 }
 
 // No ref removal transaction starts once the wall clock is within two write

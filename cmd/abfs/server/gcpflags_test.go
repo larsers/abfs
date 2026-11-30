@@ -50,6 +50,11 @@ func TestGCPFlags_GCHooks(t *testing.T) {
 	fl := pflag.NewFlagSet("abfs-server", pflag.ContinueOnError)
 	cmd.RegisterFlags(fl)
 	require.ErrorContains(t, fl.Parse([]string{"--gc-heartbeat-interval=1m"}), "unknown flag: --gc-heartbeat-interval")
+	// The cache TTL and touch interval are for tests and trials and not in the help.
+	for _, name := range []string{"cache-ttl", "gc-touch-interval"} {
+		require.True(t, fl.Lookup(name).Hidden, name)
+		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
+	}
 }
 
 func TestGCPInitFlags_GC(t *testing.T) {
@@ -85,6 +90,7 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--dry-run", "--grace=90m", "--longest-push=20m"}, ""},
 		{[]string{"--dry-run", "--mount-idle=30m"}, "mount idle time 30m0s is shorter than 1h0m0s"},
 		{[]string{"--dry-run", "--mount-idle=1h"}, ""},
+		{[]string{"--dry-run", "--retention=0"}, "invalid retention 0s: it must be positive"},
 		// An autoscaled fleet gives a range instead of the exact count.
 		{[]string{"--condemn", "--min-replicas=2"}, ""},
 		{[]string{"--condemn", "--min-replicas=2", "--max-replicas=11"}, ""},
@@ -98,6 +104,7 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--dry-run", "--accept-mounts-without-keepalive"}, "only delete mode takes --accept-mounts-without-keepalive"},
 		{[]string{"--dry-run", "--delete-types=commit"}, "only delete mode takes --delete-types"},
 		{[]string{"--condemn", "--min-replicas=2", "--delete-start-delay=5m"}, "only delete mode takes --delete-start-delay"},
+		{[]string{"--condemn", "--min-replicas=2", "--deadline=4h"}, "only delete mode takes --deadline"},
 		// Delete mode implies the condemn and takes its checks.
 		{[]string{"--delete"}, "invalid expected replicas 0"},
 		{[]string{"--delete", "--condemn", "--min-replicas=2"}, "pass one of --dry-run, --condemn and --delete"},
@@ -105,6 +112,10 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		{[]string{"--delete", "--min-replicas=2"}, ""},
 		{[]string{"--delete", "--min-replicas=2", "--delete-types=commit,blob", "--accept-mounts-without-keepalive", "--delete-start-delay=5m"}, ""},
 		{[]string{"--delete", "--min-replicas=2", "--delete-types=commits"}, `invalid object type "commits"`},
+		// The deadline must leave the steps some time after the reserve.
+		{[]string{"--delete", "--min-replicas=2", "--deadline=4h"}, ""},
+		{[]string{"--delete", "--min-replicas=2", "--deadline=10m"}, "invalid deadline 10m0s: it must be longer than the reserve of 10m0s"},
+		{[]string{"--delete", "--min-replicas=2", "--deadline=-1h"}, "invalid deadline -1h0m0s"},
 		{[]string{"--delete", "--min-replicas=2", "--chunk-delay=1h"}, "unknown flag: --chunk-delay"},
 	}
 	for _, tt := range tests {
@@ -135,10 +146,16 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 	require.Equal(t, 5*time.Minute, c.opts.LeaseDuration)
 	require.Equal(t, 30*time.Second, c.opts.WriteDeadline)
 	require.True(t, c.opts.Consistency)
+	require.Equal(t, 720*time.Hour, c.opts.Retention)
 	require.Zero(t, c.opts.StartDelay)
-	// The pause before the delete step is for tests and not in the help.
-	require.True(t, fl.Lookup("delete-start-delay").Hidden)
-	require.NotContains(t, fl.FlagUsages(), "delete-start-delay")
+	require.Zero(t, c.deadline)
+	require.True(t, c.opts.Deadline.IsZero())
+	// The pause before the delete step and the timing settings are for tests
+	// and trials and not in the help.
+	for _, name := range []string{"delete-start-delay", "mount-idle", "snapshot-retention", "longest-push"} {
+		require.True(t, fl.Lookup(name).Hidden, name)
+		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
+	}
 }
 
 // The server and every GC command take --gcp-client-metrics, off by default.

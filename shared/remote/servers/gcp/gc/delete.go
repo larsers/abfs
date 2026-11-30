@@ -37,6 +37,11 @@ import (
 const (
 	DefaultDeleteRate    = 2000
 	DefaultDeleteWorkers = 32
+	// DeadlineReserve is what the chunk and delete steps leave before the
+	// deadline on top of the list and its markers: for the start of the
+	// process, the batches in flight when the steps stop, and the steps after
+	// the markers.
+	DeadlineReserve = 10 * time.Minute
 	// deleteReadBatch is the most keys Bigtable recommends for one ReadRows.
 	deleteReadBatch      = 100
 	deleteReadsInFlight  = 4
@@ -89,10 +94,23 @@ type DeleteStepReport struct {
 	MapRowsDeleted int64 `json:"map_rows_deleted"`
 	MapRowsKept    int64 `json:"map_rows_kept"`
 	MapRowErrors   int64 `json:"map_row_errors"`
+	// MapRowsNotSent counts the map rows of batches the step did not start.
+	MapRowsNotSent int64 `json:"map_rows_not_sent,omitempty"`
 	// Levels times the first levels, level 0 being the map rows.
 	Levels  []LevelReport `json:"levels,omitempty"`
 	Error   string        `json:"error,omitempty"`
 	Seconds float64       `json:"seconds"`
+}
+
+// BudgetReport reports the time the chunk and delete steps had before the
+// deadline of the run.
+type BudgetReport struct {
+	Deadline       time.Time `json:"deadline"`
+	ReserveSeconds float64   `json:"reserve_seconds"`
+	Seconds        float64   `json:"seconds"`
+	// OutOfTime reports that the steps stopped when the budget ran out; the
+	// next cycle continues them.
+	OutOfTime bool `json:"out_of_time"`
 }
 
 // LevelReport times one level of the delete step.
@@ -111,6 +129,9 @@ type deleter struct {
 	checks InstanceChecks
 	budget writeBudget
 	rep    *DeleteReport
+	// end is when the chunk and delete steps must stop; zero means never.
+	end    time.Time
+	timeUp atomic.Bool
 }
 
 // check removes the expired refs and records why the cycle must not delete.
@@ -151,6 +172,75 @@ func (d *deleter) logRefused(cycle int64) {
 // run returns the nodes it deleted or found without a row, which the cycle
 // must not condemn.
 func (d *deleter) run(ctx context.Context, lease *Lease, res *Result) (bitmap, error) {
+	if !d.opts.Deadline.IsZero() {
+		d.setBudget(res)
+	}
+	deleted, err := d.steps(ctx, lease, res)
+	d.endBudget(res.Report.Cycle)
+	return deleted, err
+}
+
+// endBudget reports the budget as run out only when the steps left work that
+// they did not start because of it.
+func (d *deleter) endBudget(cycle int64) {
+	if !d.timeUp.Load() {
+		return
+	}
+	var records, mapRows, keys int64
+	if d.rep.Chunks != nil {
+		records = d.rep.Chunks.RecordsNotReached
+	}
+	if d.rep.Step != nil {
+		mapRows, keys = d.rep.Step.MapRowsNotSent, d.rep.Step.NotSent
+	}
+	if records+mapRows+keys == 0 {
+		return
+	}
+	d.rep.Budget.OutOfTime = true
+	log.Printf("Warning: GC cycle %d ran out of its time budget of %.0f s and leaves %d delete records, %d map rows and %d keys not sent to the next cycle", cycle, d.rep.Budget.Seconds, records, mapRows, keys)
+}
+
+// setBudget ends the chunk and delete steps in time to write the list and
+// the markers of the keys to condemn before the deadline.
+func (d *deleter) setBudget(res *Result) {
+	var n int64
+	for _, u := range res.unreachable {
+		if u.marker == 0 || !res.holds.recorded(res.markers[u.marker-1]) {
+			n++
+		}
+	}
+	// Without a limit the markers go faster than at the default rate.
+	rate := d.opts.Rate
+	if rate == 0 {
+		rate = DefaultCondemnRate
+	}
+	seconds := float64(n)/rate + float64(n*listRecordSize)/streamRate
+	reserve := DeadlineReserve + time.Duration(seconds*float64(time.Second))
+	d.end = d.opts.Deadline.Add(-reserve)
+	d.rep.Budget = &BudgetReport{Deadline: d.opts.Deadline, ReserveSeconds: reserve.Seconds(), Seconds: max(0, d.end.Sub(d.now()).Seconds())}
+}
+
+func (d *deleter) now() time.Time {
+	if d.opts.Now != nil {
+		return d.opts.Now()
+	}
+	return wallNow()
+}
+
+func (d *deleter) outOfTime() bool {
+	switch {
+	case d.end.IsZero():
+		return false
+	case d.timeUp.Load():
+		return true
+	case d.now().Before(d.end):
+		return false
+	}
+	d.timeUp.Store(true)
+	return true
+}
+
+func (d *deleter) steps(ctx context.Context, lease *Lease, res *Result) (bitmap, error) {
 	if err := d.deleteChunks(ctx, res.Report.Cycle); err != nil {
 		return nil, err
 	}
@@ -235,10 +325,10 @@ func (d *deleter) deleteStep(ctx context.Context, lease *Lease, res *Result) (bi
 	}
 	s.deleteGCRow = conditionalDelete(newerCellPredicate(EdgesFamily, LinksColumn, s.header.gcRowsAfter), false)
 	s.deleteMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.Grace)), false)
-	s.deleteExpiredMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.MapRetention)), false)
+	s.deleteExpiredMapRow = conditionalDelete(newerCellPredicate(mapsFamily, "", r.SnapshotTime.Add(-o.Retention)), false)
 
 	s.runMapLevel(ctx)
-	for l := 1; l < len(p.levels) && !s.stop.Load(); l++ {
+	for l := 1; l < len(p.levels) && !s.stopped(); l++ {
 		s.runObjectLevel(ctx, l)
 	}
 	for i, oc := range p.outcome {
@@ -341,6 +431,14 @@ func (s *step) fail(err error) {
 	s.stop.Store(true)
 }
 
+// stopped reports whether the step must start no more batches: after a
+// failure, or once its budget ran out, which stops it without an error. The
+// budget does not set stop, so a batch whose record is written is sent in
+// full and every key of a record is deleted when the record is.
+func (s *step) stopped() bool {
+	return s.stop.Load() || s.d.outOfTime()
+}
+
 func (s *step) runRanges(level int, items [][]int32, work func(rng int, items []int32) error) {
 	lr := LevelReport{Level: level, RangeSeconds: make([]float64, len(items))}
 	start := time.Now()
@@ -419,8 +517,11 @@ func (s *step) runMapLevel(ctx context.Context) {
 		records := 0
 		for lo := 0; lo < len(its); lo += s.d.opts.BatchSize {
 			batch := its[lo:min(lo+s.d.opts.BatchSize, len(its))]
-			if s.stop.Load() {
+			if s.stopped() {
 				failed[rng] = append(failed[rng], its[lo:]...)
+				s.mu.Lock()
+				s.rep.MapRowsNotSent += int64(len(its) - lo)
+				s.mu.Unlock()
 				return nil
 			}
 			if ctx.Err() != nil {
@@ -499,7 +600,7 @@ func (s *step) runObjectLevel(ctx context.Context, l int) {
 	s.runRanges(l, items, func(rng int, its []int32) error {
 		records := 0
 		for lo := 0; lo < len(its); lo += s.d.opts.BatchSize {
-			if s.stop.Load() {
+			if s.stopped() {
 				return nil
 			}
 			if ctx.Err() != nil {
@@ -626,7 +727,7 @@ func (s *step) deleteBatch(ctx context.Context, level, rng int, records *int, it
 			entries = append(entries, objectEntry(s.g.key(p.cands[i]), row, gcRows[rows[k]]))
 		}
 	}
-	if len(left) == 0 || s.stop.Load() {
+	if len(left) == 0 || s.stopped() {
 		return nil
 	}
 	if err := s.writeRecords(ctx, level, rng, records, entries); err != nil {
