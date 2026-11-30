@@ -530,6 +530,15 @@ func printUndo(rep *gc.UndoReport) {
 	for _, s := range rep.NotRestoredSample {
 		fmt.Printf("  not restored: %s\n", s)
 	}
+	if rep.AbsentChild > 0 {
+		fmt.Printf("Restored %d objects that link an absent object.\n", rep.AbsentChild)
+	}
+	for _, s := range rep.AbsentChildSample {
+		fmt.Printf("  absent child: %s\n", s)
+	}
+	for _, name := range rep.RefRecords {
+		fmt.Printf("  ref record: %s\n", name)
+	}
 }
 
 type gcpGCWalkCmd struct {

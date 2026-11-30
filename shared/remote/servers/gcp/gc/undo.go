@@ -111,6 +111,10 @@ type UndoReport struct {
 	InvalidContent    int64    `json:"invalid_content,omitempty"`
 	BlockedByChild    int64    `json:"blocked_by_child"`
 	NotRestoredSample []string `json:"not_restored_sample,omitempty"`
+	// AbsentChild counts the restored objects that link an absent object
+	// that no record from the first cycle on names.
+	AbsentChild       int64    `json:"absent_child"`
+	AbsentChildSample []string `json:"absent_child_sample,omitempty"`
 	// RefRecords lists the refs those cycles removed; the run restores no ref.
 	RefRecords           []string `json:"ref_records,omitempty"`
 	ChunkRowsWritten     int64    `json:"chunk_rows_written"`
@@ -228,8 +232,9 @@ func (u *undoer) listCycles(ctx context.Context) error {
 	return nil
 }
 
-// listRefRecords starts at the cycle before the first one, because a delete
-// cycle deletes what the refs that the cycle before removed reached.
+// listRefRecords lists every ref record up to the last cycle: a delete cycle
+// deletes what removed refs reached a hold or more after their removal, and
+// cycle numbers count every lease, so no lower bound fits.
 func (u *undoer) listRefRecords(ctx context.Context) error {
 	prefix := refRecordPrefixOf(u.opts.StateName)
 	it := u.bucket.Objects(ctx, &storage.Query{Prefix: prefix})
@@ -242,7 +247,7 @@ func (u *undoer) listRefRecords(ctx context.Context) error {
 			return fmt.Errorf("failed to list the ref records under %s: %w", prefix, err)
 		}
 		cycle, err := strconv.ParseInt(strings.TrimPrefix(attrs.Name, prefix), 10, 64)
-		if err == nil && cycle >= u.opts.Cycle-1 && cycle <= u.opts.Through {
+		if err == nil && cycle <= u.opts.Through {
 			u.rep.RefRecords = append(u.rep.RefRecords, attrs.Name)
 		}
 	}
@@ -268,8 +273,8 @@ func (u *undoer) run(ctx context.Context, lease *Lease) (*UndoReport, error) {
 			return r, err
 		}
 	}
-	log.Printf("GC undo of cycles %d to %d restored %d objects and %d map rows; %d objects and %d map rows were present, %d objects and map rows were not restored",
-		u.opts.Cycle, u.opts.Through, r.Restored, r.MapRowsRestored, r.Present, r.MapRowsPresent, r.NotRestored())
+	log.Printf("GC undo of cycles %d to %d restored %d objects and %d map rows, %d of the objects linking an absent object; %d objects and %d map rows were present, %d objects and map rows were not restored",
+		u.opts.Cycle, u.opts.Through, r.Restored, r.MapRowsRestored, r.AbsentChild, r.Present, r.MapRowsPresent, r.NotRestored())
 	return r, nil
 }
 
@@ -364,6 +369,9 @@ func (u *undoer) loadDeleted(ctx context.Context) error {
 	return u.deletedErr
 }
 
+// readDeleted reads the records of the cycles from the first one on. A cycle
+// deletes an object only after its present parents, so an earlier cycle
+// deleted no child that a parent of the run was written with.
 func (u *undoer) readDeleted(ctx context.Context) error {
 	prefix := recordPrefixOf(u.opts.StateName)
 	var names []recordName
@@ -379,7 +387,7 @@ func (u *undoer) readDeleted(ctx context.Context) error {
 		}
 		n, pruned, ok := parseRecordName(prefix, attrs)
 		switch {
-		case !ok:
+		case !ok || n.cycle < u.opts.Cycle:
 		case pruned:
 			u.pruned = append(u.pruned, n.cycle)
 		default:
@@ -519,9 +527,11 @@ func (u *undoer) object(ctx context.Context, e *recordEntry) error {
 		u.notRestoredReason(key, &u.rep.BlockedByChild, "links an object that was not restored")
 		return nil
 	}
-	if reason, err := u.goneChild(ctx, children); err != nil {
+	reason, absent, err := u.goneChild(ctx, children)
+	if err != nil {
 		return err
-	} else if reason != "" {
+	}
+	if reason != "" {
 		u.notRestoredReason(key, &u.rep.BlockedByChild, reason)
 		return nil
 	}
@@ -614,7 +624,24 @@ func (u *undoer) object(ctx context.Context, e *recordEntry) error {
 	}
 	u.count(&u.rep.Restored)
 	u.setPresent(key)
+	if len(absent) > 0 {
+		u.absentChild(key, absent[0])
+	}
 	return nil
+}
+
+// absentChild reports a restored object that links an absent child. The object
+// is back as it was before its delete, so it stays restored: a build-info can
+// be written without its logs, and the server accepts it.
+func (u *undoer) absentChild(key, child Hash) {
+	msg := fmt.Sprintf("links %s, which is absent and named by no delete record from cycle %d on: it was written without it, or an earlier cycle deleted it", child, u.opts.Cycle)
+	log.Printf("GC undo restored %s: it %s", key, msg)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.rep.AbsentChild++
+	if len(u.rep.AbsentChildSample) < maxNotRestoredSamples {
+		u.rep.AbsentChildSample = append(u.rep.AbsentChildSample, key.String()+": "+msg)
+	}
 }
 
 // restoredGCRow writes the edges with the server time so that the delete
@@ -634,10 +661,10 @@ func (u *undoer) setPresent(key Hash) {
 	u.mu.Unlock()
 }
 
-// goneChild returns why an object must not be restored yet, or "". A child
-// that no record names, when no cycle was pruned, was absent when its parent
-// was written, and blocks nothing.
-func (u *undoer) goneChild(ctx context.Context, children []Hash) (string, error) {
+// goneChild returns why an object must not be restored yet, or "", and the
+// absent children that block nothing: those that no record from the first
+// cycle on names, when none of those cycles was pruned.
+func (u *undoer) goneChild(ctx context.Context, children []Hash) (string, []Hash, error) {
 	var unseen []Hash
 	u.mu.Lock()
 	for _, c := range children {
@@ -647,11 +674,11 @@ func (u *undoer) goneChild(ctx context.Context, children []Hash) (string, error)
 	}
 	u.mu.Unlock()
 	if len(unseen) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	live, err := readObjectRows(ctx, u.objects, u.reads, hashRows(unseen))
 	if err != nil {
-		return "", fmt.Errorf("failed to read the objects rows of the children: %w", err)
+		return "", nil, fmt.Errorf("failed to read the objects rows of the children: %w", err)
 	}
 	var absent []Hash
 	u.mu.Lock()
@@ -664,25 +691,25 @@ func (u *undoer) goneChild(ctx context.Context, children []Hash) (string, error)
 	}
 	u.mu.Unlock()
 	if len(absent) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	if err := u.loadDeleted(ctx); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	for _, c := range absent {
 		cycle, ok := u.deleted[c]
 		switch {
 		case ok && cycle >= u.opts.Cycle && cycle <= u.opts.Through:
-			return fmt.Sprintf("links %s, which cycle %d deleted and this run had not restored yet; run the undo again", c, cycle), nil
+			return fmt.Sprintf("links %s, which cycle %d deleted and this run had not restored yet; run the undo again", c, cycle), nil, nil
 		case ok && !u.recordedAt[cycle].Add(undoWindow).After(wallNow()):
-			return fmt.Sprintf("links %s, which cycle %d deleted more than %s ago, so an undo of that cycle cannot restore it unless its content is inline", c, cycle, undoWindow), nil
+			return fmt.Sprintf("links %s, which cycle %d deleted more than %s ago, so an undo of that cycle cannot restore it unless its content is inline", c, cycle, undoWindow), nil, nil
 		case ok:
-			return fmt.Sprintf("links %s, which cycle %d deleted; undo cycle %d too", c, cycle, cycle), nil
+			return fmt.Sprintf("links %s, which cycle %d deleted; undo cycle %d too", c, cycle, cycle), nil, nil
 		case len(u.pruned) > 0:
-			return fmt.Sprintf("links %s, which is absent and may have been deleted by a cycle whose records were removed, such as cycle %d; an undo cannot tell", c, slices.Max(u.pruned)), nil
+			return fmt.Sprintf("links %s, which is absent and may have been deleted by a cycle whose records were removed, such as cycle %d; an undo cannot tell", c, slices.Max(u.pruned)), nil, nil
 		}
 	}
-	return "", nil
+	return "", absent, nil
 }
 
 func hashRows(keys []Hash) []string {
@@ -705,7 +732,7 @@ func (u *undoer) mapRow(ctx context.Context, from, to Hash) error {
 		u.count(&u.rep.MapRowsBlocked)
 		return nil
 	}
-	reason, err := u.goneChild(ctx, []Hash{from, to})
+	reason, absent, err := u.goneChild(ctx, []Hash{from, to})
 	if err != nil {
 		return err
 	}
@@ -728,5 +755,8 @@ func (u *undoer) mapRow(ctx context.Context, from, to Hash) error {
 		return fmt.Errorf("failed to write the map row %s: %w", row, err)
 	}
 	u.count(&u.rep.MapRowsRestored)
+	if len(absent) > 0 {
+		log.Printf("GC undo restored the map row %s, whose end %s is absent and named by no delete record from cycle %d on", row, absent[0], u.opts.Cycle)
+	}
 	return nil
 }
