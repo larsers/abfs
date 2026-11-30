@@ -128,6 +128,21 @@ template:
 	  echo "FAIL: ci.enabled=false still renders AbfsCachemanRestarted" >&2; exit 1; \
 	fi; \
 	echo "OK: AbfsCachemanRestarted matches cacheman in abfs-ci and only renders with ci.enabled"; \
+	r=$$(awk '/^        - alert: AbfsBigtableStorageHigh$$/ { c = 1; print; next } /^        - (alert|record):|^---$$/ { c = 0 } c' <<<"$$ar"); \
+	for w in '            bigtable_googleapis_com:cluster_autoscaling_storage_utilization_at_max{monitored_resource="bigtable_cluster",' \
+	    '            project_id="example-project", instance="abfs-objects"} > 0.7' '          for: 15m'; do \
+	  want "$$r" "$$w" "AbfsBigtableStorageHigh"; \
+	done; \
+	ar=$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set server.enabled=false \
+	  --set bootstrap.computeClass= --set tests.computeClass=); \
+	if ! grep -qF 'alert: AbfsNodeDiskHigh' <<<"$$ar" || grep -qF 'AbfsBigtableStorageHigh' <<<"$$ar"; then \
+	  echo "FAIL: server.enabled=false does not render the other GlobalRules, or still renders AbfsBigtableStorageHigh" >&2; exit 1; \
+	fi; \
+	ar=$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName= --set ci.enabled=false --set pusher.enabled=false); \
+	if ! grep -qF 'alert: AbfsBigtableStorageHigh' <<<"$$ar" || grep -qE 'alert: Abfs(NodeDisk|CachemanRestarted|PusherRestarted)' <<<"$$ar"; then \
+	  echo "FAIL: a server-only release without alerts.clusterName does not render AbfsBigtableStorageHigh alone" >&2; exit 1; \
+	fi; \
+	echo "OK: AbfsBigtableStorageHigh reads storage_utilization_at_max of the bigtable_cluster resources of the instance of backend for 15m, only renders with server.enabled, and renders alone in a server-only release without alerts.clusterName"; \
 	for v in true false; do \
 	  want "$$(show cacheman-daemonset.yaml --set server.gc.enabled=$$v)" "                --kv \"gc-keepalive=$$v\" \\" \
 	    "the cacheman DaemonSet with server.gc.enabled $$v"; \

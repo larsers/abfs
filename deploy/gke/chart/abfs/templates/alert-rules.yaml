@@ -90,15 +90,16 @@ spec:
           annotations:
             summary: No GC cycle ended clean in the last {{ $window }}.
 {{- end }}
-{{- if and .Values.alerts.enabled (or .Values.ci.enabled .Values.pusher.enabled) }}
-{{- if not .Values.alerts.clusterName }}
-{{- fail "alerts.clusterName is required with alerts.enabled: the GlobalRules object would otherwise match the nodes and containers of every cluster in the project's metrics scope" }}
+{{- if and .Values.alerts.enabled (or .Values.ci.enabled .Values.pusher.enabled .Values.server.enabled) }}
+{{- if and (or .Values.ci.enabled .Values.pusher.enabled) (not .Values.alerts.clusterName) }}
+{{- fail "alerts.clusterName is required with alerts.enabled and ci.enabled or pusher.enabled: the GlobalRules object would otherwise match the nodes and containers of every cluster in the project's metrics scope" }}
 {{- end }}
 {{- $cluster := printf ", cluster_name=%q" .Values.alerts.clusterName }}
 ---
-# Rules on GKE system metrics, which only a GlobalRules object can read. A GlobalRules
-# object is cluster-scoped and sees every cluster in the project's metrics scope, so the
-# rules filter on alerts.clusterName.
+# Rules on GKE and Bigtable system metrics, which only a GlobalRules object can read. A
+# GlobalRules object is cluster-scoped and sees every cluster in the project's metrics
+# scope, so the GKE rules filter on alerts.clusterName and the Bigtable rule on the
+# project and instance of backend.
 apiVersion: monitoring.googleapis.com/v1
 kind: GlobalRules
 metadata:
@@ -156,5 +157,24 @@ spec:
             severity: warning
           annotations:
             summary: A pusher container restarted; check its last state for OOMKilled.
+    {{- end }}
+    {{- if .Values.server.enabled }}
+    # Bigtable blocks writes, and with them every upload to the store, when a cluster's
+    # data reaches the storage limit of its autoscaling maximum of nodes (5 TiB per SSD
+    # node). Bigtable advises using at most 70 % of the limit. Deletes free space only
+    # after a compaction. Only autoscaled clusters report this metric; a cluster with a
+    # fixed node count reports cluster/storage_utilization.
+    - name: abfs-bigtable-storage
+      interval: 60s
+      rules:
+        - alert: AbfsBigtableStorageHigh
+          expr: >-
+            bigtable_googleapis_com:cluster_autoscaling_storage_utilization_at_max{monitored_resource="bigtable_cluster",
+            project_id="{{ .Values.backend.project }}", instance="{{ .Values.backend.bigtableInstance }}"} > 0.7
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Bigtable storage is over 70 % of what the cluster holds at its maximum node count; writes stop at 100 %. Raise maxNodes.
     {{- end }}
 {{- end }}

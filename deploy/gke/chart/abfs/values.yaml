@@ -460,7 +460,8 @@ networkPolicy:
 # Managed Service for Prometheus rules. Off by default: the pusher pool rules and the GC
 # collector rules (Rules object abfs-gc-collector, with gcCollector.enabled) read the OTLP
 # metrics the managed collector stores, which is not checked on a cluster yet. The node
-# disk and pusher restart rules read GKE system metrics through a GlobalRules object.
+# disk, restart and Bigtable storage rules read system metrics through a GlobalRules
+# object.
 alerts:
   enabled: false
   for: 30m
