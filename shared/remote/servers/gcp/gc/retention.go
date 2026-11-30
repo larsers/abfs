@@ -38,6 +38,10 @@ const (
 	refsTable       = "Refs"
 	// refRemovalBatch keeps transactions short: servers may write the same refs.
 	refRemovalBatch = 500
+	// cycleInterval is the longest time between two delete cycles that the
+	// collector expects; the chunk step counts a record unflagged a day past
+	// the undo window.
+	cycleInterval = 24 * time.Hour
 )
 
 func refRecordPrefixOf(state string) string {
@@ -219,8 +223,23 @@ func removeRefBatch(ctx context.Context, sp *spanner.Client, b writeBudget, batc
 	return outcomes, nil
 }
 
-// pruneRefRecords keeps the newest keep records and those within the retention.
-func pruneRefRecords(ctx context.Context, b writeBudget, bucket *storage.BucketHandle, state string, keep int) (int64, error) {
+// refRecordRetention is how long after its write a ref record may be needed.
+// What only its refs reached is condemned within the grace and deleted a hold
+// later; the delete record is flagged after the undo window and removed the
+// record retention after that. Each of the four steps waits for a cycle.
+func refRecordRetention(grace, hold time.Duration) time.Duration {
+	return grace + hold + undoWindow + recordRetention + 4*cycleInterval
+}
+
+// pruneRefRecords keeps the newest keep records, those within retention and
+// those for which a delete record of their cycle or a later one, written within
+// retention of the ref record, is still kept: deletes can come late, and a
+// delete record that the chunk step did not flag stays.
+func pruneRefRecords(ctx context.Context, b writeBudget, bucket *storage.BucketHandle, state string, keep int, retention time.Duration) (int64, error) {
+	deletes, err := firstRecordTimes(ctx, bucket, state)
+	if err != nil {
+		return 0, err
+	}
 	prefix := refRecordPrefixOf(state)
 	byCycle := make(map[int64]*storage.ObjectAttrs)
 	it := bucket.Objects(ctx, &storage.Query{Prefix: prefix})
@@ -239,11 +258,15 @@ func pruneRefRecords(ctx context.Context, b writeBudget, bucket *storage.BucketH
 		byCycle[cycle] = attrs
 	}
 	cycles := slices.Sorted(maps.Keys(byCycle))
-	oldest := wallNow().Add(-recordRetention)
+	oldest := wallNow().Add(-retention)
 	var n int64
 	for _, c := range cycles[:max(0, len(cycles)-keep)] {
 		attrs := byCycle[c]
 		if !attrs.Created.Before(oldest) {
+			continue
+		}
+		window := attrs.Created.Add(retention)
+		if slices.ContainsFunc(deletes, func(d cycleTime) bool { return d.cycle >= c && d.created.Before(window) }) {
 			continue
 		}
 		if err := deleteObject(ctx, b, bucket.Object(attrs.Name)); err != nil {
@@ -252,4 +275,38 @@ func pruneRefRecords(ctx context.Context, b writeBudget, bucket *storage.BucketH
 		n++
 	}
 	return n, nil
+}
+
+type cycleTime struct {
+	cycle   int64
+	created time.Time
+}
+
+// firstRecordTimes returns the time of the first delete record of each cycle.
+func firstRecordTimes(ctx context.Context, bucket *storage.BucketHandle, state string) ([]cycleTime, error) {
+	prefix := recordPrefixOf(state)
+	first := make(map[int64]time.Time)
+	it := bucket.Objects(ctx, &storage.Query{Prefix: prefix})
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to list the delete records under %s: %w", prefix, err)
+		}
+		c, rest, ok := strings.Cut(strings.TrimPrefix(attrs.Name, prefix), "/")
+		cycle, err := strconv.ParseInt(c, 10, 64)
+		if !ok || err != nil || rest == prunedMarker {
+			continue
+		}
+		if t, ok := first[cycle]; !ok || attrs.Created.Before(t) {
+			first[cycle] = attrs.Created
+		}
+	}
+	times := make([]cycleTime, 0, len(first))
+	for cycle, t := range first {
+		times = append(times, cycleTime{cycle, t})
+	}
+	return times, nil
 }

@@ -305,7 +305,7 @@ func (c *condemner) run(ctx context.Context, lease *Lease, res *Result) error {
 		if c.del.rep.RecordsRemoved, err = pruneRecords(ctx, c.budget, c.bucket, c.opts.StateName, c.opts.KeepLists); err != nil {
 			log.Printf("Warning: failed to remove old delete records: %v", err)
 		}
-		if c.del.rep.Refs.RecordsRemoved, err = pruneRefRecords(ctx, c.budget, c.bucket, c.opts.StateName, c.opts.KeepLists); err != nil {
+		if c.del.rep.Refs.RecordsRemoved, err = pruneRefRecords(ctx, c.budget, c.bucket, c.opts.StateName, c.opts.KeepLists, refRecordRetention(max(lease.MaxGrace, c.opts.Grace), holdOf(ttl, r.LiveMounts.longestTouch, &c.opts.DryRunOpts))); err != nil {
 			log.Printf("Warning: failed to remove old ref records: %v", err)
 		}
 	}
