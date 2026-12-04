@@ -131,7 +131,7 @@ func TestDeleteBlockers(t *testing.T) {
 			s := stoppedServer("srv-0-old", c.ev.snapshot.Add(-2*time.Hour))
 			s.Version = ExtractorVersion - 1
 			c.addServer(s)
-		}, []string{"server srv-0-old: follows the GC rules of version 3, older than version 4 of this collector"}, nil},
+		}, []string{"server srv-0-old: follows the GC rules of version 4, older than version 5 of this collector"}, nil},
 		{"server of an older version before the window", func(c *deleteCase) {
 			s := stoppedServer("srv-0-old", c.ev.snapshot.Add(-73*time.Hour))
 			s.Version = ExtractorVersion - 1
@@ -404,7 +404,7 @@ func TestCheckServersAgain(t *testing.T) {
 	require.Equal(t, []string{"the second read of the GC servers failed: unavailable"}, reasons)
 
 	// A server of an older version seen only by the second read refuses.
-	require.Equal(t, []string{"server srv-2-cc: follows the GC rules of version 3, older than version 4 of this collector", "replica srv-2-cc: follows the GC rules of version 3, older than version 4 of this collector"},
+	require.Equal(t, []string{"server srv-2-cc: follows the GC rules of version 4, older than version 5 of this collector", "replica srv-2-cc: follows the GC rules of version 4, older than version 5 of this collector"},
 		check(evidence(func(e *serverEvidence) { e.servers[2].Version = ExtractorVersion - 1 })))
 
 	// The live hosts are counted again.

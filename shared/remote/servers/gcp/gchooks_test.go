@@ -43,8 +43,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 
+	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
@@ -91,6 +93,25 @@ func condemnObject(t *testing.T, s *GCPServer, key entities.Hash, cycle byte) {
 	mut.Set(gc.ObjectsFamily, gc.CondemnedColumn, bigtable.Now(), []byte{0, 0, 0, 0, 0, 0, 0, cycle})
 	require.NoError(t, s.casdb.BTClient().Open("objects").Apply(context.Background(), key.String(), mut))
 	s.forget(key)
+}
+
+func putObject(t *testing.T, s *GCPServer, obj objects.Object) entities.Hash {
+	t.Helper()
+	require.NoError(t, obj.Encode())
+	require.NoError(t, putRaw(s, obj.GetHash(), obj.GetEncoded()))
+	return obj.GetHash()
+}
+
+// deepTreeMap stores a tree of one file, its deep tree request and its deep
+// tree, and returns the request, the deep tree and the file.
+func deepTreeMap(t *testing.T, s *GCPServer) (req, dt, file entities.Hash) {
+	t.Helper()
+	file = putBlob(t, s, "file of a deep tree")
+	tree, data := treeOf(file)
+	require.NoError(t, putRaw(s, tree, data))
+	req = putObject(t, s, &objects.DeepTreeRequest{Version: objects.CurrentDeepTreeRequestVersion, Tree: tree})
+	dt = putObject(t, s, &gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: []*entities.DeepEntry{{Name: "f0", Mode: entities.FileModeRegular, Hash: file}}}})
+	return req, dt, file
 }
 
 func deleteObjectRow(t *testing.T, s *GCPServer, key entities.Hash) {
@@ -489,7 +510,7 @@ func TestGCHooks_OnlyKeepAliveCallsWaitForTouches(t *testing.T) {
 	require.NoError(err)
 	require.Equal([]entities.Hash{result}, results)
 
-	require.ElementsMatch([]entities.Hash{headersKey, result}, fake.waited)
+	require.ElementsMatch([]entities.Hash{headersKey, from, result}, fake.waited)
 	require.ElementsMatch([]entities.Hash{readKey, putKey, linkKey}, fake.tried)
 	require.Equal([]string{casdb.MapRowKey(from, result)}, fake.mapRows)
 }
@@ -782,6 +803,67 @@ func TestGCHooks_MapResults(t *testing.T) {
 	st := s.gcHooks.toucher.Stats()
 	require.Zero(st.Written)
 	require.Equal(int64(1), st.MapRowsWritten)
+}
+
+// MapResults reads the request with the results and rescues both: a deep
+// tree keeps the files of its tree only through the request.
+func TestGCHooks_MapResultsRescuesTheRequest(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	s := newGCHooksServer(t, &NewServerOpts{})
+	req, dt, _ := deepTreeMap(t, s)
+	require.NoError(s.AddMapResult(ctx, req, dt))
+	condemnObject(t, s, req, 3)
+	condemnObject(t, s, dt, 3)
+
+	results, err := s.MapResults(ctx, req)
+	require.NoError(err)
+	require.Equal([]entities.Hash{dt}, results)
+	for _, key := range []entities.Hash{req, dt} {
+		require.False(isCondemned(t, s, key), key)
+		require.True(objectTouched(t, s, key), key)
+	}
+	require.Equal(int64(2), rescuesOf(s, pathMapResults))
+}
+
+// A deep tree or digest map whose request is gone is left out, whether the
+// read finds no row or the collector deletes the request before its rescue:
+// nothing keeps the files it names. A result of another type stays.
+func TestGCHooks_MapResultsWithoutTheRequest(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost_rescue=%v", lost), func(t *testing.T) {
+			require := require.New(t)
+			ctx := context.Background()
+			s := newGCHooksServer(t, &NewServerOpts{})
+			logged := captureLog(t)
+			req, dt, _ := deepTreeMap(t, s)
+			dm := putObject(t, s, &binding.DigestMap{Version: binding.CurrentDigestMapVersion})
+			other := putBlob(t, s, "other result")
+			for _, result := range []entities.Hash{dt, dm, other} {
+				require.NoError(s.AddMapResult(ctx, req, result))
+			}
+			if lost {
+				condemnObject(t, s, req, 3)
+				rescue := s.gcHooks.rescue
+				s.gcHooks.rescue = func(ctx context.Context, key entities.Hash, condemned []byte) (bool, error) {
+					deleteObjectRow(t, s, key)
+					return rescue(ctx, key, condemned)
+				}
+			} else {
+				deleteObjectRow(t, s, req)
+				s.forget(req)
+			}
+
+			results, err := s.MapResults(ctx, req)
+			require.NoError(err)
+			require.Equal([]entities.Hash{other}, results)
+			require.Equal(int64(2), s.gcHooks.mapResultsDropped.Load())
+			if lost {
+				require.Equal(int64(1), s.gcHooks.rescuesLost[pathMapResults].Load())
+				require.Contains(logged.String(), fmt.Sprintf("Condemned object %s was deleted before it could be rescued in map_results", req))
+			}
+		})
+	}
 }
 
 // The map row throttle holds maxTouchedMapRows rows in its shards together:
