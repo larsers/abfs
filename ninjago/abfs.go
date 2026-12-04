@@ -984,6 +984,12 @@ func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputs *[]entitie
 		return nil
 	}
 	if n := c.graph.Targets.Get(fname); n != nil && n.Build.Rule.IsPhony() {
+		// Walk each phony target once: a second walk adds nothing, and a phony graph with
+		// many paths to the same target would take time exponential in its depth.
+		if _, walked := inputSet[fname]; walked {
+			return nil
+		}
+		inputSet[fname] = struct{}{}
 		// Traverse phony targets recursively to add to the input list
 		for i, ins := range n.Build.AllInputs() {
 			for _, in := range ins {
