@@ -578,17 +578,21 @@ func (s *GCPServer) touchMapRow(from, to entities.Hash) {
 }
 
 // liveMapResults drops results whose object is gone; a client cannot use them.
+// It reads the request with the results, so that it rescues the request too:
+// a deep tree or digest map keeps the files of its tree only through the
+// request, and is dropped when the request is gone.
 func (s *GCPServer) liveMapResults(ctx context.Context, from entities.Hash, results []entities.Hash) ([]entities.Hash, error) {
 	if len(results) == 0 {
 		return results, nil
 	}
-	hdrs, err := s.getHeaders(ctx, pathMapResults, results, false)
+	hdrs, err := s.getHeaders(ctx, pathMapResults, append([]entities.Hash{from}, results...), false)
 	if err != nil {
 		return nil, err
 	}
+	fromLive := hdrs[0].Valid
 	live := make([]entities.Hash, 0, len(results))
-	for i, h := range hdrs {
-		if !h.Valid {
+	for i, h := range hdrs[1:] {
+		if !h.Valid || (!fromLive && gc.KeptByRequest(h.TypeString())) {
 			s.gcHooks.mapResultsDropped.Add(1)
 			continue
 		}
@@ -737,7 +741,7 @@ func (s *GCPServer) registerGCMetrics() (metric.Registration, error) {
 		return nil, err
 	}
 	dropped, err := meter.Int64ObservableCounter("abfs.gcp.gc.map_results_dropped",
-		metric.WithDescription("Map results not returned because their object is missing"))
+		metric.WithDescription("Map results not returned because their object, or the request of a deep tree or digest map, is missing"))
 	if err != nil {
 		return nil, err
 	}

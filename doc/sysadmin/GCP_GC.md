@@ -130,7 +130,7 @@ After the removal, `objects` has the families `data` and `meta`, the instance ha
 
 ### Upgrades
 
-* Each server writes the version of the GC rules it follows into its heartbeat row (version 4 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
+* Each server writes the version of the GC rules it follows into its heartbeat row (version 5 in this release). A collector refuses to delete while a row of a lower version may have run within its grace, and does not complete its list while a row of a lower version may have run within the grace before its snapshot; the markers of such a list are written again by a later cycle. So after an upgrade of the servers, deletes start once no server of an older version ran within the grace and a list completed after that has held.
 * A server change that the delete rule depends on raises the version, so the rule above covers later upgrades too.
 * Use the same or a newer version for the collector than for the servers: an `abfsgc` row with an object type the collector does not know, or of newer edge rules, stops the condemn.
 
@@ -688,6 +688,8 @@ The collector marks an object it plans to delete with the cell `abfsgc:condemned
 
 The link checks of `PutObject` also read the GC edges of the new object that are not links, such as the mount details, trees and logs that a build-start or build-info names, and rescue a marked one in the same way. They accept such an edge when it is absent, since a client may upload it later or never.
 
+`MapResults` also reads the request of the results it returns and rescues a marked one in the same way, since a deep tree or a digest map keeps the files of its tree only through its request. When the request is gone, it leaves out the deep tree and digest map results, and the client builds the result again from the tree. A rescue of a request lost to a delete step is therefore expected there and needs no explanation.
+
 A rescue whose touch fails fails the call and leaves the marker, so that the client's retry rescues it again. A condemn write that is retried or lands late can set the marker again after a clear, and then only the touch keeps the next cycle from finding the object unreachable.
 
 When the collector deleted the row first, the object is missing, and a client that writes it stores it again. The touch stays behind as an `abfsgc` row with only the touch.
@@ -714,7 +716,7 @@ Each call that rescued an object, or failed to, logs lines that name the call an
 
 ### Touches
 
-When a call finds an object (`Headers`, `GetObject`, the existence check of `PutObject`, the link checks, the results of `MapResults`), the server writes the cell `t:touch` of the object's row in the table `abfsgc`, with a Bigtable server timestamp.
+When a call finds an object (`Headers`, `GetObject`, the existence check of `PutObject`, the link checks, the request and the results of `MapResults`), the server writes the cell `t:touch` of the object's row in the table `abfsgc`, with a Bigtable server timestamp.
 
 * Each server writes at most one touch per object in each touch interval, so an object in use has a touch younger than the interval. The `abfsgc` row of an upload and the touch of a rescue, both written before the call answers, count as the touch of their period, so the next hit in that period writes none. The periods count from the server start, shifted for each object by an offset taken from its key, so the periods of different objects end at different times and their next touches spread over the interval.
 * `MapResults` also writes the cell of each map row it returns again, with the same limit, so the timestamp of a map row is the time it was last used. Map results therefore come back in the order of their last use, oldest first, instead of the order they were added. ninjago tries the newest result first, so builds are not affected.
@@ -740,7 +742,7 @@ A call that answers that objects are present, `Headers`, `GetObject` before it r
 
 ### Missing map results and chunks
 
-* `MapResults` leaves out results whose object does not exist, with one header lookup for all results, from the cache where it can. So `MapResults` can fail with a Bigtable error from the table `objects`.
+* `MapResults` leaves out results whose object does not exist, and deep tree and digest map results whose request does not exist, with one header lookup for the request and all results, from the cache where it can. So `MapResults` can fail with a Bigtable error from the table `objects`.
 * When a chunk of an object is missing while the server streams it, the server drops the object from its caches and reads the object row again. If the row is gone, the read fails as a missing object; if the row still lists the chunk, the content is lost and the read fails with an error that is not "missing".
 
 ### Heartbeat
@@ -775,7 +777,7 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 | `abfs.gcp.gc.rescue_failures` | `call` | Rescues that failed, including those whose touch failed; each failed its call |
 | `abfs.gcp.gc.touches` | `kind`, `result` | Touches of an `object` or a `map_row`, `written`, `dropped` because the buffer was full (80% full for the touches of `Headers` and `MapResults`, about half full for map rows), or `failed` |
 | `abfs.gcp.cache.ttl_expiries` | `cache` | Cache lookups of `headers` or `content` that found an entry older than the cache TTL |
-| `abfs.gcp.gc.map_results_dropped` | | Map results left out because their object is missing |
+| `abfs.gcp.gc.map_results_dropped` | | Map results left out because their object is missing, or because the request of a deep tree or digest map result is missing |
 | `abfs.gcp.gc.heartbeat_failures` | | Failed heartbeat writes |
 | `abfs.gcp.gc.answer_seconds` | `call` | Histogram of the seconds from the start of a call that can answer that objects are present to its answer, by call: `headers`, `put_object`, `get_object`, `map_results`; a call of 2 minutes or more fails |
 

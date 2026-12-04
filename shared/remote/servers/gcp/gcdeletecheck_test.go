@@ -198,7 +198,7 @@ func TestCondemnGC_OlderServerLeavesNoRecord(t *testing.T) {
 	_, err := f.condemn(o)
 	var refused *gc.ErrCondemnRefused
 	require.ErrorAs(err, &refused)
-	require.Equal([]string{"replica srv-1-bb: follows the GC rules of version 3, older than version 4 of this collector"}, refused.Reasons)
+	require.Equal([]string{"replica srv-1-bb: follows the GC rules of version 4, older than version 5 of this collector"}, refused.Reasons)
 	require.Empty(f.markerCells(k))
 
 	// Stopped, it no longer counts as a host, but it ran in the window.
@@ -206,7 +206,7 @@ func TestCondemnGC_OlderServerLeavesNoRecord(t *testing.T) {
 	o.ExpectedReplicas = 1
 	res, err := f.condemn(o)
 	require.ErrorContains(err, "does not complete its list")
-	require.Equal([]string{"server srv-1-bb follows the GC rules of version 3, older than version 4 of this collector"}, res.Report.Condemn.NotCompleted)
+	require.Equal([]string{"server srv-1-bb follows the GC rules of version 4, older than version 5 of this collector"}, res.Report.Condemn.NotCompleted)
 	require.Equal([][]byte{marker(2)}, f.markerCells(k))
 	require.False(f.listRecord(2).Complete())
 
