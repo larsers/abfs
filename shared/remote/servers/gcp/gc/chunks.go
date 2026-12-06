@@ -64,10 +64,13 @@ type ChunkStepReport struct {
 	RecordsNotReached int64    `json:"records_not_reached,omitempty"`
 	// Unflagged counts records past the undo window and a day still without
 	// the flag, other than those the budget stopped before any key of them
-	// failed; they are never pruned.
+	// failed and those that wait only for a younger record; they are never
+	// pruned.
 	Unflagged              int64   `json:"unflagged"`
 	OldestUnflaggedSeconds float64 `json:"oldest_unflagged_seconds,omitempty"`
 	Keys                   int64   `json:"keys"`
+	KeysHeld               int64   `json:"keys_held"`
+	RecordsHeld            int64   `json:"records_held"`
 	KeptRowPresent         int64   `json:"kept_row_present"`
 	RePutAfterDelete       int64   `json:"reput_after_delete"`
 	RowAbsent              int64   `json:"row_absent"`
@@ -84,6 +87,10 @@ type ChunkStepReport struct {
 	Seconds                float64 `json:"seconds"`
 }
 
+// maxHeldKeys bounds the keys of the records past the undo window that one
+// chunk step reads to find the keys that younger records name. Tests change it.
+var maxHeldKeys = 10_000_000
+
 type chunkStep struct {
 	d       *deleter
 	cycle   int64
@@ -99,6 +106,12 @@ type chunkStep struct {
 	// notReached holds the records the budget stopped, with whether a key of
 	// the record failed before.
 	notReached map[string]bool
+	// held holds the keys of the records that run, true for those that a
+	// record inside the undo window names. It is written before the records
+	// run.
+	held map[Hash]bool
+	// waiting holds the records whose keys are done or held.
+	waiting map[string]bool
 }
 
 // deleteChunks deletes the chunks named by delete records past the undo
@@ -134,10 +147,25 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 	done := make(map[string]bool)
 	if listErr == nil {
 		now := wallNow()
+		// The records are sorted by age, so those past the undo window come
+		// first.
+		pastWindow := 0
+		for pastWindow < len(unflagged) && !unflagged[pastWindow].Created.Add(undoWindow).After(now) {
+			pastWindow++
+		}
+		var to int
+		var wait bool
+		var unread map[string]bool
+		if pastWindow > 0 && len(s.rep.Skipped) == 0 {
+			var err error
+			if to, wait, unread, err = s.readKeys(ctx, unflagged, pastWindow); err != nil {
+				return err
+			}
+		}
 		eg, ectx := errgroup.WithContext(ctx)
 		eg.SetLimit(chunkRecordWorkers)
-		for _, attrs := range unflagged {
-			chunksDue := !attrs.Created.Add(undoWindow).After(now)
+		for i, attrs := range unflagged {
+			chunksDue := i < pastWindow
 			switch {
 			case !chunksDue:
 				s.rep.RecordsWaiting++
@@ -145,9 +173,14 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 				s.rep.RecordsSkipped++
 			}
 			due := chunksDue && len(s.rep.Skipped) == 0
-			rowsDue := !due && !attrs.Created.Add(gcRowPassDelay).After(now) && attrs.Metadata[gcRowsDoneMetadata] == ""
+			rowsDue := !due && !attrs.Created.Add(gcRowPassDelay).After(now) && attrs.Metadata[gcRowsDoneMetadata] == "" && !unread[attrs.Name]
 			switch {
 			case (due || rowsDue) && d.outOfTime():
+				s.cut(attrs.Name, false)
+			case due && (wait || unread[attrs.Name]):
+				// A record inside the undo window that could not be read may
+				// name its keys.
+			case due && i >= to:
 				s.cut(attrs.Name, false)
 			case due:
 				eg.Go(func() error {
@@ -173,15 +206,15 @@ func (d *deleter) deleteChunks(ctx context.Context, cycle int64) error {
 	for _, attrs := range unflagged {
 		age := wallNow().Sub(attrs.Created)
 		failed, cut := s.notReached[attrs.Name]
-		if done[attrs.Name] || (cut && !failed) || age < undoWindow+24*time.Hour {
+		if done[attrs.Name] || s.waiting[attrs.Name] || (cut && !failed) || age < undoWindow+24*time.Hour {
 			continue
 		}
 		s.rep.Unflagged++
 		s.rep.OldestUnflaggedSeconds = max(s.rep.OldestUnflaggedSeconds, age.Seconds())
 	}
 	s.rep.RecordsNotReached = int64(len(s.notReached))
-	log.Printf("GC cycle %d deleted %d chunk rows and %d bucket objects of %d delete records; %d records wait for the undo window, %d stay without the flag past it",
-		cycle, s.rep.ChunkRowsDeleted, s.rep.BucketObjectsDeleted, s.rep.RecordsDone, s.rep.RecordsWaiting, s.rep.Unflagged)
+	log.Printf("GC cycle %d deleted %d chunk rows and %d bucket objects of %d delete records; %d records wait for the undo window, %d for a younger record, %d stay without the flag past it",
+		cycle, s.rep.ChunkRowsDeleted, s.rep.BucketObjectsDeleted, s.rep.RecordsDone, s.rep.RecordsWaiting, s.rep.RecordsHeld, s.rep.Unflagged)
 	return nil
 }
 
@@ -215,6 +248,70 @@ func bucketProblems(attrs *storage.BucketAttrs) []string {
 	return reasons
 }
 
+// readKeys reads the keys of the first records past the undo window, at most
+// maxHeldKeys, and of the records inside it, and sets s.held. Only the first
+// to records past the window may delete chunks; the others wait for a later
+// cycle. wait is set when a record inside the window could not be read or the
+// budget ran out, and then no record deletes chunks. unread holds the records
+// that could not be read.
+func (s *chunkStep) readKeys(ctx context.Context, records []*storage.ObjectAttrs, pastWindow int) (to int, wait bool, unread map[string]bool, err error) {
+	s.held = make(map[Hash]bool)
+	unread = make(map[string]bool)
+	var mu sync.Mutex
+	read := func(lo, hi int, inWindow bool) error {
+		eg, ectx := errgroup.WithContext(ctx)
+		eg.SetLimit(chunkRecordWorkers)
+		for i := lo; i < hi; i++ {
+			eg.Go(func() error {
+				var entries []recordEntry
+				err := retryWith(ectx, firstRetryWait, s.reads, func(actx context.Context) error {
+					var err error
+					_, entries, err = readRecordKeys(actx, s.d.bucket, records[i].Name)
+					return err
+				})
+				if stops(ectx, err) {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					s.rep.RecordErrors++
+					if s.rep.ErrorSample == "" {
+						s.rep.ErrorSample = err.Error()
+					}
+					unread[records[i].Name] = true
+					wait = wait || inWindow
+					return nil
+				}
+				for _, e := range entries {
+					if e.kind != recordObject {
+						continue
+					}
+					if _, ok := s.held[e.key]; ok || !inWindow {
+						s.held[e.key] = inWindow
+					}
+				}
+				return nil
+			})
+		}
+		return eg.Wait()
+	}
+	for to < pastWindow && len(s.held) < maxHeldKeys && !s.d.outOfTime() {
+		hi := min(to+chunkRecordWorkers, pastWindow)
+		if err := read(to, hi, false); err != nil {
+			return 0, false, nil, err
+		}
+		to = hi
+	}
+	if s.d.outOfTime() {
+		return to, true, unread, nil
+	}
+	if err := read(pastWindow, len(records), true); err != nil {
+		return 0, false, nil, err
+	}
+	return to, wait || s.d.outOfTime(), unread, nil
+}
+
 // listRecords returns the unflagged delete records, oldest first.
 func (s *chunkStep) listRecords(ctx context.Context) ([]*storage.ObjectAttrs, error) {
 	prefix := recordPrefixOf(s.d.opts.StateName)
@@ -228,7 +325,7 @@ func (s *chunkStep) listRecords(ctx context.Context) ([]*storage.ObjectAttrs, er
 		if err != nil {
 			return records, fmt.Errorf("failed to list the delete records under %s: %w", prefix, err)
 		}
-		if attrs.Metadata[chunksDoneMetadata] == "" {
+		if _, _, ok := parseRecordName(prefix, attrs); ok && attrs.Metadata[chunksDoneMetadata] == "" {
 			records = append(records, attrs)
 		}
 	}
@@ -333,8 +430,16 @@ func (s *chunkStep) record(ctx context.Context, attrs *storage.ObjectAttrs) (boo
 	}
 	eg, ectx := errgroup.WithContext(ctx)
 	var mu sync.Mutex
-	allDone, cut := true, false
+	allDone, cut, held := true, false, false
 	for _, e := range keys {
+		st := states[e.key.String()]
+		if !st.present && s.held[e.key] {
+			// A later cycle deleted the key again; the chunks are in the
+			// undo window of its record.
+			s.count(&s.rep.KeysHeld)
+			held = true
+			continue
+		}
 		if !s.acquire(ectx) {
 			break
 		}
@@ -345,7 +450,7 @@ func (s *chunkStep) record(ctx context.Context, attrs *storage.ObjectAttrs) (boo
 		}
 		eg.Go(func() error {
 			defer func() { <-s.calls }()
-			ok, err := s.key(ectx, e, states[e.key.String()], attrs.Created, chunkRowDelete, gcRowDelete)
+			ok, err := s.key(ectx, e, st, attrs.Created, chunkRowDelete, gcRowDelete)
 			mu.Lock()
 			allDone = allDone && ok
 			mu.Unlock()
@@ -362,6 +467,16 @@ func (s *chunkStep) record(ctx context.Context, attrs *storage.ObjectAttrs) (boo
 		s.cut(attrs.Name, !allDone)
 	}
 	if !allDone || cut {
+		return false, nil
+	}
+	if held {
+		s.mu.Lock()
+		if s.waiting == nil {
+			s.waiting = make(map[string]bool)
+		}
+		s.waiting[attrs.Name] = true
+		s.rep.RecordsHeld++
+		s.mu.Unlock()
 		return false, nil
 	}
 	if err := s.flag(ctx, attrs, chunksDoneMetadata); err != nil {

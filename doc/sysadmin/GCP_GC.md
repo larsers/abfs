@@ -306,7 +306,7 @@ The sections `live_mounts`, `workspaces` and `snapshots` report the pins:
 | 3 | The cycle refused to condemn (`condemn.refused`) | condemn, delete |
 | 4 | The cycle refused to delete and only condemned (`delete.refused`) | delete |
 | 5 | A worker error stopped the delete step (`delete.step.error`); the next cycle deletes the keys it did not reach | delete |
-| 6 | The chunk step deleted no chunks of a delete record past the undo window (`delete.chunks.skipped`, `records_skipped`), could not list the records (`list_failed`), or left a record without its flag a day past the undo window (`unflagged`; the cause is in `errors`, `error_sample`, `record_errors`, `delete_refused` or `unknown_depot`) | delete |
+| 6 | The chunk step deleted no chunks of a delete record past the undo window (`delete.chunks.skipped`, `records_skipped`), could not list the records (`list_failed`), or left a record without its flag a day past the undo window, other than one that waits for a record inside the undo window (`unflagged`; the cause is in `errors`, `error_sample`, `record_errors`, `delete_refused` or `unknown_depot`) | delete |
 | 7 | The [time budget](#time-budget) of `--deadline` ran out before the chunk step or the delete step finished (`delete.budget.out_of_time`); the cycle condemned and completed its list, and the next cycle continues | delete |
 
 A chunk step that skips while every record is younger than the undo window, as in the first 7 days of delete mode, exits 0.
@@ -320,6 +320,8 @@ A chunk step that skips while every record is younger than the undo window, as i
 Memory grows with the `abfsgc` table. The data of the mark takes about 35 bytes per object (key, type, edge index and bitmaps, with room the key arrays keep while they fill), 4 bytes per edge and 16 bytes per map row; the report shows it as `keys_bytes`, `edges_bytes` and `map_rows_bytes`.
 
 The scans read rows faster than Go's garbage collector frees them, so with the default settings the heap grows to about twice the data: 1.5 million objects and 30 million edges take about 170 MB of data and 360 MB of heap. Set `GOMEMLIMIT` for the command to about 1.2 times the data and the heap stays near it (about 190 MB for the same table). A table of 10^8 objects, 2x10^9 edges and 10^7 map rows needs about 12 GB of data: give the job 16 GB with `GOMEMLIMIT=14GiB`, or about 24 GB without it.
+
+A delete cycle also holds, during its chunk step, the keys of the delete records past the undo window: up to 10 million keys, about 0.4 to 0.75 GB (see [Chunk step](#chunk-step)).
 
 The scans read the whole `abfsgc` table, the `maps` keys and the `meta` family of `objects`. Run the command with the [app profile of the collector](#app-profile-of-the-collector).
 
@@ -549,7 +551,7 @@ Before the objects, the step deletes the map rows that name a candidate, and the
 
 Each batch of the delete step writes the object `abfsgc/deleted/<state>/<cycle>/<level>-<range>-<batch>` before any of its deletes. It holds a header with the cycle, the run and the start of the grace, then the 20-byte key of each object and the keys of the two ends of each map row, then per object the newest cell of each column of the families `meta` and `data` of its `objects` row, with its time, and the values of the family `e` of its `abfsgc` row. A record holds at most 16 MiB; a larger batch goes into several records, and the report counts their size in `delete.step.record_bytes`. The chunk step and `gc undo` read these records.
 
-When every key of a record is done, the chunk step sets the custom metadata `chunks-done=<cycle>` on it. The cycle keeps the records of the newest 7 cycles that have records, and every record flagged within 7 days, so a record lives about 14 days. Before it removes the records of a cycle it writes `abfsgc/deleted/<state>/<cycle>/pruned`, so that a `gc undo` of that cycle fails instead of restoring nothing. A record without the flag is never removed; `delete.chunks.unflagged` counts those older than 8 days, past the 7 days every record waits, and gives the age of the oldest; while it is above 0 the cycle exits 6.
+When every key of a record is done, the chunk step sets the custom metadata `chunks-done=<cycle>` on it. The cycle keeps the records of the newest 7 cycles that have records, and every record flagged within 7 days, so a record lives about 14 days. Before it removes the records of a cycle it writes `abfsgc/deleted/<state>/<cycle>/pruned`, so that a `gc undo` of that cycle fails instead of restoring nothing. A record without the flag is never removed; `delete.chunks.unflagged` counts those older than 8 days, past the 7 days every record waits, and gives the age of the oldest; while it is above 0 the cycle exits 6. A record that waits only for a younger record inside the undo window (see [Chunk step](#chunk-step)) does not count there, and lives until that window has passed.
 
 ### Chunk step
 
@@ -560,6 +562,9 @@ In each delete cycle, also one whose deletes were refused, the chunk step reads 
 | present with the recorded descriptor | the delete did not happen; the chunks stay | `kept_row_present` |
 | present with another descriptor | a client wrote the object again after the delete; the recorded chunks go | `reput_after_delete` |
 | absent | the recorded chunks go, and the `abfsgc` row, unless the object was written again since | `row_absent` |
+| absent, and a record inside the undo window names it | nothing goes: a later cycle deleted the object again, and the chunks are in the undo window of its record; the record keeps no flag until that window has passed | `keys_held` |
+
+A record whose keys are done or held counts in `records_held` and not in `unflagged`. To find the held keys, the step reads the keys of the records without the flag, about 21 bytes per key, and keeps the keys of the records past the undo window in memory, about 40 to 75 bytes per key. It reads at most 10 million such keys per cycle; the records past that wait for the next cycle and count in `records_not_reached`. A record whose keys cannot be read counts in `record_errors` and waits; when it is inside the undo window, no record deletes chunks in that cycle, since it may name their keys. `error_sample` names the record.
 
 A chunk row goes only when it has no cell newer than the record, such as the cell `gc undo` writes. A bucket object goes only under the generation and metageneration read just before the delete, so an object written again or stamped by `gc undo` stays (`restored_after_record`). A delete the bucket refuses (`delete_refused`) or an error leaves the record without the flag, for the next cycle.
 
@@ -630,7 +635,7 @@ The section `delete` holds:
 * A delete cycle checks each object written during its consistency scan while the scan runs: it reads the object's `abfsgc` row, and its `objects` row only when the `abfsgc` row is missing, in batches of 100 keys with 8 batches in flight, and keeps only counts and the batches in flight in memory. That is one row read per object. Bigtable rates one SSD node at up to 17,000 row reads per second ([performance](https://docs.cloud.google.com/bigtable/docs/performance)), so on a node with no other load than the collector 1 million objects written during a scan take about 1 minute of reads and 10 million about 10 minutes, less with more nodes. The collector reads at low priority, so a node busy with a seed checks slower.
 * When the checks fall behind, the scan waits for them, at most 15 minutes summed over its key ranges. The wait makes a delete cycle up to about 15 minutes longer than a condemn cycle, about the length of one more cycle at 71 million objects, and about 1 minute longer when all 16 key ranges wait at once. The checks share the node with the scan, so they also slow it. Past that wait the scan stops checking and cancels the reads in flight, finishes at full speed, and the cycle refuses its deletes. A cycle during a seed or a large catch-up of a git-pusher can refuse this way; deletes resume in a later cycle with fewer writes during its scan.
 * The step runs one level per link in a chain of unreachable objects: for a dropped branch of 10,000 commits, expect about 10,000 levels and an estimated 13 to 20 minutes of delete step and tens of thousands of delete records, which the next chunk step reads.
-* Deleted chunks are billed for the 7 days of the undo window. The delete records hold the deleted rows, about 3 KB per object on average plus 20 bytes per edge, for about 14 days: at 5 million deleted objects a day, about 15 GB a day and 210 GB in all. `delete.step.record_bytes` gives the size per cycle.
+* Deleted chunks are billed for the 7 days of the undo window, counted from the newest record that names the key. The delete records hold the deleted rows, about 3 KB per object on average plus 20 bytes per edge, for about 14 days: at 5 million deleted objects a day, about 15 GB a day and 210 GB in all. `delete.step.record_bytes` gives the size per cycle.
 
 ## Backups and undo
 
@@ -642,9 +647,9 @@ The collector needs no backups, and no delete cycle checks for them. Bigtable ba
 
 `abfs server gcp gc undo` writes back what delete cycles deleted, from their delete records, which hold the rows they deleted, and the live tables. It restores every object and map row those cycles deleted, not only the wrong ones; what is still garbage is condemned again after `--grace`, and deleted a hold later.
 
-The undo window is 7 days. For each key it counts from the first delete record that names it. Within the window, the chunks of the deleted object still exist and an undo restores it. After that, the chunk step deletes the chunks: an undo then restores the objects whose content is inline (up to 32 KiB, most trees and commits) and the map rows, while the records exist, about 14 days.
+The undo window is 7 days. For each key it counts from the newest delete record that names it. Within the window, the chunks of the deleted object still exist and an undo restores it. After that, the chunk step deletes the chunks: an undo then restores the objects whose content is inline (up to 32 KiB, most trees and commits) and the map rows, while the records exist, about 14 days.
 
-A batch writes its record before its deletes, so a record can name a key that its cycle did not delete: the delete step stopped, the marker of the key changed, or the outcome of the delete stayed unknown. A later cycle deletes that key. An undo of that later cycle can lose up to one cycle of the window for the key, and then reports its chunks as missing (`missing_chunks`).
+A batch writes its record before its deletes, so a record can name a key that its cycle did not delete: the delete step stopped, the marker of the key changed, or the outcome of the delete stayed unknown. A later cycle deletes that key. The chunk step then holds the key under the older record until the undo window of the later cycle's record has passed (`keys_held`), so an undo of the later cycle has its whole window.
 
 1. Stop the delete job.
 2. Run the undo for the first wrong cycle through the last cycle that ran. A later cycle can delete the children of an object an earlier cycle deleted, so an undo of one cycle alone can miss them:
