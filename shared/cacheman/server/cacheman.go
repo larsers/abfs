@@ -2516,19 +2516,19 @@ func (c *CacheMan) NewObject(hash entities.Hash, objType protocol.RequestObjectT
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeBlob)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushBlobsStat.Request.Add(1)
-			go sync.PutBlob(hash)
+			go sync.PutObjectOrDrop(hash, entities.ObjectTypeBlob, speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeTree:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeTree)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushTreesStat.Request.Add(1)
-			go sync.PutTree(hash)
+			go sync.PutObjectOrDrop(hash, gitobjects.ObjectTypeDir, speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeObject:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeObject)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushObjectsStat.Request.Add(1)
-			go sync.PutObject(hash)
+			go sync.PutObjectOrDrop(hash, "", speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeARI: // This only happens on maintenance runs. CASFS does not notify any ARI.
 		_, addErr = c.addLocalObjectToIndex(hash, EntryTypeARI)
@@ -2596,7 +2596,16 @@ func (c *CacheMan) NewMap(from, to entities.Hash, localOnly bool) {
 		c.printer.Printf("failed to put map for %v: %v\n", from.String(), err)
 	}
 	if sync := c.getSync(); sync != nil && !localOnly && !c.config.RemoteReadOnly {
-		go sync.AddMapResult(from, to)
+		go sync.AddMapResultOrDrop(from, to, speculativePushDropAfter, c.logDroppedPush("map result of", from))
+	}
+}
+
+// logDroppedPush returns the callback of a push that may be dropped.
+func (c *CacheMan) logDroppedPush(what string, key entities.Hash) dagsync.Callback {
+	return func(err error) {
+		if errors.Is(err, dagsync.ErrDropped) {
+			c.printer.Printf("Dropped the push of the %s %s: %v\n", what, key, err)
+		}
 	}
 }
 
