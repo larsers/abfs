@@ -499,14 +499,35 @@ A client cache can hold the only copy of content a client wrote, such as build o
 * a live mount with `gc-keepalive` runs with a cacheman that does not check local writes (`live_mounts.without_local_write_check`): an older cacheman, or one started with `gc-keepalive` off. A cacheman restarted with `gc-keepalive` off under a live mount turns that mount's field false for good; restart the mount;
 * a live mount touches its objects less often than the grace allows (`live_mounts.touch_interval_too_long`): its keep-alive touch interval plus a tenth must be shorter than `--grace` less the longest touch interval and cache TTL of the servers and a minute. A mount within this limit keeps what it holds recent, so the condemn does not mark it and no read needs a rescue. At the defaults the limit is about 30 hours, and the keep-alive touch interval of 18 hours fits it.
 
-A mount that ended without `abfs unmount`, such as one of a deleted pod, counts as live for 14 days after its last mount ref write and refuses these deletes that long (exit 4). When its client is gone for good, end it as `abfs unmount` would, with an unmount ref of the same name: find its mount ref by the mount details in `live_mounts.samples`, and write `refs/abfs/unmount/<prefix>/<start>` for `refs/abfs/mount/<prefix>/<start>`, pointing at the same mount details. Run both with the client configuration of the mounts, whose manifest server holds `abfs-meta`; with ACLs, write access to `abfs-meta` is needed:
+A mount that ended without `abfs unmount`, such as one of a deleted pod, counts as live for 14 days after its last mount ref write and refuses these deletes that long (exit 4). The refusal names at most 3 such mounts and `live_mounts.samples` at most 20. To list all of them, query the refs in Spanner (read access to the database is enough) with the rule of the collector: a mount ref of `abfs-meta`, written within `--mount-idle` (`settings.mount_idle_hours`, 336 by default; use it for both `336`), without an unmount ref of the same name in the same project. Then read the mount details of each:
 
 ```sh
-abfs test-client search-ref -p abfs-meta -r refs/abfs/mount/ | grep <details>
-echo "<details> refs/abfs/unmount/<prefix>/<start>" | abfs test-client put-ref -p abfs-meta
+gcloud spanner databases execute-sql <db> --instance=<spanner-instance> --priority=low --format=json --sql="
+  SELECT p.Host, m.Ref, m.Target, m.UpdateTime, TIMESTAMP_ADD(m.UpdateTime, INTERVAL 336 HOUR)
+  FROM Refs AS m JOIN Projects AS p ON p.ProjectId = m.ProjectId
+  WHERE p.Project = 'abfs-meta' AND STARTS_WITH(m.Ref, 'refs/abfs/mount/') AND m.Target IS NOT NULL
+    AND m.UpdateTime > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 336 HOUR)
+    AND NOT EXISTS (SELECT 1 FROM Refs AS u WHERE u.ProjectId = m.ProjectId AND u.Target IS NOT NULL
+      AND u.Ref = CONCAT('refs/abfs/unmount/', SUBSTR(m.Ref, 17)))
+  ORDER BY m.UpdateTime" | jq -r '.rows[] | join(" ")' > live-mounts.txt
+while read -r host ref details updated until; do
+  abfs test-client get-object --blob=false "$details" | tr '\0' '\n' | tail -n 1 |
+    jq -rs --arg m "$host $ref $details $updated $until" '.[0] // {} | .Config as $c | [$m, .HostName, .UserName,
+      .StartTime, "keepalive=\($c.GCKeepAlive == true and $c.GCKeepAliveRefInterval > 0 and $c.GCKeepAliveTouchInterval > 0)",
+      "touch=\(($c.GCKeepAliveTouchInterval // 0) / 3600e9)h", "local_write_check=\(.GCLocalWriteCheck == true)"] | join(" ")'
+done < live-mounts.txt > live-mount-details.txt
 ```
 
-The next cycle counts the mount as ended. Do this only for a mount whose client no longer runs: an ended mount pins no revisions and counts in no check, so content only its cache holds can be deleted.
+Each line of `live-mount-details.txt` is one live mount, oldest ref write first: the server name the ref is stored under, the mount ref, its mount details, the last write of the ref and the time the mount stops counting as live, then the host, user and start time of the client and the fields of the checks above. `keepalive=false` counts in `without_keepalive`; `keepalive=true` with `local_write_check=false` in `without_local_write_check`; a touch interval over the limit above in `touch_interval_too_long`. An empty host, user and start time mean the mount details could not be read.
+
+When the client of a mount is gone for good, end the mount as `abfs unmount` would, with an unmount ref of the same name that points at the same mount details. Copy the lines of these mounts to `gone.txt` and write their unmount refs, once for each server name in the first column:
+
+```sh
+awk -v h=<server> '$1 == h {sub("^refs/abfs/mount/", "refs/abfs/unmount/", $2); print $3, $2}' gone.txt |
+  abfs test-client put-ref -s <server> -p abfs-meta
+```
+
+Run the `abfs` commands with a client configuration that reaches the servers of the store; with ACLs, write access to `abfs-meta` is needed. The query then no longer lists these mounts, and the next cycle counts them as ended (`refs.mount.ended`). Do this only for a mount whose client no longer runs: an ended mount pins no revisions and counts in no check, so content only its cache holds can be deleted.
 
 The longest touch interval of the live mounts also counts in the [hold](#the-hold): cacheman answers map lookups from its own copy of the results a server returned for up to 8 hours, so a build can put the outputs of a result in the mount that long after a server returned it, and the next keep-alive pass names them up to the touch interval and a tenth later, plus an hour for the pass itself. A pass sends at most 10,000 hashes a second, about 17 minutes for a mount of 10 million, and a failed pass is retried after 5 minutes.
 
