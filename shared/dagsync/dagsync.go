@@ -1138,6 +1138,14 @@ func (d *DAGSync) AddMapResult(from, to entities.Hash) fmt.Stringer {
 	return r
 }
 
+// AddMapResultOrDrop adds a map result as AddMapResult does, and drops it as PutObjectOrDrop
+// drops a push.
+func (d *DAGSync) AddMapResultOrDrop(from, to entities.Hash, dropAfter time.Duration, callback Callback) fmt.Stringer {
+	r := &AddMapRequest{from: from, to: to}
+	d.Send(&newRequest{request: r, dropAfter: dropAfter, callbacks: []Callback{callback}})
+	return r
+}
+
 func (d *DAGSync) PutRefs(server string, project string, refs []entities.RefHash, callbacks ...Callback) fmt.Stringer {
 	r := &PutRefsRequest{server: server, project: project, refs: refs}
 	d.Send(&newRequest{request: r, callbacks: callbacks})

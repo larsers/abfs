@@ -904,6 +904,139 @@ func TestChunkStep_RecordsShareTheKeyBound(t *testing.T) {
 	require.Equal(workers, maxInFlight)
 }
 
+func (f *chunkFixture) createdOf(name string) time.Time {
+	f.t.Helper()
+	attrs, err := f.bucket.Object(name).Attrs(context.Background())
+	require.NoError(f.t, err)
+	return attrs.Created
+}
+
+// A key that two delete records name, as when the cycle of the older one did
+// not delete it and a later cycle did, keeps its chunks while the younger
+// record is inside the undo window, so the undo window of the later cycle
+// stays whole. The older record waits without counting in unflagged.
+func TestChunkStep_YoungerRecordHoldsTheKey(t *testing.T) {
+	require := require.New(t)
+	f := newChunkFixture(t)
+	h := testHashes(2)
+	held, other := h[0], h[1]
+	descs := map[Hash][]byte{held: f.chunked(held, "u"), other: f.chunked(other, "u")}
+	f.deleteRow(objectsTable, held)
+	f.deleteRow(objectsTable, other)
+	older := f.record(0, h, descs)
+	time.Sleep(1100 * time.Millisecond)
+	younger := f.record(1, []Hash{held}, descs)
+	f.clock.Store(f.createdOf(older).Add(undoWindow + 500*time.Millisecond).UnixNano())
+
+	rep := f.chunkStepOK(nil)
+	heldRow, heldObj := chunkNames(held, "u")
+	require.True(f.objectExists(heldObj), "the older record deleted a chunk of a key a younger record names")
+	require.True(f.rowExists(chunksTableName, heldRow))
+	otherRow, otherObj := chunkNames(other, "u")
+	require.False(f.objectExists(otherObj))
+	require.False(f.rowExists(chunksTableName, otherRow))
+	require.Equal(int64(1), rep.KeysHeld)
+	require.Equal(int64(1), rep.RecordsHeld)
+	require.Equal(int64(1), rep.RecordsWaiting)
+	require.Empty(f.flagOf(older))
+
+	// Once the window of the younger record ends, the chunks go and both
+	// records get the flag.
+	f.clock.Store(f.createdOf(younger).Add(undoWindow + time.Minute).UnixNano())
+	rep = f.chunkStepOK(nil)
+	require.False(f.objectExists(heldObj))
+	require.False(f.rowExists(chunksTableName, heldRow))
+	require.Equal("6", f.flagOf(younger))
+	require.Equal("6", f.flagOf(older))
+	require.Zero(rep.KeysHeld + rep.Errors + rep.Unflagged)
+}
+
+// A younger record that cannot be read could name any key of an older one,
+// so the older records wait for a later cycle.
+func TestChunkStep_UnreadableYoungerRecordHoldsOlderRecords(t *testing.T) {
+	require := require.New(t)
+	f := newChunkFixture(t)
+	k := testHashes(1)[0]
+	descs := map[Hash][]byte{k: f.chunked(k, "u")}
+	f.deleteRow(objectsTable, k)
+	older := f.record(0, []Hash{k}, descs)
+	time.Sleep(1100 * time.Millisecond)
+	f.bucketObject(recordObjectName(DefaultStateName, stepCycle, 1, 0, 1))
+	f.clock.Store(f.createdOf(older).Add(undoWindow + 500*time.Millisecond).UnixNano())
+
+	rep := f.chunkStepOK(nil)
+	_, obj := chunkNames(k, "u")
+	require.True(f.objectExists(obj), "the older record deleted its chunks while a younger record could not be read")
+	require.Equal(int64(1), rep.RecordErrors)
+	require.Zero(rep.RecordsDone)
+	require.Empty(f.flagOf(older))
+}
+
+// Only a record inside the undo window holds a key: records past it, also one
+// that maxHeldKeys leaves for a later cycle, hold nothing, so the step never
+// stalls on them.
+func TestChunkStep_RecordPastTheWindowHoldsNothing(t *testing.T) {
+	require := require.New(t)
+	orig := maxHeldKeys
+	maxHeldKeys = 1
+	t.Cleanup(func() { maxHeldKeys = orig })
+	f := newChunkFixture(t)
+	h := testHashes(chunkRecordWorkers + 1)
+	descs := make(map[Hash][]byte)
+	for _, k := range h {
+		descs[k] = f.chunked(k, "u")
+		f.deleteRow(objectsTable, k)
+	}
+	for i, k := range h[:chunkRecordWorkers] {
+		f.record(i, []Hash{k}, descs)
+	}
+	younger := f.record(chunkRecordWorkers, h, descs)
+	f.later()
+	f.clock.Add(int64(48 * time.Hour))
+
+	rep := f.chunkStepOK(nil)
+	require.Equal(int64(chunkRecordWorkers), rep.RecordsDone)
+	require.Zero(rep.KeysHeld)
+	require.Equal(int64(1), rep.RecordsNotReached)
+	rep = f.chunkStepOK(nil)
+	require.Equal(int64(1), rep.RecordsDone)
+	require.Equal("6", f.flagOf(younger))
+	for _, k := range h {
+		_, obj := chunkNames(k, "u")
+		require.False(f.objectExists(obj), k)
+	}
+}
+
+// Past maxHeldKeys, the records past the undo window that the step did not
+// read wait for a later cycle, without counting in unflagged.
+func TestChunkStep_HeldKeysBound(t *testing.T) {
+	require := require.New(t)
+	orig := maxHeldKeys
+	maxHeldKeys = 1
+	t.Cleanup(func() { maxHeldKeys = orig })
+	f := newChunkFixture(t)
+	h := testHashes(chunkRecordWorkers + 1)
+	descs := make(map[Hash][]byte)
+	names := make([]string, len(h))
+	for i, k := range h {
+		descs[k] = f.chunked(k, "u")
+		f.deleteRow(objectsTable, k)
+		names[i] = f.record(i, []Hash{k}, descs)
+	}
+	f.later()
+	f.clock.Add(int64(25 * time.Hour))
+
+	rep := f.chunkStepOK(nil)
+	require.Equal(int64(chunkRecordWorkers), rep.RecordsDone)
+	require.Equal(int64(1), rep.RecordsNotReached)
+	require.Zero(rep.Unflagged)
+	rep = f.chunkStepOK(nil)
+	require.Equal(int64(1), rep.RecordsDone)
+	for _, name := range names {
+		require.Equal("6", f.flagOf(name))
+	}
+}
+
 // The chunk step after a delete step deletes the chunks of the deleted keys
 // only. A key rescued between the read of the delete step and its delete
 // keeps its chunks and its gc row, so that the next scan finds no object

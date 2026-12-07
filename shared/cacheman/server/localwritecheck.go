@@ -53,6 +53,11 @@ var (
 	// How long a push waits for an object in no local store. Content a mount writes reaches
 	// the store within seconds.
 	unconfirmedPushDropAfter = 30 * time.Minute
+	// How long a map result or an eager push waits for an object in no local store. A request,
+	// ref or wait that needs the object pushes it again. Shorter than the bound above, so that
+	// a deep tree built from cached trees whose file the server deleted does not fail the
+	// uploads wait of a short job.
+	speculativePushDropAfter = 2 * time.Minute
 	// Longer than the time the server GC lets a mount's keep-alive pause at its default
 	// settings, about 82 hours.
 	localWriteParkTime = 96 * time.Hour
