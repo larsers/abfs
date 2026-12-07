@@ -32,12 +32,17 @@ import (
 // metrics.SetInstanceName, because the instance name is a default label.
 func NewResource(ctx context.Context) (*resource.Resource, error) {
 	attrs := []attribute.KeyValue{attribute.String("service.name", "abfs")}
-	for k, v := range metrics.DefaultLabels() {
+	labels := metrics.DefaultLabels()
+	for k, v := range labels {
 		switch k {
 		case "hostname":
-			// On Kubernetes the hostname is the pod name, so the instance is
-			// stable for a server and shared by short CLI runs on one host.
-			attrs = append(attrs, attribute.String("host.name", v), attribute.String("service.instance.id", v))
+			// Each ABFS instance on a host gets its own series and keeps it
+			// across restarts; short command runs of one instance share it.
+			id := v
+			if name := labels["abfs_instance"]; name != "" {
+				id += "/" + name
+			}
+			attrs = append(attrs, attribute.String("host.name", v), attribute.String("service.instance.id", id))
 		case "version":
 			attrs = append(attrs, attribute.String("service.version", v))
 		default:

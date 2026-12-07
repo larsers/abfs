@@ -321,13 +321,13 @@ OTEL_METRICS_EXPORTER=console OTEL_METRIC_EXPORT_INTERVAL=5000 \
   abfs --kv metrics-provider=otel --kv record-client-metrics=true cacheman run
 ```
 
-Each process describes itself with the resource attributes `service.name` (`abfs`), `service.version`, `service.instance.id` (the host name), `abfs.instance` (the ABFS instance name), `abfs.runID` (new for each process) and `abfs.username` (a hash of the user name), plus the SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours and add others, such as `cloud.region`. A collector can also add the attributes of the platform it runs on.
+Each process describes itself with the resource attributes `service.name` (`abfs`), `service.version`, `service.instance.id` (the host name and the ABFS instance name, for example `buildhost/default`), `abfs.instance` (the ABFS instance name), `abfs.runID` (new for each process) and `abfs.username` (a hash of the user name), plus the SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours and add others, such as `cloud.region`. A collector can also add the attributes of the platform it runs on.
 
 Things to know:
 
 * Each command waits up to 15 seconds at exit for its final export. With `otlp`, that export comes at least 5 seconds after the previous export, since some backends reject a point less than 5 seconds after the previous point of the same series. A command can take up to 5 seconds longer to exit. If an export still in flight leaves too little time, the final export is skipped with a warning.
 * `OTEL_METRICS_PRODUCERS` does not apply to `otlp`.
-* Each process reports as the instance named by its host name. Two processes on one host that write the same metric with the same labels share a series in a backend that identifies a series by `service.name`, `service.instance.id` and the metric labels. `abfs.runID` is not part of that key.
+* A backend that identifies a series by `service.name`, `service.instance.id` and the metric labels keeps one series per ABFS instance on a host, and an instance keeps its series across restarts. Two commands of one instance that run at the same time and write the same metric with the same labels share a series; `abfs.runID` is not part of that key. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
 
 The cacheman service that `abfs init` or `cacheman init` sets up runs under `systemd` and does not see `OTEL_*` variables set in a shell. Without them it exports with the defaults: OTLP over HTTP with TLS to `https://localhost:4318`. Set them for the service in a drop-in, then restart it (replace `default` with the instance name). The drop-in survives a later `abfs init`, which rewrites only the unit file:
 

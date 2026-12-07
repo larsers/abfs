@@ -16,6 +16,7 @@ package telemetry
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,4 +47,36 @@ func TestNewResource(t *testing.T) {
 	require.Equal("opentelemetry", got["telemetry.sdk.name"])
 	require.Equal("go", got["telemetry.sdk.language"])
 	require.NotEmpty(got["telemetry.sdk.version"])
+}
+
+func TestNewResource_InstanceID(t *testing.T) {
+	host, err := os.Hostname()
+	require.NoError(t, err, "error reading host name")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	tests := []struct {
+		name     string
+		instance string
+		want     string
+	}{
+		{name: "instance", instance: "ci-2", want: host + "/ci-2"},
+		{name: "default instance", instance: "default", want: host + "/default"},
+		{name: "no instance", instance: "", want: host},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics.SetInstanceName(tt.instance)
+			t.Cleanup(func() { metrics.SetInstanceName("") })
+
+			res, err := NewResource(context.Background())
+			require.NoError(t, err, "error creating resource")
+
+			got := map[attribute.Key]string{}
+			for _, kv := range res.Attributes() {
+				got[kv.Key] = kv.Value.String()
+			}
+			require.Equal(t, tt.want, got["service.instance.id"])
+			require.Equal(t, host, got["host.name"])
+		})
+	}
 }
