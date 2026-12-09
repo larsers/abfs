@@ -22,7 +22,7 @@ To serve `/metrics` for a Prometheus scrape (on `localhost` unless you also set 
 OTEL_METRICS_EXPORTER=prometheus OTEL_EXPORTER_PROMETHEUS_PORT=9464 abfs git-pusher
 ```
 
-cacheman under systemd needs the variables in a drop-in (see [cacheman under systemd](#cacheman-under-systemd)). [Metrics](#metrics) and [Traces](#traces) give the details.
+The standalone `abfs-server` binary reads no instance config: setting `OTEL_METRICS_EXPORTER` alone enables its metrics. cacheman under systemd needs the variables in a drop-in (see [cacheman under systemd](#cacheman-under-systemd)). [Metrics](#metrics) and [Traces](#traces) give the details.
 
 ## How it works
 
