@@ -3269,9 +3269,6 @@ func (c *CacheMan) maintenance(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		// Metric collection only skips build runs that stopped reporting. Drop them here in
-		// case no new report arrives to do it.
-		c.expireBuildRuns(time.Now())
 		if err := c.maintenanceWork(); err != nil {
 			c.printer.Printf("Maintenance failed with error: %v\n", err)
 		}
@@ -3290,7 +3287,16 @@ func (c *CacheMan) maintenanceWork() error {
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
 
-	if !c.config.EnableIndex || c.isStopped(nil) {
+	// Stop closes the printer while holding maintenanceLock, so nothing below may log after it.
+	if c.isStopped(context.Background()) {
+		return nil
+	}
+
+	// Metric collection only skips build runs that stopped reporting. Drop them here in
+	// case no new report arrives to do it.
+	c.expireBuildRuns(time.Now())
+
+	if !c.config.EnableIndex {
 		return nil
 	}
 

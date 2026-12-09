@@ -117,25 +117,47 @@ func TestBuildRuns_ExpireOnReport(t *testing.T) {
 	require.False(t, p.lockHeld)
 }
 
-func TestBuildRuns_ExpireOnMaintenance(t *testing.T) {
-	c := newBuildProgressCacheMan(true)
-	p := &lockCheckingPrinter{runs: &c.buildRuns}
-	c.printer = p
+func newExpiringBuildRuns(c *CacheMan) {
 	now := time.Now()
 	c.buildRuns.runs = map[string]buildRun{
 		"old": {req: protocol.PushBuildProgressReq{RunID: "old", BuildID: "build-1", IntervalSecs: 15}, receivedAt: now.Add(-time.Hour)},
 		"new": {req: protocol.PushBuildProgressReq{RunID: "new", IntervalSecs: 15}, receivedAt: now},
 	}
+}
 
-	// A cancelled context makes maintenance return after its first pass.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.NoError(t, c.maintenance(ctx))
+func TestBuildRuns_ExpireOnMaintenance(t *testing.T) {
+	c := newBuildProgressCacheMan(true)
+	c.closeChan = make(chan struct{})
+	p := &lockCheckingPrinter{runs: &c.buildRuns}
+	c.printer = p
+	newExpiringBuildRuns(c)
+
+	// The index is disabled, which must not skip the expiry.
+	require.NoError(t, c.maintenanceWork())
 	require.Len(t, c.buildRuns.runs, 1)
 	require.Contains(t, c.buildRuns.runs, "new")
 	require.Len(t, p.logs, 1)
 	require.True(t, strings.HasPrefix(p.logs[0], "Forgot ninja run old of build build-1 after "), p.logs[0])
 	require.False(t, p.lockHeld)
+}
+
+// Stop closes the printer, so maintenance that runs after Stop must not expire runs or log.
+func TestBuildRuns_NoExpireAfterStop(t *testing.T) {
+	c := newBuildProgressCacheMan(true)
+	c.closeChan = make(chan struct{})
+	p := new(capturingPrinter)
+	c.printer = p
+	newExpiringBuildRuns(c)
+
+	close(c.closeChan)
+	require.NoError(t, c.maintenanceWork())
+	require.Len(t, c.buildRuns.runs, 2)
+	require.Empty(t, p.logs)
+
+	// The maintenance loop also returns at once without logging.
+	require.NoError(t, c.maintenance(context.Background()))
+	require.Len(t, c.buildRuns.runs, 2)
+	require.Empty(t, p.logs)
 }
 
 // lockCheckingPrinter records whether buildRuns.mu was held when a line was written.
