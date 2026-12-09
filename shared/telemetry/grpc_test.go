@@ -63,6 +63,7 @@ func TestClientHandler_TracesAndPropagates(t *testing.T) {
 // A client handler built on a short command's lazy meter provider must not
 // build the metric pipeline: otelgrpc asks for a meter when a handler is built.
 func TestSetup_ClientHandlerLeavesLazyMeterUnbuilt(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	keepGlobalTracing(t)
 	keepGlobalMeterProvider(t)
@@ -116,6 +117,7 @@ func TestServerHandler_Traces(t *testing.T) {
 }
 
 func TestSetup_ServerHandler(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name    string
 		role    Role

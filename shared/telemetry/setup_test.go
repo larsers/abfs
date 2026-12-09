@@ -23,6 +23,31 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
+// clearOTelEnv unsets the OTEL_* variables that Setup and the SDK read, so
+// that a test does not depend on the environment it runs in.
+func clearOTelEnv(t *testing.T) {
+	for _, key := range []string{
+		"OTEL_SDK_DISABLED",
+		"OTEL_METRICS_EXPORTER",
+		"OTEL_TRACES_EXPORTER",
+		"OTEL_TRACES_SAMPLER",
+		"OTEL_TRACES_SAMPLER_ARG",
+		"OTEL_EXPORTER_OTLP_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+		"OTEL_EXPORTER_PROMETHEUS_HOST",
+		"OTEL_EXPORTER_PROMETHEUS_PORT",
+		"OTEL_SERVICE_NAME",
+		"OTEL_RESOURCE_ATTRIBUTES",
+		"OTEL_METRIC_EXPORT_INTERVAL",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 // keepGlobalMeterProvider restores the global meter provider after the test.
 func keepGlobalMeterProvider(t *testing.T) {
 	prev := otel.GetMeterProvider()
@@ -34,6 +59,7 @@ func keepGlobalMeterProvider(t *testing.T) {
 }
 
 func TestSetup_Activation(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name     string
 		cfg      Config
@@ -56,6 +82,7 @@ func TestSetup_Activation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require := require.New(t)
+			keepGlobalTracing(t)
 			keepGlobalMeterProvider(t)
 			t.Setenv("OTEL_METRICS_EXPORTER", tt.exporter)
 			t.Setenv("OTEL_SDK_DISABLED", tt.disabled)

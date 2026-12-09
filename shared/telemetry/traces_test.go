@@ -55,6 +55,7 @@ func keepGlobalTracing(t *testing.T) {
 }
 
 func TestSetup_TracesActivation(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name     string
 		exporter string
@@ -84,6 +85,9 @@ func TestSetup_TracesActivation(t *testing.T) {
 			if tt.wantErr != "" {
 				require.ErrorContains(err, tt.wantErr)
 				require.Equal(globalTracer, otel.GetTracerProvider(), "a failed setup sets no global tracer provider")
+				require.Equal(globalPropagator, otel.GetTextMapPropagator(), "a failed setup sets no global propagator")
+				require.Nil(tel.ClientHandler, "no client handler with tracing off")
+				require.Nil(tel.ServerHandler, "no server handler with tracing off")
 				return
 			}
 			require.NoError(err, "error from Setup")
@@ -107,6 +111,7 @@ func TestSetup_TracesActivation(t *testing.T) {
 }
 
 func TestTracerConfigFromEnv(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name          string
 		exporter      string
@@ -169,6 +174,7 @@ func TestNewSpanExporter(t *testing.T) {
 }
 
 func TestNewTracerProvider_ExporterList(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	c := newOTLPCollector(t, false)
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
@@ -181,6 +187,7 @@ func TestNewTracerProvider_ExporterList(t *testing.T) {
 }
 
 func TestSetup_TracesWithoutMetrics(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	keepGlobalTracing(t)
 	keepGlobalMeterProvider(t)
@@ -203,6 +210,7 @@ func recording(ctx context.Context, tp trace.TracerProvider, attrs ...attribute.
 }
 
 func TestSetup_Sampler(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name    string
 		role    Role
@@ -233,6 +241,7 @@ func TestSetup_Sampler(t *testing.T) {
 }
 
 func TestDefaultSampler(t *testing.T) {
+	clearOTelEnv(t)
 	sampledParent := trace.ContextWithRemoteSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    trace.TraceID{1},
 		SpanID:     trace.SpanID{1},
@@ -273,6 +282,7 @@ func TestDefaultSampler(t *testing.T) {
 }
 
 func TestPushRatio(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		arg  string
 		want float64
@@ -284,6 +294,9 @@ func TestPushRatio(t *testing.T) {
 		{"2", defaultPushRatio},
 		{"-1", defaultPushRatio},
 		{"x", defaultPushRatio},
+		{"NaN", defaultPushRatio},
+		{"Inf", defaultPushRatio},
+		{"-Inf", defaultPushRatio},
 	}
 	for _, tt := range tests {
 		t.Run(tt.arg, func(t *testing.T) {
@@ -337,6 +350,7 @@ func newOTLPCollector(t *testing.T, hang bool) *otlpCollector {
 }
 
 func TestShutdown_FlushesSpansAndMetrics(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	keepGlobalTracing(t)
 	keepGlobalMeterProvider(t)
@@ -361,6 +375,7 @@ func TestShutdown_FlushesSpansAndMetrics(t *testing.T) {
 // A collector that does not answer must not hold a command past the context
 // it gives Shutdown, for spans and metrics alike.
 func TestShutdown_BoundedByContext(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	keepGlobalTracing(t)
 	keepGlobalMeterProvider(t)
@@ -389,6 +404,7 @@ func TestShutdown_BoundedByContext(t *testing.T) {
 
 // A configuration error of one signal leaves that signal off and the other on.
 func TestSetup_SignalErrorLeavesOtherOn(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name        string
 		metrics     string
@@ -425,6 +441,7 @@ func TestSetup_SignalErrorLeavesOtherOn(t *testing.T) {
 
 // A resource error leaves every signal off and joins the errors of each.
 func TestSetup_ResourceError(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	keepGlobalTracing(t)
 	keepGlobalMeterProvider(t)
