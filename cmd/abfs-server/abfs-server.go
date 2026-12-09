@@ -81,8 +81,9 @@ func startTelemetry(ctx context.Context) *telemetry.Telemetry {
 		Role:   telemetry.RoleServer,
 		Daemon: true,
 		// Setup reports a value it cannot parse and leaves metrics off.
-		Metrics:    named || parseErr != nil,
-		Attributes: cmd.TelemetryAttributes(metrics.DefaultLabels()),
+		Metrics:        named || parseErr != nil,
+		Attributes:     cmd.TelemetryAttributes(metrics.DefaultLabels()),
+		RuntimeMetrics: true,
 	})
 	errs := []error{err}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
