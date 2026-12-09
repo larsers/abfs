@@ -54,7 +54,7 @@ func TestAutoSetup(t *testing.T) {
 
 	failed := func(context.Context, string) error { return errors.New("exit status 1") }
 	require.EqualError(t, autoSetup(context.Background(), "/mnt/ws", true, failed),
-		"auto-setup failed: exit status 1; the workspace is attached, run abfs setup /mnt/ws", "ws attach run by hand")
+		"auto-setup failed (the workspace is attached, run abfs setup /mnt/ws): exit status 1", "ws attach run by hand")
 	require.EqualError(t, autoSetup(context.Background(), "/mnt/ws", false, failed),
 		"auto-setup failed: exit status 1", "the remount unmounts the workspace, so it gives no hint")
 }

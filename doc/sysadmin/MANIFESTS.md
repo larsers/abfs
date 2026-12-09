@@ -164,7 +164,7 @@ subdirectory instead, next to other parts of the product, for example:
 .repo/
 android/            # the Android tree: build/soong, build/make, frameworks/, prebuilts/, ...
 other/              # another part of the product, built with its own tools
-tools/              # scripts and host tools shared by the product
+tools/              # scripts and host tools for the whole product
 ```
 
 ABFS mounts, syncs and caches any such layout. The Android build cache needs ABFS's build
@@ -325,11 +325,22 @@ That file selects ninjago, which matters on releases where Siso is the default.
     EOF
     ```
 
-3. Mount at a fixed path, check the tops, and build:
+   A client reads `config:clients/configs` again every 10 seconds, and `abfs edit` can return
+   before the server has the new config, so a mount that starts right after the edit can still
+   use the old settings. Run this step ahead of the CI jobs, and before the first job after a
+   change, check on the runner that `abfs config --remote` shows the new settings.
+
+3. Once per runner, create the mount point and give it to the user that runs the CI jobs. ABFS
+   runs as that user, who usually cannot create a directory under `/`:
+
+    ```sh
+    sudo install -d -o <ci-user> /abfs/ci
+    ```
+
+4. In each job, mount at that path, check the tops, and build:
 
     ```sh
     MOUNT=/abfs/ci
-    mkdir -p $MOUNT
     abfs mount --tmp-ws --branch main $MOUNT
     abfs setup --list $MOUNT
     cd $MOUNT/android

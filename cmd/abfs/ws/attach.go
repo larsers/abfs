@@ -121,7 +121,7 @@ func autoSetup(ctx context.Context, dir string, staysAttached bool, setup func(c
 	case err == nil:
 		return nil
 	case staysAttached:
-		return fmt.Errorf("auto-setup failed: %w; the workspace is attached, run abfs setup %s", err, dir) //nolint:abfsstyle // the next step goes after the cause
+		return fmt.Errorf("auto-setup failed (the workspace is attached, run abfs setup %s): %w", dir, err)
 	default:
 		return fmt.Errorf("auto-setup failed: %w", err)
 	}
