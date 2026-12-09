@@ -124,6 +124,7 @@ type pusher struct {
 	pushedLFSRefs map[string]struct{}
 
 	telemetry   *pusherTelemetry
+	rec         projectRecord
 	remoteStats func() (wait time.Duration, bytesSent int64)
 	phaseSpan   trace.Span
 	phaseWait   time.Duration
@@ -147,6 +148,7 @@ func newPusher(config *ProjectConfig, g *GitPusher, pusherName string) *pusher {
 		telemetry:      g.telemetry,
 		remoteStats:    g.remoteStats,
 	}
+	p.rec.dirPath = dirPath
 	return p
 }
 
@@ -187,6 +189,8 @@ func (s *pusher) setInitStatus(ctx context.Context) error {
 	if status.LastError != "" {
 		s.lastErr = errors.New(status.LastError)
 	}
+	s.rec.setLastSuccess(status.LastSuccess)
+	s.rec.setFailing(status.LastError != "")
 	return nil
 }
 
@@ -210,6 +214,7 @@ func (s *pusher) init() error {
 	}
 
 	s.state = PushStateInitialized
+	s.rec.setState(PushStateInitialized)
 	return nil
 }
 
@@ -240,6 +245,8 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 		endSpan(span, returnErr)
 	}()
 	defer func() {
+		// An init error leaves the created phase open.
+		s.endStateSpan(returnErr)
 		s.lastErr = returnErr
 		if err := s.putProjectStatus(ctx); err != nil {
 			log.Printf("failed to put project status for %s: %v", s.config.Name(), err)
@@ -248,6 +255,7 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 				s.lastErr = returnErr
 			}
 		}
+		s.rec.setFailing(s.lastErr != nil)
 	}()
 
 	if s.state == PushStateCreated {
@@ -262,6 +270,7 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 		s.syncDuration = time.Since(s.pushStart)
 		s.endStateSpan(returnErr)
 		s.setState(ctx, PushStateSleep)
+		s.telemetry.pushed(ctx, s.syncDuration, returnErr)
 	}()
 
 	s.setState(ctx, PushStateFetch)
@@ -274,7 +283,7 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 		return err
 	}
 
-	if err := s.syncSymRefs(ctx); err != nil {
+	if err := s.syncSymRefs(s.phaseCtx(ctx)); err != nil {
 		return err
 	}
 
@@ -336,13 +345,14 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 
 	if time.Since(s.lastPackPushed) > s.config.PackPushInterval {
 		s.setState(ctx, PushStatePushPacks)
-		if err := s.packPusher.Push(ctx); err != nil {
+		if err := s.packPusher.Push(s.phaseCtx(ctx)); err != nil {
 			return err
 		}
 		s.lastPackPushed = time.Now()
 	}
 
 	s.lastPushed = time.Now()
+	s.rec.setLastSuccess(s.lastPushed)
 	log.Printf("successfully processed %s", s)
 	return nil
 }
@@ -539,8 +549,10 @@ func (s *pusher) pushObjectRefs(ctx context.Context, newBlobs, newObjects []enti
 	// Running too frequently (default is every 5 seconds) wastes a lot of loop cycles while dagsync is locked.
 	ds.MaintenanceRunInterval = 24 * time.Hour
 	s.dagSync = ds
+	s.rec.setDAGSync(ds)
 	defer func() {
 		s.dagSync = nil
+		s.rec.setDAGSync(nil)
 	}()
 
 	ticker := time.NewTicker(printStatusInterval)
