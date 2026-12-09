@@ -27,7 +27,7 @@ The standalone `abfs-server` binary reads no config; `OTEL_METRICS_EXPORTER` alo
 * `console` writes JSON to standard output, to check the setup.
 * `none` exports nothing.
 
-A comma-separated list combines them, for example `OTEL_METRICS_EXPORTER=otlp,prometheus` to push to a collector and serve `/metrics`. `OTEL_METRICS_PRODUCERS` does not apply. A name listed twice, a name other than these four or an unknown OTLP protocol turns metrics off with a warning; `OTEL_SDK_DISABLED=true` turns them off as well.
+A comma-separated list combines them, for example `OTEL_METRICS_EXPORTER=otlp,prometheus` to push to a collector and serve `/metrics`. `OTEL_METRICS_PRODUCERS` does not apply. A name listed twice, a name other than these four or an unknown OTLP protocol turns metrics off with a warning. `OTEL_SDK_DISABLED=true` turns off metrics and traces.
 
 The other standard `OTEL_*` variables apply as well, for example `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_METRIC_EXPORT_INTERVAL` (in milliseconds, 60000 by default), `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`:
 
@@ -38,10 +38,11 @@ OTEL_METRICS_EXPORTER=console OTEL_METRIC_EXPORT_INTERVAL=5000 \
 
 Things to know:
 
-* A command that is not a daemon, such as `abfs mount`, starts an exporter only when it creates its first metric instrument.
+* A command that is not a daemon, such as `abfs mount`, starts an exporter only when its code first asks for a meter, which in practice is when it creates its first metric.
 * Each command waits up to 15 seconds at exit for its final export. With `otlp`, that export comes at least 5 seconds after the previous one, since some backends reject two points of one series less than 5 seconds apart. A command can take up to 5 seconds longer to exit. If an export still in flight leaves too little time, the final export is skipped with a warning.
 * Each process sets the global OpenTelemetry providers of the signals that are on, so libraries it uses that record through them export the same way.
 * Each metric keeps at most 2000 attribute sets for the life of the process. Measurements with a new attribute set past that go to one series with the attribute `otel.metric.overflow=true`. Over `otlp` and `console`, histograms keep at most 500.
+* A counter or histogram measurement made inside a sampled span carries an exemplar with the trace and span id: the push metrics of a traced push, and the server's request metrics and `rpc.server.call.duration` of a traced call. The Prometheus endpoint serves exemplars when the scraper asks for the OpenMetrics format. `OTEL_METRICS_EXEMPLAR_FILTER` changes which measurements get one.
 * A metric has one name over OTLP and another in a Prometheus scrape; see [Metric names](#metric-names).
 
 ### Resource attributes
@@ -50,7 +51,7 @@ Each process describes itself with these resource attributes:
 
 * `service.name`: `abfs-server` for `abfs server` and `abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, or `abfs` for the other commands.
 * `service.instance.id`: for a daemon, the host name and the ABFS instance name, for example `buildhost/default` (`abfs-server` reports the host name only), which stays the same across restarts. For other commands, a random UUID per process, so two commands of one instance that run at once write separate series.
-* `service.version`, `host.name`, `abfs.instance` (the ABFS instance name) and `abfs.username` (a hash of the user name).
+* `service.version`, `host.name`, `abfs.instance` (the ABFS instance name, absent on `abfs-server` and when no instance is set up) and `abfs.username` (a hash of the user name).
 * The SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`.
 
 `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours except `telemetry.sdk.*` and add others, such as `cloud.region`. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
@@ -95,17 +96,17 @@ Each table gives the OpenTelemetry name, the name in a Prometheus scrape, the ki
 | `abfs.server.headers.keys` | `abfs_server_headers_keys_total` | counter, `{key}` | `result` (`found`, `not_found`) | Keys that successful `Headers` calls looked up |
 | `abfs.server.headers.batch_keys` | `abfs_server_headers_batch_keys` | histogram, `{key}` | | Keys per `Headers` call, buckets 1 to 10000 |
 | `abfs.server.object.io` | `abfs_server_object_io_bytes_total` | counter, `By` | `direction` (`in` for `PutObject`, `out` for `GetObject`) | Encoded object bytes moved |
-| `rpc.server.call.duration` | `rpc_server_call_duration_seconds` | histogram, `s` | `rpc.method` (`abfs.ABFS/<method>`), `rpc.status_code` | Latency per gRPC method and status |
+| `rpc.server.call.duration` | `rpc_server_call_duration_seconds` | histogram, `s` | `rpc.method` (`abfs.ABFS/<method>`), `rpc.status_code`, `rpc.system.name` (`grpc`), `error.type` on server errors | Latency per gRPC method and status |
 | `abfs_server_serving` | same | gauge | | 1 while the server reports `SERVING` |
 | `abfs_server_backend_up` | same | gauge | `backend` | 1 when the backend check passed in the last probe round |
 
-The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `ref_mismatch` (`XchgRef` or `XchgRefs` found a ref at a value other than the expected one), `canceled` or `error` (any other error). `canceled` means the client canceled the request, went away, or let its deadline pass before the server finished it. A `GetObject` is finished once the server has read the whole object; one the server stops before the end of the object counts as `error`.
+`method` is the gRPC method name, such as `Headers` or `PutObject`, except `Version` for `GetVersion`. The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `ref_mismatch` (`XchgRef` or `XchgRefs` found a ref at a value other than the expected one), `canceled` or `error` (any other error). `canceled` means the client canceled the request, went away, or let its deadline pass before the server finished it. A `GetObject` is finished once the server has read the whole object; one the server stops before the end of the object counts as `error`.
 
 `rpc.server.call.duration` is recorded in the gRPC handler that also traces calls. Its buckets run from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
 
 The health gauges need `--health-probe-interval` and a backend with a probe (not `in-memory`); see [Health checks while serving](README.md#health-checks-while-serving).
 
-The GC metrics of the GCP server and of `gc run` are listed under Metrics in [GCP_GC.md](GCP_GC.md#metrics). Their names do not change in this release.
+The GCP server also records the client metrics of its storage libraries, such as `rpc.client.call.duration`; see [GCP_SERVER.md](GCP_SERVER.md). The GC metrics of the GCP server and of `gc run` are listed under Metrics in [GCP_GC.md](GCP_GC.md#metrics). Their names do not change in this release.
 
 ### git-pusher
 
@@ -137,7 +138,7 @@ The pusher reports its gauges and up-down counters only after it has loaded its 
 | `abfs.cacheman.fetch.wait_time` | `abfs_cacheman_fetch_wait_time_seconds` | histogram, `s` | `type` | Time a fetch waited in the queue for a worker |
 | `abfs.cacheman.fetch.duration` | `abfs_cacheman_fetch_duration_seconds` | histogram, `s` | `type`, `result` (`ok`, `not_found`, `error`) | Time a worker took to fetch an item from the server and store it |
 
-The first three gauges are sampled every 2 minutes. `type` is `blob`, `tree`, `object`, `ari`, `cas_blob`, `map` or `other`. The fetch histograms are recorded with the request's context, but cacheman starts no traces, so in practice they carry no exemplars.
+The first three gauges are sampled every 2 minutes and first appear 2 minutes after start. The RPC age counts a `GetObject` until its reader is closed. `type` is `blob`, `tree`, `object`, `ari`, `cas_blob`, `map` or `other`. The fetch histograms are recorded in the fetch workers, outside any trace, so they carry no exemplars.
 
 ### Builds
 
@@ -174,7 +175,7 @@ With `setup.psi-cpu`, `setup.psi-io` or `setup.psi-mem` set, ninja holds its bui
 
 ### Go runtime
 
-The server, git-pusher and cacheman also report the Go runtime metrics of the OpenTelemetry semantic conventions; other commands do not. They are read from the runtime at most every 15 seconds.
+The daemons (`abfs-server`, `abfs server`, `abfs git-pusher` and cacheman) also report the Go runtime metrics of the OpenTelemetry semantic conventions; other commands do not. They are read from the runtime at most every 15 seconds. If they fail to start, the daemon logs a warning and its other metrics keep working.
 
 | OTel name | Scrape name | Kind, unit | Labels |
 |---|---|---|---|
@@ -191,7 +192,7 @@ The server, git-pusher and cacheman also report the Go runtime metrics of the Op
 
 ## Traces
 
-Commands of the `abfs` binary trace when `OTEL_TRACES_EXPORTER` names an exporter other than `none`. Tracing does not depend on `metrics-provider` or `record-client-metrics`. Set the variables for each process that should trace: a server records spans only for calls of a client that traces too. For cacheman under systemd, set them in its drop-in (see [cacheman under systemd](#cacheman-under-systemd)).
+Commands of the `abfs` binary and `abfs-server` trace when `OTEL_TRACES_EXPORTER` names an exporter other than `none`; unset, they do not trace. It is parsed like `OTEL_METRICS_EXPORTER`, and a name listed twice, an unknown name or an unknown OTLP protocol turns traces off with a warning. Tracing does not depend on `metrics-provider` or `record-client-metrics`. Set the variables for each process that should trace: with the default sampler, a server records spans only for calls of a client that traces too. Calls carry the trace context in the W3C `traceparent` header, and baggage, if any, in `baggage`. For cacheman under systemd, set them in its drop-in (see [cacheman under systemd](#cacheman-under-systemd)).
 
 `OTEL_TRACES_EXPORTER` chooses the exporter:
 
@@ -291,6 +292,7 @@ The expressions use the scrape names. Over OTLP, write the dotted names, for exa
 | `abfs_server_backend_up == 0` | A backend check that fails |
 | `sum(rate(abfs_server_requests_total{result="error"}[5m])) / sum(rate(abfs_server_requests_total[5m])) > 0.01` | Errors above 1% of requests |
 | `absent(abfs_pusher_pool_project_count)` | No git-pusher reports |
+| `count(abfs_pusher_pool_project_count) < 3` | Fewer pushers report than you run (here 3) |
 | `sum(abfs_pusher_project_count) < max(abfs_pusher_pool_project_count)` | Projects no running pusher holds |
 | `sum(abfs_pusher_failing_project_count) > 0` | Projects whose last push failed |
 | `sum(abfs_pusher_failing_repo_count) > 0` | Manifest listing fails |
