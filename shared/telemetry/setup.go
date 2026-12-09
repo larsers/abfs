@@ -65,7 +65,14 @@ type Telemetry struct {
 	ClientHandler  stats.Handler
 	ServerHandler  stats.Handler
 
+	metricsOn bool
 	shutdowns []func(context.Context) error
+}
+
+// MetricsOn reports whether Setup built a meter pipeline and set it as the
+// global meter provider.
+func (t *Telemetry) MetricsOn() bool {
+	return t.metricsOn
 }
 
 // Shutdown flushes the signals in parallel.
@@ -150,6 +157,7 @@ func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 	propagator := newPropagator()
 	if metricsOn {
 		otel.SetMeterProvider(t.MeterProvider)
+		t.metricsOn = true
 	}
 	if tracesOn {
 		t.ClientHandler = newClientHandler(t.TracerProvider, propagator)

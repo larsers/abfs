@@ -20,14 +20,10 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"slices"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/pflag"
-	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"github.com/google/abfs/cmd/abfs/server"
 	"github.com/google/abfs/shared/cmd"
@@ -58,6 +54,7 @@ func main() {
 	defer stop()
 	tel := startTelemetry(ctx)
 	serverCmd.SetTelemetryProvider(&cmd.TelemetryProvider{
+		MeterProvider:  tel.MeterProvider,
 		TracerProvider: tel.TracerProvider,
 		ServerHandler:  tel.ServerHandler,
 	})
@@ -79,13 +76,13 @@ func main() {
 // no instance config, so the variable takes the place of metrics-provider. A
 // signal that fails to start stays off.
 func startTelemetry(ctx context.Context) *telemetry.Telemetry {
-	v := strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER"))
-	metricsOn := v != "" && v != "none"
+	named, parseErr := telemetry.MetricsExporterNamed()
 	tel, err := telemetry.Setup(ctx, telemetry.Config{
-		Role:       telemetry.RoleServer,
-		Daemon:     true,
-		Metrics:    metricsOn,
-		Attributes: telemetryAttributes(metrics.DefaultLabels()),
+		Role:   telemetry.RoleServer,
+		Daemon: true,
+		// Setup reports a value it cannot parse and leaves metrics off.
+		Metrics:    named || parseErr != nil,
+		Attributes: cmd.TelemetryAttributes(metrics.DefaultLabels()),
 	})
 	errs := []error{err}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -96,28 +93,9 @@ func startTelemetry(ctx context.Context) *telemetry.Telemetry {
 			log.Printf("Warning: %v, continuing without that signal", err)
 		}
 	}
-	if metricsOn {
+	if tel.MetricsOn() {
 		// The facade records into the meter provider that Setup set as global.
 		metrics.SetProvider(metrics.NewProvider(otelmetrics.ProviderName, true))
 	}
 	return tel
-}
-
-// telemetryAttributes leaves out the run id, since in the resource it would
-// start new series on every run.
-func telemetryAttributes(labels map[string]string) []attribute.KeyValue {
-	var attrs []attribute.KeyValue
-	for k, v := range labels {
-		switch k {
-		case "runID":
-		case "hostname":
-			attrs = append(attrs, semconv.HostName(v))
-		case "version":
-			attrs = append(attrs, semconv.ServiceVersion(v))
-		default:
-			attrs = append(attrs, attribute.String("abfs."+strings.TrimPrefix(k, "abfs_"), v))
-		}
-	}
-	slices.SortFunc(attrs, func(a, b attribute.KeyValue) int { return strings.Compare(string(a.Key), string(b.Key)) })
-	return attrs
 }

@@ -92,12 +92,14 @@ func TestSetup_Activation(t *testing.T) {
 			tel, err := Setup(context.Background(), tt.cfg)
 			if tt.wantErr != "" {
 				require.ErrorContains(err, tt.wantErr)
+				require.False(tel.MetricsOn(), "a failed setup leaves metrics off")
 				require.Equal(global, otel.GetMeterProvider(), "a failed setup sets no global meter provider")
 				return
 			}
 			require.NoError(err, "error from Setup")
 			t.Cleanup(func() { require.NoError(tel.Shutdown(context.Background()), "error from Shutdown") })
 
+			require.Equal(tt.wantOn, tel.MetricsOn(), "MetricsOn")
 			if !tt.wantOn {
 				require.IsType(noop.MeterProvider{}, tel.MeterProvider)
 				require.Equal(global, otel.GetMeterProvider(), "metrics off sets no global meter provider")
@@ -109,6 +111,37 @@ func TestSetup_Activation(t *testing.T) {
 			if isLazy {
 				require.Nil(lazy.pipeline, "the pipeline is built before the first Meter call")
 			}
+		})
+	}
+}
+
+func TestMetricsExporterNamed(t *testing.T) {
+	clearOTelEnv(t)
+	tests := []struct {
+		value   string
+		want    bool
+		wantErr string
+	}{
+		{value: ""},
+		{value: " "},
+		{value: "none"},
+		{value: "NONE"},
+		{value: "none,none", wantErr: "listed twice"},
+		{value: "otlp", want: true},
+		{value: " Prometheus ", want: true},
+		{value: "none,console", want: true},
+		{value: "statsd", wantErr: `unsupported metrics exporter "statsd"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv("OTEL_METRICS_EXPORTER", tt.value)
+			got, err := MetricsExporterNamed()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
 		})
 	}
 }

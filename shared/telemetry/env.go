@@ -49,6 +49,14 @@ func exportersFromEnv(signal, key, fallback string, known ...string) ([]string, 
 	return names, nil
 }
 
+// MetricsExporterNamed reports whether OTEL_METRICS_EXPORTER names an exporter
+// other than none, parsed as Setup parses it: a list, in any case. A process
+// with no instance config can use it as its metrics switch.
+func MetricsExporterNamed() (bool, error) {
+	names, err := exportersFromEnv("metrics", "OTEL_METRICS_EXPORTER", "", "otlp", "prometheus", "console")
+	return len(names) > 0, err
+}
+
 func otlpProtocolFromEnv(key string) (string, error) {
 	protocol := os.Getenv(key)
 	if protocol == "" {

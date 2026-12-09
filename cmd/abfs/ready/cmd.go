@@ -52,6 +52,7 @@ const (
 type readyCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	branch               string
 	branchFile           string
 	groups               []string
@@ -173,8 +174,9 @@ func (c *readyCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	err = c.run(ctx, func(ctx context.Context) (*report, error) {
 		if server == nil {
 			cli, err := client.NewABFSClient(&client.ABFSClientOpts{
-				Servers:  servers,
-				AuthInfo: c.Config.GetAuthInfo(),
+				Servers:      servers,
+				AuthInfo:     c.Config.GetAuthInfo(),
+				StatsHandler: c.ClientHandler,
 			})
 			if err != nil {
 				return nil, err

@@ -223,8 +223,8 @@ func (s *StandaloneGCPServerCmd) RegisterFlags(fl *pflag.FlagSet) {
 	s.gcpCmd.RegisterFlags(fl)
 }
 
-// SetTelemetryProvider gives the server the gRPC handler and tracer provider
-// that the binary set up.
+// SetTelemetryProvider gives the server the gRPC handler, meter provider and
+// tracer provider that the binary set up.
 func (s *StandaloneGCPServerCmd) SetTelemetryProvider(p *cmd.TelemetryProvider) {
 	s.serverCmd.TelemetryProvider = p
 }

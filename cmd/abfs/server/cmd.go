@@ -27,6 +27,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/spf13/pflag"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -37,7 +38,6 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/remote/grpc/server"
@@ -169,7 +169,16 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if !c.noLogging {
 		composedServer = servers.NewLoggingServer(composedServer, log.Default(), 3, c.logSampleRate)
 	}
-	composedServer = servers.NewMetricsServer(composedServer, metrics.GetProvider())
+	// Tests serve without a TelemetryProvider; the metrics then use the global
+	// meter provider.
+	var mp metric.MeterProvider
+	if c.TelemetryProvider != nil {
+		mp = c.MeterProvider
+	}
+	composedServer, err = servers.NewMetricsServer(composedServer, servers.MeterProviderOpt(mp))
+	if err != nil {
+		return fmt.Errorf("failed to create the metrics server: %w", err)
+	}
 	hs := health.NewServer()
 	var extraOpts []grpc.ServerOption
 	if c.TelemetryProvider != nil && c.ServerHandler != nil {
