@@ -126,6 +126,23 @@ type BuildStepStats struct {
 	NotLookedUpRunSecs float64
 }
 
+// PushBuildProgressReq reports the progress of a running ninja process.
+type PushBuildProgressReq struct {
+	RunID         string
+	BuildID       string
+	IntervalSecs  float64
+	StallSecs     float64
+	BuildersBusy  int64
+	ChecksPrepare int64
+	ChecksLookup  int64
+	ChecksClean   int64
+}
+
+// PushBuildProgressResp tells the ninja process whether cacheman records its progress.
+type PushBuildProgressResp struct {
+	Enabled bool
+}
+
 type HTTP interface {
 	GetRefs(server string, project string, refs []string) ([]entities.Hash, error)
 	PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error
