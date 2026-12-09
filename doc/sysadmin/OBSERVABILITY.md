@@ -172,6 +172,23 @@ With `setup.psi-cpu`, `setup.psi-io` or `setup.psi-mem` set, ninja holds its bui
 
 `abfs mount` records `abfs_mount_time_seconds` (histogram), the time to start a mount.
 
+### Go runtime
+
+The server, git-pusher and cacheman also report the Go runtime metrics of the OpenTelemetry semantic conventions; other commands do not. They are read from the runtime at most every 15 seconds.
+
+| OTel name | Scrape name | Kind, unit | Labels |
+|---|---|---|---|
+| `go.memory.used` | `go_memory_used_bytes` | up-down counter, `By` | `go.memory.type` (`stack`, `other`) |
+| `go.memory.limit` | `go_memory_limit_bytes` | up-down counter, `By` | only when a limit such as `GOMEMLIMIT` is set |
+| `go.memory.allocated` | `go_memory_allocated_bytes_total` | counter, `By` | |
+| `go.memory.allocations` | `go_memory_allocations_total` | counter, `{allocation}` | |
+| `go.memory.gc.goal` | `go_memory_gc_goal_bytes` | up-down counter, `By` | |
+| `go.goroutine.count` | `go_goroutine_count` | up-down counter, `{goroutine}` | |
+| `go.processor.limit` | `go_processor_limit` | up-down counter, `{thread}` | |
+| `go.config.gogc` | `go_config_gogc_percent` | up-down counter, `%` | |
+
+`OTEL_GO_X_RUNTIME_METRICS_OPTIN`, an experimental variable of the OpenTelemetry runtime instrumentation, can add `go.cpu.time` and `go.memory.gc.cycles` (`go_cpu_time_seconds_total`, `go_memory_gc_cycles_total`), as in `OTEL_GO_X_RUNTIME_METRICS_OPTIN=go.cpu.time,go.memory.gc.cycles`.
+
 ## Traces
 
 Commands of the `abfs` binary trace when `OTEL_TRACES_EXPORTER` names an exporter other than `none`. Tracing does not depend on `metrics-provider` or `record-client-metrics`. Set the variables for each process that should trace: a server records spans only for calls of a client that traces too. For cacheman under systemd, set them in its drop-in (see [cacheman under systemd](#cacheman-under-systemd)).
