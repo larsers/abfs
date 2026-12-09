@@ -43,6 +43,8 @@ const scopeName = "github.com/google/abfs/gitpusher"
 // of a large project.
 var pushDurationBounds = []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400}
 
+const mirrorRefreshInterval = 30 * time.Second
+
 type pusherTelemetry struct {
 	tracer trace.Tracer
 
@@ -60,25 +62,31 @@ type pusherTelemetry struct {
 	failingRepos    metric.Int64ObservableUpDownCounter
 	registration    metric.Registration
 
-	sent     metric.AddOption
-	received metric.AddOption
-	now      func() time.Time
+	sent           metric.AddOption
+	received       metric.AddOption
+	now            func() time.Time
+	mirrorInterval time.Duration
+	stop           chan struct{}
 
-	mu         sync.Mutex
-	sched      *pushersScheduler
-	repoByName map[RepoName]*repoRecord
-	dagKeys    map[[2]string]bool
+	mu          sync.Mutex
+	sched       *pushersScheduler
+	repoByName  map[RepoName]*repoRecord
+	dagKeys     map[[2]string]bool
+	closed      bool
+	mirrorsDone chan struct{}
 }
 
 func newPusherTelemetry(mp metric.MeterProvider, tp trace.TracerProvider) (*pusherTelemetry, error) {
 	meter := mp.Meter(scopeName, metric.WithInstrumentationVersion(version.Version()))
 	t := &pusherTelemetry{
-		tracer:     tp.Tracer(scopeName, trace.WithInstrumentationVersion(version.Version())),
-		sent:       metric.WithAttributeSet(attribute.NewSet(attribute.String("direction", "sent"))),
-		received:   metric.WithAttributeSet(attribute.NewSet(attribute.String("direction", "received"))),
-		now:        time.Now,
-		repoByName: make(map[RepoName]*repoRecord),
-		dagKeys:    make(map[[2]string]bool),
+		tracer:         tp.Tracer(scopeName, trace.WithInstrumentationVersion(version.Version())),
+		sent:           metric.WithAttributeSet(attribute.NewSet(attribute.String("direction", "sent"))),
+		received:       metric.WithAttributeSet(attribute.NewSet(attribute.String("direction", "received"))),
+		now:            time.Now,
+		mirrorInterval: mirrorRefreshInterval,
+		stop:           make(chan struct{}),
+		repoByName:     make(map[RepoName]*repoRecord),
+		dagKeys:        make(map[[2]string]bool),
 	}
 	var errs []error
 	add := func(err error) {
@@ -133,8 +141,20 @@ func newPusherTelemetry(mp metric.MeterProvider, tp trace.TracerProvider) (*push
 	return t, nil
 }
 
+// Close waits for a running mirror refresh to finish.
 func (t *pusherTelemetry) Close() error {
-	return t.registration.Unregister()
+	err := t.registration.Unregister()
+	t.mu.Lock()
+	if !t.closed {
+		t.closed = true
+		close(t.stop)
+	}
+	done := t.mirrorsDone
+	t.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return err
 }
 
 func pushResult(err error) string {
@@ -148,16 +168,57 @@ func pushResult(err error) string {
 	}
 }
 
-func (t *pusherTelemetry) pushed(ctx context.Context, d time.Duration, err error) {
+// pushed counts every push attempt. A push that failed in init has no
+// duration, since its sync never started.
+func (t *pusherTelemetry) pushed(ctx context.Context, err error, d time.Duration, synced bool) {
 	result := metric.WithAttributeSet(attribute.NewSet(attribute.String("result", pushResult(err))))
 	t.pushes.Add(ctx, 1, result)
-	t.pushDuration.Record(ctx, d.Seconds(), result)
+	if synced {
+		t.pushDuration.Record(ctx, d.Seconds(), result)
+	}
 }
 
 func (t *pusherTelemetry) watchProjects(sched *pushersScheduler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.sched = sched
+	if t.closed || t.mirrorsDone != nil {
+		return
+	}
+	t.mirrorsDone = make(chan struct{})
+	go t.refreshMirrorsLoop(t.mirrorsDone)
+}
+
+// refreshMirrorsLoop keeps the disk reads for the mirror size out of the
+// collection, which must not wait on I/O.
+func (t *pusherTelemetry) refreshMirrorsLoop(done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(t.mirrorInterval)
+	defer ticker.Stop()
+	for {
+		t.refreshMirrors()
+		select {
+		case <-t.stop:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (t *pusherTelemetry) refreshMirrors() {
+	t.mu.Lock()
+	sched := t.sched
+	t.mu.Unlock()
+	if sched == nil {
+		return
+	}
+	pushers, _ := sched.pushersAndPoolSize()
+	for _, p := range pushers {
+		if rp, ok := p.(recordedPusher); ok {
+			rec := rp.record()
+			rec.mirrorBytes.Store(packBytes(rec.dirPath))
+		}
+	}
 }
 
 func (t *pusherTelemetry) watchRepo(name RepoName, rec *repoRecord) {
@@ -206,7 +267,7 @@ func (t *pusherTelemetry) observe(_ context.Context, o metric.Observer) error {
 		if seeded && (oldest.IsZero() || st.lastSuccess.Before(oldest)) {
 			oldest = st.lastSuccess
 		}
-		switch size := packBytes(rec.dirPath); {
+		switch size := rec.mirrorBytes.Load(); {
 		case size < 0:
 			unmirrored++
 		case seeded:
@@ -247,11 +308,15 @@ func (t *pusherTelemetry) observe(_ context.Context, o metric.Observer) error {
 	for key := range dag {
 		t.dagKeys[key] = true
 	}
+	dagKeys := make([][2]string, 0, len(t.dagKeys))
 	for key := range t.dagKeys {
+		dagKeys = append(dagKeys, key)
+	}
+	t.mu.Unlock()
+	for _, key := range dagKeys {
 		o.ObserveInt64(t.dagRequests, dag[key], metric.WithAttributes(
 			attribute.String("state", key[0]), attribute.String("type", key[1])))
 	}
-	t.mu.Unlock()
 
 	var listed, failingRepos int64
 	for _, r := range repos {
@@ -312,6 +377,9 @@ type dagStatser interface {
 // lock of its own, so collection never waits for the pusher's statMu.
 type projectRecord struct {
 	dirPath string
+	// mirrorBytes is the pack size from the last refresh, -1 while the mirror
+	// is not initialized or not read yet.
+	mirrorBytes atomic.Int64
 
 	mu          sync.Mutex
 	state       PushState
@@ -325,6 +393,11 @@ type projectSnapshot struct {
 	lastSuccess time.Time
 	failing     bool
 	dag         dagStatser
+}
+
+func (r *projectRecord) setDir(dirPath string) {
+	r.dirPath = dirPath
+	r.mirrorBytes.Store(-1)
 }
 
 func (r *projectRecord) snapshot() projectSnapshot {
