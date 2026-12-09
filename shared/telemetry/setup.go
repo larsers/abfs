@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -56,6 +57,9 @@ type Config struct {
 	Instance   string
 	Metrics    bool
 	Attributes []attribute.KeyValue
+	// RuntimeMetrics reports the Go runtime metrics of a daemon. Setup ignores
+	// it for other commands, since it would build their lazy pipeline.
+	RuntimeMetrics bool
 }
 
 // Telemetry holds what Setup built. A nil handler is not needed.
@@ -81,7 +85,8 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 
 // Setup sets the global providers and propagator of the signals that are on.
 // An error of one signal leaves it off: Setup returns the error together with
-// the Telemetry of the other signal, or with the no-op one.
+// the Telemetry of the other signal, or with the no-op one. If the Go runtime
+// metrics fail to start, Setup logs it and keeps the other metrics on.
 func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 	t := &Telemetry{MeterProvider: noop.NewMeterProvider(), TracerProvider: tracenoop.NewTracerProvider()}
 	// The SDK does not read OTEL_SDK_DISABLED itself.
@@ -144,6 +149,11 @@ func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 			default:
 				t.MeterProvider = p.provider
 				t.shutdowns = append(t.shutdowns, p.shutdown)
+				if cfg.RuntimeMetrics {
+					if err := startRuntimeMetrics(p.provider); err != nil {
+						log.Printf("Warning: metrics: %v", err)
+					}
+				}
 			}
 		} else {
 			lazy := newLazyMeterProvider(func() (*meterPipeline, error) {
