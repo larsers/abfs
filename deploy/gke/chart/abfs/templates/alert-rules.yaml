@@ -15,8 +15,9 @@
 {{- if and .Values.alerts.enabled .Values.pusher.enabled }}
 # Guards against a pusher pool that no longer matches the StatefulSet, for example after a
 # manual `kubectl scale`: projects of a missing shard go unpolled without an error. Each
-# pusher reports the whole pool in abfs_pusher_pool_projects and its own share in
-# abfs_pusher_projects.
+# pusher reports the whole pool in abfs.pusher.pool.project.count and its own share in
+# abfs.pusher.project.count. Over OTLP, Managed Service for Prometheus keeps the dotted
+# OpenTelemetry names with no unit or _total suffix, so the rules name them with __name__.
 apiVersion: monitoring.googleapis.com/v1
 kind: Rules
 metadata:
@@ -30,21 +31,21 @@ spec:
       interval: 60s
       rules:
         - alert: AbfsPusherProjectsUnassigned
-          expr: sum(abfs_pusher_projects) < max(abfs_pusher_pool_projects)
+          expr: sum({__name__="abfs.pusher.project.count"}) < max({__name__="abfs.pusher.pool.project.count"})
           for: {{ .Values.alerts.for }}
           labels:
             severity: warning
           annotations:
             summary: Projects of the pusher pool are assigned to no running pusher.
         - alert: AbfsPusherBelowPoolCount
-          expr: count(abfs_pusher_pool_projects) < {{ .Values.pusher.count }}
+          expr: count({__name__="abfs.pusher.pool.project.count"}) < {{ .Values.pusher.count }}
           for: {{ .Values.alerts.for }}
           labels:
             severity: warning
           annotations:
             summary: Fewer pushers report than pushers-count ({{ .Values.pusher.count }}).
         - alert: AbfsPusherAbsent
-          expr: absent(abfs_pusher_pool_projects)
+          expr: absent({__name__="abfs.pusher.pool.project.count"})
           for: {{ .Values.alerts.for }}
           labels:
             severity: warning
@@ -182,7 +183,7 @@ spec:
 ---
 # A build whose builders run no step and that reports no progress for 10 minutes is stuck
 # inside ninja or waiting on something that never answers. cacheman reports the longest
-# such stall per node; the open cache checks by phase in abfs_build_cache_checks_in_flight
+# such stall per node; the open cache checks by phase in abfs.build.cache.active_checks
 # tell where it waits. The rule lives in the CI namespace, where cacheman's metrics are.
 apiVersion: monitoring.googleapis.com/v1
 kind: Rules
@@ -197,9 +198,9 @@ spec:
       interval: 60s
       rules:
         - alert: AbfsBuildStalled
-          expr: max by (instance) (abfs_build_progress_stall_seconds{builders="idle"}) > 600
+          expr: max by (instance) ({__name__="abfs.build.progress.stall", builders="idle"}) > 600
           labels:
             severity: warning
           annotations:
-            summary: A build on this node has run no step and made no progress for over 10 minutes; check abfs_build_cache_checks_in_flight and the build log.
+            summary: A build on this node has run no step and made no progress for over 10 minutes; check abfs.build.cache.active_checks and the build log.
 {{- end }}

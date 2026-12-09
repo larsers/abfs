@@ -221,6 +221,8 @@ for r in roles/container.defaultNodeServiceAccount roles/serviceusage.serviceUsa
 done
 ```
 
+IAM may not see a new service account for about a minute, so if a binding fails with `Service account ... does not exist`, run the loop again a minute later.
+
 Step 6 needs `iam.serviceAccounts.actAs` on it. Grant the admin of step 6 `roles/iam.serviceAccountUser` (a project owner has it):
 
 ```sh
@@ -416,6 +418,8 @@ gcloud iam service-accounts add-iam-policy-binding kcc-abfs@$P.iam.gserviceaccou
   --project $P --role roles/iam.workloadIdentityUser \
   --member "serviceAccount:$P.svc.id.goog[cnrm-system/cnrm-controller-manager-abfs]"
 ```
+
+IAM may not see a new service account for about a minute, so if a binding fails with `Service account ... does not exist`, run the bindings again a minute later.
 
 In a Shared VPC, grant the account `roles/compute.networkUser` on `$SUBNET` (the Gateway address), and `roles/compute.networkAdmin` on `$NET_P` only when the overlay lists `network/proxy-subnet`. Without them the step 10 objects stay not Ready. The network owner may run these:
 
