@@ -59,13 +59,14 @@ func (c *CliExec) telemetryConfig() telemetry.Config {
 		// The default labels include the instance name.
 		metrics.SetInstanceName(cfg.Instance)
 	}
-	cfg.Attributes = telemetryAttributes(metrics.DefaultLabels())
+	cfg.Attributes = TelemetryAttributes(metrics.DefaultLabels())
 	return cfg
 }
 
-// telemetryAttributes leaves out the run id, since in the resource it would
-// start new series on every run.
-func telemetryAttributes(labels map[string]string) []attribute.KeyValue {
+// TelemetryAttributes turns the default labels into resource attributes. It
+// leaves out the run id, since in the resource it would start new series on
+// every run.
+func TelemetryAttributes(labels map[string]string) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
 	for k, v := range labels {
 		switch k {

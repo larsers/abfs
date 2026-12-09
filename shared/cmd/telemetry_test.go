@@ -110,7 +110,7 @@ func TestTelemetryConfig(t *testing.T) {
 }
 
 func TestTelemetryAttributes(t *testing.T) {
-	got := telemetryAttributes(map[string]string{
+	got := TelemetryAttributes(map[string]string{
 		"hostname":      "build-1",
 		"version":       "0.1.23",
 		"runID":         "4f7c",

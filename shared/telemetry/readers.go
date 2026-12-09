@@ -43,6 +43,9 @@ const (
 	histogramCardinalityLimit = 500
 )
 
+// metricExporters are the OTEL_METRICS_EXPORTER names other than none.
+var metricExporters = []string{"otlp", "prometheus", "console"}
+
 type readerConfig struct {
 	exporters      []string
 	otlpProtocol   string
@@ -52,7 +55,7 @@ type readerConfig struct {
 // readerConfigFromEnv leaves out prometheus for a command that is not a
 // daemon, since nothing scrapes a process that exits.
 func readerConfigFromEnv(daemon bool) (readerConfig, error) {
-	names, err := exportersFromEnv("metrics", "OTEL_METRICS_EXPORTER", "otlp", "otlp", "prometheus", "console")
+	names, err := exportersFromEnv("metrics", "OTEL_METRICS_EXPORTER", "otlp", metricExporters...)
 	if err != nil {
 		return readerConfig{}, err
 	}
