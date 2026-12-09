@@ -44,7 +44,7 @@ Things to know:
 
 ### Resource attributes
 
-Each process describes itself with the resource attributes `service.name` (`abfs`), `service.version`, `host.name`, `service.instance.id` (the host name and the ABFS instance name, for example `buildhost/default`), `abfs.instance` (the ABFS instance name), `abfs.runID` (new for each process) and `abfs.username` (a hash of the user name), plus the SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours and add others, such as `cloud.region`.
+Each process describes itself with the resource attributes `service.name` (`abfs`), `service.version`, `host.name`, `service.instance.id` (the host name and the ABFS instance name, for example `buildhost/default`; `abfs-server` reports the host name only), `abfs.instance` (the ABFS instance name), `abfs.runID` (new for each process) and `abfs.username` (a hash of the user name), plus the SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours and add others, such as `cloud.region`.
 
 A backend that identifies a series by `service.name`, `service.instance.id` and the metric labels keeps one series per ABFS instance on a host, and an instance keeps its series across restarts. Two commands of one instance that run at the same time and write the same metric with the same labels share a series; `abfs.runID` is not part of that key. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
 
@@ -143,6 +143,16 @@ All build metrics carry `build_goal`, `status` (`success`, `failure`) and `andro
 | `abfs_build_step_run_seconds_total` | counter | `source` | Step run time by `source`: `cache`, `executed`, `not_looked_up` |
 | `abfs_build_cache_saved_cpu_seconds_total` | counter | | CPU time of the cached steps |
 
+While a build runs, ninja reports to cacheman every 15 seconds; cacheman drops a run 45 seconds after its last report. Gauges per node:
+
+| Metric | Type | Labels | What it answers |
+|---|---|---|---|
+| `abfs_build_ninja_runs_active` | gauge | | Running ninja processes |
+| `abfs_build_progress_stall_seconds` | gauge | `builders` (`idle`, `busy`) | Longest time a run made no progress, by whether a step runs |
+| `abfs_build_cache_checks_in_flight` | gauge | `phase` (`prepare`, `lookup`, `clean`) | Open cache checks: request building in ninja, lookup through cacheman, up-to-date check |
+
+With `setup.psi-cpu`, `setup.psi-io` or `setup.psi-mem` set, ninja holds its builders under node pressure, which also reads as an idle stall.
+
 `abfs mount` records `abfs_mount_time_seconds` (histogram), the time to start a mount.
 
 ## Traces
@@ -203,6 +213,7 @@ abfs server --port 50051 --log-sample-rate .01 file-based --local-dir "$SERVER_D
 * **Is the server healthy and fast?** `abfs_server_serving`, `abfs_server_backend_up`, the share of `abfs_server_requests_total` with `result="error"`, and `rpc.server.call.duration` per method.
 * **Is cacheman stuck on the server?** `abfs_cacheman_server_rpc_oldest_age_seconds` keeps growing while an RPC hangs.
 * **Is cacheman slow to fetch from the server?** `abfs_cacheman_fetch_queue_wait_seconds` (queue) against `abfs_cacheman_fetch_duration_seconds` (fetch).
+* **Is a build stuck?** `abfs_build_progress_stall_seconds{builders="idle"}` grows; `abfs_build_cache_checks_in_flight` shows whether it waits in ninja (`prepare`) or on cacheman (`lookup`).
 * **Why is a build slow, what is its cache hit rate?** The `abfs_build_*` metrics; the reason counters say why steps ran.
 
 ### Seed progress
@@ -243,5 +254,6 @@ Set the thresholds and `for` durations from your own push interval and traffic.
 | `sum(abfs_pusher_repos_failing) > 0` | Manifest listing fails |
 | `max(abfs_pusher_oldest_success_age_seconds) > 3600` | A project not pushed for an hour |
 | `max(abfs_cacheman_server_rpc_oldest_age_seconds) > 600` | A cacheman RPC open for 10 minutes |
+| `max by (instance) (abfs_build_progress_stall_seconds{builders="idle"}) > 600` | A build that ran no step and made no progress for 10 minutes |
 
 For the GC cycle gauges, see [GCP_GC.md](GCP_GC.md#metrics).
