@@ -50,9 +50,10 @@ func (c *CliExec) startTelemetry(ctx context.Context) *telemetry.Telemetry {
 func (c *CliExec) telemetryConfig() telemetry.Config {
 	configProvider, _ := c.newConfigProvider()
 	cfg := telemetry.Config{
-		Role:    c.spec.Role,
-		Daemon:  c.spec.Daemon,
-		Metrics: configProvider.Config.MetricsProvider == otelmetrics.ProviderName && configProvider.Config.RecordClientMetrics,
+		Role:           c.spec.Role,
+		Daemon:         c.spec.Daemon,
+		Metrics:        configProvider.Config.MetricsProvider == otelmetrics.ProviderName && configProvider.Config.RecordClientMetrics,
+		RuntimeMetrics: c.spec.Daemon,
 	}
 	if configProvider.Instance != nil {
 		cfg.Instance = configProvider.Instance.Name

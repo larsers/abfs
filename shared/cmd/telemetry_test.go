@@ -104,9 +104,20 @@ func TestTelemetryConfig(t *testing.T) {
 			require.Equal(tt.want, cfg.Metrics, "metrics on")
 			require.Equal(telemetry.RoleCacheman, cfg.Role)
 			require.True(cfg.Daemon)
+			require.True(cfg.RuntimeMetrics, "a daemon reports runtime metrics")
 			require.Equal("default", cfg.Instance)
 		})
 	}
+}
+
+func TestTelemetryConfig_CommandWithoutRuntimeMetrics(t *testing.T) {
+	prevInstance := metrics.DefaultLabels()["abfs_instance"]
+	t.Cleanup(func() { metrics.SetInstanceName(prevInstance) })
+	c, _ := newTestCliExec(CmdSpec{Name: "mount"},
+		&instance.Config{MetricsProvider: otelmetrics.ProviderName, RecordClientMetrics: true}, nil)
+	cfg := c.telemetryConfig()
+	require.True(t, cfg.Metrics, "metrics on")
+	require.False(t, cfg.RuntimeMetrics, "a short command reports no runtime metrics")
 }
 
 func TestTelemetryAttributes(t *testing.T) {

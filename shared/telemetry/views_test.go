@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -43,6 +44,17 @@ var knownInstruments = []sdkmetric.Instrument{
 	{Name: "http.server.request.duration", Kind: sdkmetric.InstrumentKindHistogram, Scope: instrumentation.Scope{Name: otelhttp.ScopeName}},
 	{Name: "abfs_mount_time_seconds", Kind: sdkmetric.InstrumentKindHistogram, Scope: instrumentation.Scope{Name: "github.com/google/abfs/shared/metrics/otelmetrics"}},
 	{Name: "abfs_build_cache_hits_total", Kind: sdkmetric.InstrumentKindCounter, Scope: instrumentation.Scope{Name: "github.com/google/abfs/shared/metrics/otelmetrics"}},
+	// The Go runtime metrics, with the opt-in ones.
+	{Name: "go.memory.used", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.memory.limit", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.memory.allocated", Kind: sdkmetric.InstrumentKindObservableCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.memory.allocations", Kind: sdkmetric.InstrumentKindObservableCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.memory.gc.goal", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.memory.gc.cycles", Kind: sdkmetric.InstrumentKindObservableCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.goroutine.count", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.processor.limit", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.config.gogc", Kind: sdkmetric.InstrumentKindObservableUpDownCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
+	{Name: "go.cpu.time", Kind: sdkmetric.InstrumentKindObservableCounter, Scope: instrumentation.Scope{Name: runtime.ScopeName}},
 }
 
 // In the default view matching mode every matching view adds a stream, so a

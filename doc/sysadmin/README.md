@@ -313,6 +313,8 @@ abfs --kv metrics-provider=otel --kv record-client-metrics=true config -w
 
 An unknown name, a name listed twice or an unknown OTLP protocol turns metrics off with a warning. `OTEL_SDK_DISABLED=true` turns them off as well. `OTEL_METRIC_EXPORT_INTERVAL` sets the export interval in milliseconds (60000 by default).
 
+The daemons also report the Go runtime metrics of the OpenTelemetry semantic conventions; other commands do not. They are `go.memory.used` (with the attribute `go.memory.type`), `go.memory.limit` (only when a limit such as `GOMEMLIMIT` is set), `go.memory.allocated`, `go.memory.allocations`, `go.memory.gc.goal`, `go.goroutine.count`, `go.processor.limit` and `go.config.gogc`, read from the runtime at most every 15 seconds. The Prometheus exporter names them `go_memory_used_bytes`, `go_memory_limit_bytes`, `go_memory_allocated_bytes_total`, `go_memory_allocations_total`, `go_memory_gc_goal_bytes`, `go_goroutine_count`, `go_processor_limit` and `go_config_gogc_percent`. `OTEL_GO_X_RUNTIME_METRICS_OPTIN`, an experimental variable of the OpenTelemetry runtime instrumentation, can add `go.cpu.time` and `go.memory.gc.cycles` (Prometheus `go_cpu_time_seconds_total` and `go_memory_gc_cycles_total`), as in `OTEL_GO_X_RUNTIME_METRICS_OPTIN=go.cpu.time,go.memory.gc.cycles`.
+
 Each process describes itself with these resource attributes:
 
 * `service.name`: `abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, or `abfs` for the other commands.
