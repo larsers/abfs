@@ -794,7 +794,7 @@ One Bigtable write per object and map row used, per server and touch period, bat
 
 ### Metrics
 
-Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots when they are exported with OTLP. Cloud Monitoring stores them as they arrive, for example `prometheus.googleapis.com/abfs.gcp.gc.rescues/counter` through the Ops Agent OTLP receiver, so a PromQL query names them with `__name__`: `sum by (call, type) ({__name__="abfs.gcp.gc.rescues"})`. On a Prometheus `/metrics` endpoint the dots become underscores and the names end in `_total`, for example `abfs_gcp_gc_rescues_total`.
+Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots when they are exported with OTLP. Cloud Monitoring stores them as they arrive, for example `prometheus.googleapis.com/abfs.gcp.gc.rescues/counter` through the Ops Agent OTLP receiver, so a PromQL query names them with `__name__`: `sum by (call, type) ({__name__="abfs.gcp.gc.rescues"})`. On a Prometheus `/metrics` endpoint the dots become underscores and the counter names end in `_total`, for example `abfs_gcp_gc_rescues_total`. The histogram keeps its name, `abfs_gcp_gc_answer_seconds`, with the series `abfs_gcp_gc_answer_seconds_bucket`, `abfs_gcp_gc_answer_seconds_sum` and `abfs_gcp_gc_answer_seconds_count`.
 
 | Metric | Labels | Counts |
 | --- | --- | --- |
@@ -807,7 +807,7 @@ Metrics, as OpenTelemetry counters and one histogram. Their names keep the dots 
 | `abfs.gcp.gc.heartbeat_failures` | | Failed heartbeat writes |
 | `abfs.gcp.gc.answer_seconds` | `call` | Histogram of the seconds from the start of a call that can answer that objects are present to its answer, by call: `headers`, `put_object`, `get_object`, `map_results`; a call of 2 minutes or more fails |
 
-`gc run` sets three gauges once, at the end of its cycle, through the metrics provider of the command (`--kv metrics-provider=<name>`; none by default). Their names have no dots and no unit, so OTLP and a Prometheus endpoint export them under the same name, for example `prometheus.googleapis.com/abfs_gc_cycle_keys/gauge`. Each run is a new series.
+`gc run` sets three gauges once, at the end of its cycle, through the metrics provider of the command. In builds that include the `otel` metrics provider it exports them only with both `--kv metrics-provider=otel` and `--kv record-client-metrics=true`; with `metrics-provider` alone the provider records nothing, and no provider is set by default. Their names have no dots and no unit, so OTLP and a Prometheus endpoint export them under the same name, for example `prometheus.googleapis.com/abfs_gc_cycle_keys/gauge`. Each run is a new series.
 
 | Metric | Labels | Value |
 | --- | --- | --- |
