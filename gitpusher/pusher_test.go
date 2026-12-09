@@ -904,3 +904,40 @@ func TestPresentHashes_ShortReply(t *testing.T) {
 	})
 	require.Error(t, err)
 }
+
+type failingRefsStore struct {
+	fakeCASStore
+	err error
+}
+
+func (f *failingRefsStore) GetRefs(server, project string, refs []string) ([]entities.Hash, error) {
+	return nil, f.err
+}
+
+func TestPush_InitStatusReadFails(t *testing.T) {
+	tempDir := t.TempDir()
+	errUnreachable := errors.New("server unreachable")
+
+	mockRemote := new(MockRemoteProvider)
+
+	p := &pusher{
+		dirPath:        filepath.Join(tempDir, "repo.git"),
+		pushedRefsFile: filepath.Join(tempDir, "pushed-refs"),
+		abfsClient:     mockRemote,
+		store: &failingRefsStore{
+			fakeCASStore: fakeCASStore{objects: make(map[entities.Hash][]byte)},
+			err:          errUnreachable,
+		},
+		config:    &ProjectConfig{Server: "example.com", Project: "repo"},
+		state:     PushStateCreated,
+		telemetry: newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider()),
+	}
+
+	err := p.Push(context.Background())
+	require.ErrorIs(t, err, errUnreachable)
+	require.ErrorIs(t, p.lastErr, errUnreachable)
+	require.Nil(t, p.lastStatus)
+	require.Equal(t, PushStateCreated, p.state)
+	mockRemote.AssertNotCalled(t, "PutObject", mock.Anything, mock.Anything, mock.Anything)
+	mockRemote.AssertNotCalled(t, "PutRefs", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
