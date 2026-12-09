@@ -25,12 +25,29 @@ import (
 	"google.golang.org/grpc/stats"
 
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
+	"github.com/google/abfs/shared/telemetry/keys"
+	"github.com/google/abfs/shared/version"
 )
 
-const tracerName = "github.com/google/abfs/gitpusher"
+const scopeName = "github.com/google/abfs/gitpusher"
 
-// skippedMethods are the per-object calls of a push. A push makes one per
-// object, so they get no span and the push trace keeps one span per state.
+type pusherTelemetry struct {
+	tracer trace.Tracer
+}
+
+func newPusherTelemetry(tp trace.TracerProvider) *pusherTelemetry {
+	return &pusherTelemetry{tracer: tp.Tracer(scopeName, trace.WithInstrumentationVersion(version.Version()))}
+}
+
+// The default sampler always traces a push with first set.
+func (t *pusherTelemetry) startPush(ctx context.Context, project string, first bool) (context.Context, trace.Span) {
+	return t.tracer.Start(ctx, "push", trace.WithAttributes(
+		keys.PushFirst.Bool(first),
+		attribute.String("abfs.project", project),
+	))
+}
+
+// skippedMethods are the per-object calls of a push, which get no span.
 var skippedMethods = map[string]bool{
 	"/" + pb.ABFS_ServiceDesc.ServiceName + "/PutObject":    true,
 	"/" + pb.ABFS_ServiceDesc.ServiceName + "/GetObject":    true,
@@ -40,10 +57,8 @@ var skippedMethods = map[string]bool{
 
 type skippedKey struct{}
 
-// skipHandler hides the skipped methods from the inner trace handler. A filter
-// on the inner handler is not enough: its TagRPC still sends the trace header,
-// so the server would record a span per object. HandleRPC must skip them too,
-// or the inner handler ends the span it finds in the context, the push span.
+// skipHandler is needed as an otelgrpc filter still sends the trace header, and
+// the inner HandleRPC of a skipped call would end the push span in its context.
 type skipHandler struct {
 	inner stats.Handler
 }
@@ -54,7 +69,6 @@ func newSkipHandler(inner stats.Handler) *skipHandler {
 	return &skipHandler{inner: inner}
 }
 
-// TagRPC implements stats.Handler.
 func (h *skipHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
 	if skippedMethods[info.FullMethodName] {
 		return context.WithValue(ctx, skippedKey{}, true)
@@ -62,7 +76,6 @@ func (h *skipHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) contex
 	return h.inner.TagRPC(ctx, info)
 }
 
-// HandleRPC implements stats.Handler.
 func (h *skipHandler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	if ctx.Value(skippedKey{}) != nil {
 		return
@@ -70,18 +83,22 @@ func (h *skipHandler) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	h.inner.HandleRPC(ctx, s)
 }
 
-// TagConn implements stats.Handler.
 func (h *skipHandler) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
 	return h.inner.TagConn(ctx, info)
 }
 
-// HandleConn implements stats.Handler.
 func (h *skipHandler) HandleConn(ctx context.Context, s stats.ConnStats) {
 	h.inner.HandleConn(ctx, s)
 }
 
-// setState moves the push to st. When the push span in ctx is recording, it
-// ends the span of the previous state and starts one named after st.
+func (g *GitPusher) statsHandler() stats.Handler {
+	if g.clientHandler == nil {
+		return nil
+	}
+	return newSkipHandler(g.clientHandler)
+}
+
+// setState starts a state span only when the push span in ctx records.
 func (s *pusher) setState(ctx context.Context, st PushState) {
 	s.statMu.Lock()
 	s.state = st
@@ -94,14 +111,13 @@ func (s *pusher) setState(ctx context.Context, st PushState) {
 	if !push.IsRecording() {
 		return
 	}
-	_, s.phaseSpan = push.TracerProvider().Tracer(tracerName).Start(ctx, st.String())
+	_, s.phaseSpan = s.telemetry.tracer.Start(ctx, st.String())
 	if s.remoteStats != nil {
 		s.phaseWait, s.phaseSent = s.remoteStats()
 	}
 }
 
-// endStateSpan ends the span of the current state, if any. The remote wait
-// and bytes come from counters shared by all pushes of the process.
+// The remote wait and bytes count all pushes of the process.
 func (s *pusher) endStateSpan(err error) {
 	if s.phaseSpan == nil {
 		return
@@ -117,19 +133,17 @@ func (s *pusher) endStateSpan(err error) {
 	s.phaseSpan = nil
 }
 
-// setStateAttributes adds attributes to the span of the current state.
 func (s *pusher) setStateAttributes(kv ...attribute.KeyValue) {
 	if s.phaseSpan != nil {
 		s.phaseSpan.SetAttributes(kv...)
 	}
 }
 
-// inSpan runs fn in a child span of the current state span.
 func (s *pusher) inSpan(ctx context.Context, name string, fn func(ctx context.Context) error) error {
 	if s.phaseSpan == nil {
 		return fn(ctx)
 	}
-	ctx, span := s.phaseSpan.TracerProvider().Tracer(tracerName).Start(trace.ContextWithSpan(ctx, s.phaseSpan), name)
+	ctx, span := s.telemetry.tracer.Start(trace.ContextWithSpan(ctx, s.phaseSpan), name)
 	err := fn(ctx)
 	endSpan(span, err)
 	return err

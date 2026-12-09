@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package otelmetrics
+package telemetry
 
 import (
 	"bytes"
@@ -26,8 +26,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -79,6 +81,8 @@ type exportRecord struct {
 type fakeExporter struct {
 	clock *fakeClock
 	delta bool
+	// onExport, if set, runs at the start of every export.
+	onExport func(ctx context.Context)
 
 	mu      sync.Mutex
 	phase   string
@@ -116,6 +120,9 @@ func (e *fakeExporter) Aggregation(k sdkmetric.InstrumentKind) sdkmetric.Aggrega
 }
 
 func (e *fakeExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	if e.onExport != nil {
+		e.onExport(ctx)
+	}
 	points := 0
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
@@ -132,23 +139,24 @@ func (e *fakeExporter) ForceFlush(context.Context) error { return nil }
 
 func (e *fakeExporter) Shutdown(context.Context) error { return nil }
 
-// newSpacedTestBackend returns a backend whose collection of five points is
+// newSpacedTestPipeline returns a pipeline whose collection of five points is
 // exported in three batches, with no periodic tick during the test. Calling
 // touch updates all five points.
-func newSpacedTestBackend(clock *fakeClock, delta bool) (b *backend, exporter *fakeExporter, touch func()) {
+func newSpacedTestPipeline(t *testing.T, clock *fakeClock, delta bool) (p *meterPipeline, exporter *fakeExporter, touch func()) {
 	exporter = &fakeExporter{clock: clock, delta: delta}
 	spaced := newSpacedExporter(exporter)
 	spaced.now = clock.now
 	spaced.after = clock.after
 	reader := sdkmetric.NewPeriodicReader(spaced, sdkmetric.WithMaxExportBatchSize(2), sdkmetric.WithInterval(time.Hour))
-	b = newBackend(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), spaced)
-	c := b.NewCounter("requests_total", "Count of requests", []string{"method"})
+	p = &meterPipeline{provider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), readers: &readers{spaced: spaced}}
+	c, err := p.provider.Meter("test").Float64Counter("requests")
+	require.NoError(t, err, "error creating counter")
 	touch = func() {
 		for _, method := range []string{"a", "b", "c", "d", "e"} {
-			c.Inc(method)
+			c.Add(context.Background(), 1, metric.WithAttributes(attribute.String("method", method)))
 		}
 	}
-	return b, exporter, touch
+	return p, exporter, touch
 }
 
 // captureLog returns the log output written during the test.
@@ -167,16 +175,7 @@ func batchSizes(records []exportRecord) []int {
 	return sizes
 }
 
-func TestBackend_PushLeavesExportToReader(t *testing.T) {
-	clock := &fakeClock{t: time.Now()}
-	b, exporter, touch := newSpacedTestBackend(clock, false)
-	touch()
-	exporter.set("push", nil)
-	require.NoError(t, b.Push(context.Background()), "error from Push")
-	require.Empty(t, exporter.batches("push"), "Push must not export besides the periodic reader")
-}
-
-func TestBackend_CloseSpacesFinalExport(t *testing.T) {
+func TestMeterPipeline_ShutdownSpacesFinalExport(t *testing.T) {
 	errUnavailable := errors.New("unavailable")
 	tests := []struct {
 		name string
@@ -230,8 +229,9 @@ func TestBackend_CloseSpacesFinalExport(t *testing.T) {
 			tickAfter: 4 * time.Second,
 			delta:     true,
 			deadline:  15 * time.Second,
-			wantWaits: []time.Duration{4900 * time.Millisecond},
+			wantWaits: []time.Duration{4900 * time.Millisecond, 4100 * time.Millisecond},
 			wantTick:  []int{2, 2, 1},
+			wantFinal: true,
 		},
 		{
 			name:      "DeltaTickDuringWaitDeadlineTooShort",
@@ -246,12 +246,12 @@ func TestBackend_CloseSpacesFinalExport(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			clock := &fakeClock{t: time.Now()}
-			b, exporter, touch := newSpacedTestBackend(clock, tt.delta)
+			p, exporter, touch := newSpacedTestPipeline(t, clock, tt.delta)
 
 			if tt.periodic {
 				touch()
 				exporter.set("periodic", tt.periodicErr)
-				err := b.provider.ForceFlush(context.Background())
+				err := p.provider.ForceFlush(context.Background())
 				if tt.periodicErr != nil {
 					require.ErrorIs(t, err, tt.periodicErr)
 				} else {
@@ -265,7 +265,7 @@ func TestBackend_CloseSpacesFinalExport(t *testing.T) {
 					clock.advance(tt.tickAfter)
 					touch()
 					exporter.set("tick", nil)
-					require.NoError(t, b.provider.ForceFlush(context.Background()), "error from the tick")
+					require.NoError(t, p.provider.ForceFlush(context.Background()), "error from the tick")
 					touch()
 					exporter.set("final", nil)
 					clock.advance(d - tt.tickAfter)
@@ -277,10 +277,10 @@ func TestBackend_CloseSpacesFinalExport(t *testing.T) {
 			ctx, cancel := context.WithDeadline(context.Background(), clock.now().Add(tt.deadline))
 			defer cancel()
 			logs := captureLog(t)
-			err := b.Close(ctx)
+			err := p.shutdown(ctx)
 
 			final := exporter.batches("final")
-			require.NoError(t, err, "error from Close")
+			require.NoError(t, err, "error from shutdown")
 			if tt.wantFinal {
 				require.Equal(t, []int{2, 2, 1}, batchSizes(final), "final batches")
 				if last := append(exporter.batches("periodic"), exporter.batches("tick")...); len(last) > 0 {
@@ -290,7 +290,7 @@ func TestBackend_CloseSpacesFinalExport(t *testing.T) {
 			} else {
 				require.Empty(t, final, "final batches sent too soon")
 			}
-			require.Equal(t, !tt.wantFinal, b.spaced.skipped.Load(), "final export skipped")
+			require.Equal(t, !tt.wantFinal, p.readers.spaced.skipped.Load(), "final export skipped")
 			require.Equal(t, !tt.wantFinal, strings.Contains(logs.String(), "it would have come less than 5s after the previous one"), "warning in %q", logs)
 			require.Equal(t, tt.wantTick, batchSizes(exporter.batches("tick")), "tick batches")
 			require.Equal(t, tt.wantWaits, clock.waits, "waits")
@@ -325,7 +325,7 @@ func (e *blockingExporter) Export(ctx context.Context, rm *metricdata.ResourceMe
 	return e.fakeExporter.Export(ctx, rm)
 }
 
-func TestSpacedExporter_CloseWaitsForExportInFlight(t *testing.T) {
+func TestSpacedExporter_FinalExportWaitsForExportInFlight(t *testing.T) {
 	clock := &fakeClock{t: time.Now()}
 	exporter := newBlockingExporter(clock)
 	spaced := newSpacedExporter(exporter)
@@ -341,7 +341,7 @@ func TestSpacedExporter_CloseWaitsForExportInFlight(t *testing.T) {
 	defer cancel()
 	ctx = spaced.waitForFinalExport(ctx)
 
-	require.Len(t, exporter.batches("periodic"), 1, "Close did not wait for the export in flight")
+	require.Len(t, exporter.batches("periodic"), 1, "the final export did not wait for the export in flight")
 	require.NoError(t, <-done, "error from the periodic export")
 	require.Equal(t, []time.Duration{minPointSpacing}, clock.waits, "waits")
 	exporter.set("final", nil)
@@ -350,27 +350,29 @@ func TestSpacedExporter_CloseWaitsForExportInFlight(t *testing.T) {
 	require.False(t, spaced.skipped.Load(), "final export skipped")
 }
 
-func TestBackend_CloseExportInFlightOutlastsDeadline(t *testing.T) {
+func TestMeterPipeline_ExportInFlightOutlastsDeadline(t *testing.T) {
 	clock := &fakeClock{t: time.Now()}
 	exporter := newBlockingExporter(clock)
 	spaced := newSpacedExporter(exporter)
 	spaced.now = clock.now
 	spaced.after = clock.after
 	reader := sdkmetric.NewPeriodicReader(spaced, sdkmetric.WithInterval(time.Hour))
-	b := newBackend(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), spaced)
-	b.NewCounter("requests_total", "Count of requests", []string{"method"}).Inc("a")
+	p := &meterPipeline{provider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), readers: &readers{spaced: spaced}}
+	c, err := p.provider.Meter("test").Float64Counter("requests")
+	require.NoError(t, err, "error creating counter")
+	c.Add(context.Background(), 1)
 
 	// The export never returns by itself, as one retrying for its whole timeout.
 	exporter.set("periodic", nil)
 	pushed := make(chan error, 1)
-	go func() { pushed <- b.provider.ForceFlush(context.Background()) }()
+	go func() { pushed <- p.provider.ForceFlush(context.Background()) }()
 	<-exporter.entered
 
 	exporter.set("final", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	// The reader does not collect with an expired ctx, so Close reports it.
-	require.ErrorIs(t, b.Close(ctx), context.DeadlineExceeded)
+	// The reader does not collect with an expired ctx, so shutdown reports it.
+	require.ErrorIs(t, p.shutdown(ctx), context.DeadlineExceeded)
 
 	require.Error(t, <-pushed, "the export in flight was not aborted")
 	require.Empty(t, exporter.batches("final"), "final batches sent with unknown spacing")
@@ -405,32 +407,20 @@ func TestSpacedExporter_UnknownSpacing(t *testing.T) {
 	require.Contains(t, logs.String(), "an export in flight outlasted the shutdown deadline, skipped the final export")
 }
 
-func TestNewOTLPReader(t *testing.T) {
+func TestNewOTLPExporter(t *testing.T) {
 	tests := []struct {
-		name         string
-		metricsProto string
-		proto        string
-		want         sdkmetric.Exporter
-		wantErr      bool
+		proto string
+		want  sdkmetric.Exporter
 	}{
-		{name: "Default", want: &otlpmetrichttp.Exporter{}},
-		{name: "GRPC", proto: "grpc", want: &otlpmetricgrpc.Exporter{}},
-		{name: "HTTP", proto: "http/protobuf", want: &otlpmetrichttp.Exporter{}},
-		{name: "MetricsProtocolWins", metricsProto: "grpc", proto: "http/protobuf", want: &otlpmetricgrpc.Exporter{}},
-		{name: "Invalid", proto: "http/json", wantErr: true},
+		{proto: "grpc", want: &otlpmetricgrpc.Exporter{}},
+		{proto: "http/protobuf", want: &otlpmetrichttp.Exporter{}},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", tt.metricsProto)
-			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", tt.proto)
-			reader, spaced, err := newOTLPReader(context.Background())
-			if tt.wantErr {
-				require.ErrorContains(t, err, "invalid OTLP protocol")
-				return
-			}
-			require.NoError(t, err, "error from newOTLPReader")
-			require.IsType(t, tt.want, spaced.Exporter)
-			require.NoError(t, reader.Shutdown(context.Background()), "error shutting down the reader")
+		t.Run(tt.proto, func(t *testing.T) {
+			exporter, err := newOTLPExporter(context.Background(), tt.proto)
+			require.NoError(t, err, "error from newOTLPExporter")
+			require.IsType(t, tt.want, exporter)
+			require.NoError(t, exporter.Shutdown(context.Background()), "error shutting down the exporter")
 		})
 	}
 }

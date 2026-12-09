@@ -25,6 +25,7 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/remote/grpc/server"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
@@ -335,6 +337,28 @@ func TestServerCmd_ServeRejectsHealthProbeFlags(t *testing.T) {
 			lis, err = net.Listen("tcp", ":"+port)
 			require.NoError(err, "the port is still bound")
 			require.NoError(lis.Close())
+		})
+	}
+}
+
+func TestSubcommands_GetServerHandler(t *testing.T) {
+	h := otelgrpc.NewServerHandler()
+	for _, sub := range NewCmd(&root.RootCmd{}).subcommands() {
+		t.Run(sub.Spec().Name, func(t *testing.T) {
+			require := require.New(t)
+			require.NoError(cmd.SetEmbedded(sub, func() (*cmd.TelemetryProvider, error) {
+				return &cmd.TelemetryProvider{ServerHandler: h}, nil
+			}))
+			switch s := sub.(type) {
+			case *inMemoryCmd:
+				require.Equal(h, s.ServerHandler)
+			case *fileBasedCmd:
+				require.Equal(h, s.ServerHandler)
+			case *gcpCmd:
+				require.Equal(h, s.ServerHandler)
+			default:
+				t.Fatalf("unexpected subcommand %T", sub)
+			}
 		})
 	}
 }

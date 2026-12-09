@@ -29,6 +29,7 @@ import (
 	version "github.com/hashicorp/go-version"
 	"github.com/spf13/pflag"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/stats"
 
 	"github.com/google/abfs/daemon"
 	cachemanclient "github.com/google/abfs/shared/cacheman/client"
@@ -37,7 +38,6 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
-	"github.com/google/abfs/shared/telemetry"
 	abfsversion "github.com/google/abfs/shared/version"
 
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
@@ -102,6 +102,7 @@ func ParseCheckName(raw string) (CheckName, error) {
 type doctorCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	verbose bool
 	skip    []string
 }
@@ -201,6 +202,8 @@ type Doctor struct {
 	Verbose    bool
 	SkipChecks []CheckName
 	TailLogFn  func() string
+
+	ClientHandler stats.Handler
 }
 
 func NewDoctor(inst *instance.Instance) *Doctor {
@@ -606,7 +609,7 @@ func (d *Doctor) healthCheckServer() error {
 	client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
 		Servers:      servers,
 		AuthInfo:     d.Instance.Config.GetAuthInfo(),
-		StatsHandler: telemetry.ClientHandler(),
+		StatsHandler: d.ClientHandler,
 	})
 	if err != nil {
 		return err
@@ -706,6 +709,7 @@ func (d *Doctor) Check() error {
 func (c *doctorCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	doctor := NewDoctor(c.Instance)
 	doctor.Verbose = c.verbose
+	doctor.ClientHandler = c.ClientHandler
 
 	for _, rawSkip := range c.skip {
 		checkName, err := ParseCheckName(rawSkip)

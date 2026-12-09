@@ -29,12 +29,14 @@ import (
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/instance"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 const defaultDrainTimeout = 8 * time.Second
 
 type runCmd struct {
 	*cachemanCmd
+	*cmd.TelemetryProvider
 	debug        bool
 	port         int
 	drainTimeout time.Duration
@@ -52,6 +54,7 @@ func (c *runCmd) Spec() cmd.CmdSpec {
 		Usage:  "",
 		Desc:   `Run the cacheman daemon and optionally with the necessary SSH tunnel.`,
 		Daemon: true,
+		Role:   telemetry.RoleCacheman,
 	}
 }
 
@@ -79,7 +82,7 @@ func (c *runCmd) run(ctx context.Context) error {
 	newServer := c.newServer
 	if newServer == nil {
 		newServer = func(inst *instance.Instance, newARES server.NewARESFunc) (cachemanServer, error) {
-			return server.New(inst, newARES)
+			return server.New(inst, newARES, server.ClientHandlerOpt(c.ClientHandler))
 		}
 	}
 	s, err := newServer(c.Instance, c.newARES)

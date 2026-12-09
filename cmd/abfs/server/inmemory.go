@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type inMemoryCmd struct {
@@ -35,6 +36,8 @@ func (c *inMemoryCmd) Spec() cmd.CmdSpec {
 		Usage:   "[-c]",
 		Aliases: []string{},
 		Desc:    `Run an in-memory ABFS server.`,
+		Daemon:  true,
+		Role:    telemetry.RoleServer,
 	}
 }
 

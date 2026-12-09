@@ -20,14 +20,17 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/pflag"
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 
 	"github.com/google/abfs/cmd/abfs/server"
+	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/metrics/otelmetrics"
@@ -43,8 +46,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	cmd := server.NewStandaloneGCPServerCmd(root.NewRootCommand())
-	cmd.RegisterFlags(fl)
+	serverCmd := server.NewStandaloneGCPServerCmd(root.NewRootCommand())
+	serverCmd.RegisterFlags(fl)
 
 	if err := fl.Parse(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to parse flags: %v\n", err)
@@ -53,48 +56,68 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	flush := startTelemetry(ctx)
-	err := cmd.Run(ctx)
-	flush()
+	tel := startTelemetry(ctx)
+	serverCmd.SetTelemetryProvider(&cmd.TelemetryProvider{
+		TracerProvider: tel.TracerProvider,
+		ServerHandler:  tel.ServerHandler,
+	})
+	err := serverCmd.Run(ctx)
+	// Up to 5 s of spacing from the last export, plus the export itself.
+	flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := tel.Shutdown(flushCtx); err != nil {
+		log.Printf("Failed to flush telemetry on exit: %v", err)
+	}
+	cancel()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server failed: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-// startTelemetry turns on what the OTEL_* variables ask for: metrics when
-// OTEL_METRICS_EXPORTER names an exporter other than none, traces when
-// OTEL_TRACES_EXPORTER does. This binary reads no instance config, so the
-// variables take the place of metrics-provider. It returns the function that
-// flushes both at exit.
-func startTelemetry(ctx context.Context) func() {
-	var provider metrics.Provider
-	if v := strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER")); v != "" && v != "none" {
-		provider = metrics.NewProvider(otelmetrics.ProviderName, true)
-		metrics.SetProvider(provider)
+// startTelemetry turns on metrics when OTEL_METRICS_EXPORTER names an exporter
+// other than none, and traces when OTEL_TRACES_EXPORTER does. This binary reads
+// no instance config, so the variable takes the place of metrics-provider. A
+// signal that fails to start stays off.
+func startTelemetry(ctx context.Context) *telemetry.Telemetry {
+	v := strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER"))
+	metricsOn := v != "" && v != "none"
+	tel, err := telemetry.Setup(ctx, telemetry.Config{
+		Role:       telemetry.RoleServer,
+		Daemon:     true,
+		Metrics:    metricsOn,
+		Attributes: telemetryAttributes(metrics.DefaultLabels()),
+	})
+	errs := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = joined.Unwrap()
 	}
-	stopTracing, err := telemetry.StartTracing(ctx)
-	if err != nil {
-		log.Printf("Warning: traces: %v, continuing without traces", err)
-		stopTracing = nil
-	}
-	return func() {
-		// Up to 5 s of spacing from the last export, plus the export itself.
-		flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		var wg sync.WaitGroup
-		if stopTracing != nil {
-			wg.Go(func() {
-				if err := stopTracing(flushCtx); err != nil {
-					log.Printf("Failed to flush traces on exit: %v", err)
-				}
-			})
+	for _, err := range errs {
+		if err != nil {
+			log.Printf("Warning: %v, continuing without that signal", err)
 		}
-		if provider != nil {
-			if err := provider.Close(flushCtx); err != nil {
-				log.Printf("Failed to flush metrics on exit: %v", err)
-			}
-		}
-		wg.Wait()
 	}
+	if metricsOn {
+		// The facade records into the meter provider that Setup set as global.
+		metrics.SetProvider(metrics.NewProvider(otelmetrics.ProviderName, true))
+	}
+	return tel
+}
+
+// telemetryAttributes leaves out the run id, since in the resource it would
+// start new series on every run.
+func telemetryAttributes(labels map[string]string) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	for k, v := range labels {
+		switch k {
+		case "runID":
+		case "hostname":
+			attrs = append(attrs, semconv.HostName(v))
+		case "version":
+			attrs = append(attrs, semconv.ServiceVersion(v))
+		default:
+			attrs = append(attrs, attribute.String("abfs."+strings.TrimPrefix(k, "abfs_"), v))
+		}
+	}
+	slices.SortFunc(attrs, func(a, b attribute.KeyValue) int { return strings.Compare(string(a.Key), string(b.Key)) })
+	return attrs
 }

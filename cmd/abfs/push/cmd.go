@@ -37,7 +37,6 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
-	"github.com/google/abfs/shared/telemetry"
 )
 
 type handleFn func(obj *shellgit.ObjectTypeName) error
@@ -46,6 +45,7 @@ type pushCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
 	*cmd.StoreProvider
+	*cmd.TelemetryProvider
 	listFile        string
 	repoPath        string
 	skipNegotiation bool
@@ -182,7 +182,7 @@ func (c *pushCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 			Servers:           servers,
 			AuthInfo:          c.Config.GetAuthInfo(),
 			ServerWaitTimeout: c.Config.EffectiveServerWaitTimeout(),
-			StatsHandler:      telemetry.ClientHandler(),
+			StatsHandler:      c.ClientHandler,
 		})
 		if err != nil {
 			log.Fatalf("Error: unable to start abfsclient: %v", err)

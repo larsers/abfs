@@ -16,28 +16,26 @@ package otelmetrics
 
 import (
 	"context"
-	"net"
+	"slices"
+	"strconv"
 	"testing"
-	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	promexporter "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	"go.opentelemetry.io/otel/sdk/resource"
-	"google.golang.org/grpc/stats"
 
-	"github.com/google/abfs/shared/telemetry"
+	"github.com/google/abfs/shared/metrics"
 )
 
 func newTestBackend(t *testing.T) (*backend, *sdkmetric.ManualReader) {
 	reader := sdkmetric.NewManualReader()
-	b := newBackend(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), nil)
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(context.Background()), "error closing backend")
-	})
-	return b, reader
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	return newBackend(provider), reader
 }
 
 func collect(t *testing.T, reader *sdkmetric.ManualReader, name string) metricdata.Aggregation {
@@ -140,69 +138,110 @@ func TestBackend_MissingLabelValues(t *testing.T) {
 	require.Equal(t, attrs("method", "Headers", "result", ""), sum.DataPoints[0].Attributes)
 }
 
-func TestNewProvider_SetsMeterProvider(t *testing.T) {
+func TestLabelSets_Cap(t *testing.T) {
 	require := require.New(t)
-	t.Setenv("OTEL_METRICS_EXPORTER", "none")
-	t.Cleanup(func() { telemetry.SetMeterProvider(nil) })
-
-	newProvider(false)
-	require.Nil(telemetry.MeterProvider(), "a disabled provider sets no meter provider")
-
-	p := newProvider(true)
-	t.Cleanup(func() { require.NoError(p.Close(context.Background())) })
-	require.NotNil(telemetry.MeterProvider())
-}
-
-func TestNewMeterProvider_RPCDurationBuckets(t *testing.T) {
-	require := require.New(t)
-	reader := sdkmetric.NewManualReader()
-	telemetry.SetMeterProvider(newMeterProvider(resource.Empty(), []sdkmetric.Reader{reader}))
-	t.Cleanup(func() { telemetry.SetMeterProvider(nil) })
-
-	h := telemetry.ServerHandler()
-	start := time.Now()
-	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/abfs.ABFS/Headers"})
-	h.HandleRPC(ctx, &stats.Begin{BeginTime: start})
-	h.HandleRPC(ctx, &stats.End{BeginTime: start, EndTime: start.Add(200 * time.Microsecond)})
-
-	points := collect(t, reader, "rpc.server.call.duration").(metricdata.Histogram[float64]).DataPoints
-	require.Len(points, 1)
-	require.Equal(rpcDurationBuckets, points[0].Bounds)
-	require.Equal(uint64(1), points[0].BucketCounts[2], "a 200 us call lands in the bucket up to 250 us")
-}
-
-// recordClientCalls records one client call per port through otelgrpc, as a
-// client library does that dials a new connection per backend address and port.
-func recordClientCalls(provider *sdkmetric.MeterProvider, ports ...int) {
-	h := otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(provider))
-	for _, port := range ports {
-		start := time.Now()
-		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/storage.v2.Storage/ReadObject"})
-		h.HandleRPC(ctx, &stats.Begin{Client: true, BeginTime: start})
-		h.HandleRPC(ctx, &stats.OutHeader{Client: true, RemoteAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: port}})
-		h.HandleRPC(ctx, &stats.End{Client: true, BeginTime: start, EndTime: start.Add(time.Millisecond)})
+	l := &labelSets{labels: []string{"id"}}
+	for i := range CardinalityLimit + 10 {
+		require.Equal(attrs("id", strconv.Itoa(i)), l.get([]string{strconv.Itoa(i)}))
 	}
+	stored := 0
+	l.sets.Range(func(any, any) bool { stored++; return true })
+	require.Equal(CardinalityLimit, stored, "cached label sets")
+	require.Equal(attrs("id", "5"), l.get([]string{"5"}), "a cached set")
 }
 
-func TestNewMeterProvider_RPCClientDropsServerAddress(t *testing.T) {
+func TestBackend_GaugeOverflow(t *testing.T) {
 	require := require.New(t)
+	b, reader := newTestBackend(t)
+
+	g := b.NewGauge("in_flight", "Count of requests in progress", []string{"id"}).(*gauge)
+	for i := range CardinalityLimit + 10 {
+		g.Set(1, strconv.Itoa(i))
+	}
+	g.Add(5, strconv.Itoa(CardinalityLimit+20))
+	g.Add(2, "0")
+
+	require.Len(g.values, CardinalityLimit-1, "gauge values")
+	data := collect(t, reader, "in_flight").(metricdata.Gauge[float64])
+	got := map[attribute.Distinct]float64{}
+	for _, dp := range data.DataPoints {
+		got[dp.Attributes.Equivalent()] = dp.Value
+	}
+	require.Len(got, CardinalityLimit-1, "gauge points")
+	require.Equal(6.0, got[overflowSet.Equivalent()], "the overflow series")
+	require.Equal(3.0, got[key("id", "0")])
+}
+
+// The process owns the pipeline, so the facade's Push and Close leave it alone.
+func TestBackend_PushAndCloseLeavePipeline(t *testing.T) {
+	require := require.New(t)
+	b, reader := newTestBackend(t)
+	b.NewCounter("requests_total", "Count of requests", nil).Inc()
+
+	require.NoError(b.Push(context.Background()), "error from Push")
+	require.NoError(b.Close(context.Background()), "error from Close")
+	require.NotNil(collect(t, reader, "requests_total"), "Close shut down the pipeline")
+}
+
+func TestNewProvider_UsesGlobalMeterProvider(t *testing.T) {
+	require := require.New(t)
+	prev := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(prev) })
 	reader := sdkmetric.NewManualReader()
-	provider := newMeterProvider(resource.Empty(), []sdkmetric.Reader{reader})
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() { require.NoError(provider.Shutdown(context.Background())) })
-	plainReader := sdkmetric.NewManualReader()
-	plain := sdkmetric.NewMeterProvider(sdkmetric.WithReader(plainReader))
-	t.Cleanup(func() { require.NoError(plain.Shutdown(context.Background())) })
+	otel.SetMeterProvider(provider)
 
-	recordClientCalls(provider, 40001, 40002)
-	recordClientCalls(plain, 40001)
+	metrics.NewProvider(ProviderName, false).NewCounter("disabled_total", "Disabled", nil).Inc()
+	metrics.NewProvider(ProviderName, true).NewCounter("enabled_total", "Enabled", nil).Inc()
 
-	points := collect(t, reader, "rpc.client.call.duration").(metricdata.Histogram[float64]).DataPoints
-	require.Len(points, 1, "calls on two ports form one series")
-	require.Equal(uint64(2), points[0].Count)
-	for _, key := range []attribute.Key{"server.address", "server.port"} {
-		require.False(points[0].Attributes.HasValue(key), "%s is dropped", key)
+	var rm metricdata.ResourceMetrics
+	require.NoError(reader.Collect(context.Background(), &rm), "error collecting metrics")
+	require.Len(rm.ScopeMetrics, 1)
+	require.Equal(scopeName, rm.ScopeMetrics[0].Scope.Name)
+	require.Len(rm.ScopeMetrics[0].Metrics, 1)
+	require.Equal("enabled_total", rm.ScopeMetrics[0].Metrics[0].Name)
+}
+
+// The metrics that upstream components create through shared/metrics keep
+// their Prometheus names.
+func TestUpstreamMetrics_PrometheusNames(t *testing.T) {
+	require := require.New(t)
+	reg := prometheus.NewRegistry()
+	exporter, err := promexporter.New(promexporter.WithRegisterer(reg))
+	require.NoError(err, "error creating the Prometheus exporter")
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(exporter))
+	t.Cleanup(func() { require.NoError(provider.Shutdown(context.Background())) })
+	p := metrics.WrapBackend(newBackend(provider))
+
+	build := []string{"build_goal", "status", "android_target"}
+	for _, g := range []string{"abfs_cacheman_memory_bytes", "abfs_cacheman_local_cache_size_bytes", "abfs_cacheman_eviction_total"} {
+		p.NewGauge(g, "gauge", nil).Set(1)
 	}
-	require.True(points[0].Attributes.HasValue("rpc.method"))
-	plainPoints := collect(t, plainReader, "rpc.client.call.duration").(metricdata.Histogram[float64]).DataPoints
-	require.Equal(plainPoints[0].Bounds, points[0].Bounds, "the otelgrpc buckets stay")
+	p.NewHistogram("abfs_build_duration_seconds", "h", []float64{30, 60}, build).Observe(40, "goal", "ok", "t")
+	p.NewHistogram("abfs_build_cache_hit_ratio", "h", []float64{0.5, 1}, build).Observe(0.7, "goal", "ok", "t")
+	p.NewHistogram("abfs_build_phase_duration_seconds", "h", []float64{1, 10}, append(build, "phase")).Observe(2, "goal", "ok", "t", "ninja")
+	p.NewCounter("abfs_build_cache_hits_total", "c", build).Add(3, "goal", "ok", "t")
+	p.NewCounter("abfs_build_cache_misses_total", "c", build).Add(1, "goal", "ok", "t")
+	p.NewTimer("abfs_mount_time_seconds", "timer", []float64{2, 5}, nil).Stop()
+
+	families, err := reg.Gather()
+	require.NoError(err, "error gathering")
+	var names []string
+	for _, f := range families {
+		names = append(names, f.GetName())
+	}
+	slices.Sort(names)
+	require.Equal([]string{
+		"abfs_build_cache_hit_ratio",
+		"abfs_build_cache_hits_total",
+		"abfs_build_cache_misses_total",
+		"abfs_build_duration_seconds",
+		"abfs_build_phase_duration_seconds",
+		"abfs_cacheman_eviction_total",
+		"abfs_cacheman_local_cache_size_bytes",
+		"abfs_cacheman_memory_bytes",
+		"abfs_mount_time_seconds",
+		"target_info",
+	}, names)
 }

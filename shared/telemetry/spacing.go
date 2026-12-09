@@ -12,18 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package otelmetrics
+package telemetry
 
 import (
 	"context"
-	"fmt"
 	"log"
-	"os"
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -31,36 +27,6 @@ import (
 // Some backends reject a point written less than 5 s after the previous point
 // of the same series, also when it comes through a collector.
 const minPointSpacing = 5 * time.Second
-
-// newOTLPReader builds the reader autoexport builds for "otlp".
-func newOTLPReader(ctx context.Context) (sdkmetric.Reader, *spacedExporter, error) {
-	proto := os.Getenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
-	if proto == "" {
-		proto = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
-	}
-	var (
-		exporter sdkmetric.Exporter
-		err      error
-	)
-	switch proto {
-	case "grpc":
-		exporter, err = otlpmetricgrpc.New(ctx)
-	case "", "http/protobuf":
-		exporter, err = otlpmetrichttp.New(ctx)
-	default:
-		return nil, nil, fmt.Errorf("invalid OTLP protocol %q, should be one of grpc, http/protobuf", proto)
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create the OTLP exporter: %w", err)
-	}
-	reader, spaced := newSpacedReader(exporter)
-	return reader, spaced, nil
-}
-
-func newSpacedReader(exporter sdkmetric.Exporter) (*sdkmetric.PeriodicReader, *spacedExporter) {
-	spaced := newSpacedExporter(exporter)
-	return sdkmetric.NewPeriodicReader(spaced), spaced
-}
 
 type finalExportKey struct{}
 
@@ -73,7 +39,7 @@ type spacedExporter struct {
 	cumulative bool
 
 	// sem guards the fields below and is held for a whole export, as a channel
-	// so that Close's wait can end with ctx.
+	// so that the shutdown wait can end with ctx.
 	sem     chan struct{}
 	last    time.Time
 	closing bool
@@ -110,12 +76,11 @@ func (e *spacedExporter) unlock() {
 	<-e.sem
 }
 
-// waitForFinalExport waits until the final export is spaced from the last
-// periodic export, or until the wait would pass the deadline of ctx, and
-// returns the context to shut down with.
+// waitForFinalExport returns the context to shut down with, once the final
+// export is spaced from the last one or the wait would pass the deadline.
 func (e *spacedExporter) waitForFinalExport(ctx context.Context) context.Context {
 	final := context.WithValue(ctx, finalExportKey{}, true)
-	for rechecked := false; ; rechecked = true {
+	for waits := 0; ; waits++ {
 		if !e.lock(ctx) {
 			e.unknown.Store(true)
 			return final
@@ -128,9 +93,9 @@ func (e *spacedExporter) waitForFinalExport(ctx context.Context) context.Context
 		if noExport || wait <= 0 {
 			return final
 		}
-		// Only a delta tick moves the reference during the wait; chasing ticks
-		// at a 5 s interval would last until the deadline.
-		if rechecked {
+		// Only a delta tick moves the reference during a wait. Wait once more
+		// for it, not again: ticks at a 5 s interval would last to the deadline.
+		if waits == 2 {
 			return final
 		}
 		if deadline, ok := ctx.Deadline(); ok && deadline.Sub(e.finalAt) < wait {
@@ -164,14 +129,12 @@ func (e *spacedExporter) Export(ctx context.Context, rm *metricdata.ResourceMetr
 		return e.Exporter.Export(ctx, rm)
 	}
 	if e.closing && e.cumulative {
-		// With an interval of 5 s every tick would land just before the end of
-		// the wait and start it again. The final export carries the same
-		// cumulative values, so ticks during the wait are not sent.
+		// The final export carries the same cumulative values, and a tick sent
+		// now would start the wait again.
 		return nil
 	}
-	// The backend compares point times, which are set at collection, before
-	// this call. Every attempt counts, since a failed or aborted request may
-	// still have landed.
+	// Every attempt counts, since a failed or aborted request may still have
+	// landed.
 	e.last = e.now()
 	return e.Exporter.Export(ctx, rm)
 }

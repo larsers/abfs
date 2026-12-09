@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -38,6 +39,8 @@ import (
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
 	"github.com/google/abfs/shared/remote/grpc/server"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
+	"github.com/google/abfs/shared/telemetry/keys"
+	"github.com/google/abfs/shared/version"
 )
 
 func newTestTracerProvider() (*sdktrace.TracerProvider, *tracetest.SpanRecorder) {
@@ -154,10 +157,11 @@ func TestSetState_PhaseSpans(t *testing.T) {
 	var wait time.Duration
 	p := &pusher{
 		config:      &ProjectConfig{Server: "example.com", Project: "repo"},
+		telemetry:   newPusherTelemetry(tp),
 		remoteStats: func() (time.Duration, int64) { return wait, 0 },
 	}
 
-	ctx, push := tp.Tracer("test").Start(context.Background(), "push")
+	ctx, push := p.telemetry.startPush(context.Background(), "example.com/repo", true)
 	p.setState(ctx, PushStateFetch)
 	p.setState(ctx, PushStateDiff)
 	require.NoError(p.inSpan(ctx, "missing-hashes", func(context.Context) error { return nil }))
@@ -179,6 +183,9 @@ func TestSetState_PhaseSpans(t *testing.T) {
 		require.Equal(push.SpanContext().SpanID(), byName[n].Parent().SpanID(), "%s is a child of the push span", n)
 	}
 	require.Equal(byName["diff"].SpanContext().SpanID(), byName["missing-hashes"].Parent().SpanID())
+	for _, s := range ended {
+		require.Equal(instrumentation.Scope{Name: scopeName, Version: version.Version()}, s.InstrumentationScope(), "scope of %s", s.Name())
+	}
 	var waited float64
 	for _, kv := range byName["push-blobs"].Attributes() {
 		if kv.Key == "abfs.process.remote_wait_seconds" {
@@ -197,4 +204,42 @@ func TestSetState_NotRecording(t *testing.T) {
 	require.NoError(p.inSpan(ctx, "missing-hashes", func(context.Context) error { return nil }))
 	p.setState(ctx, PushStateSleep)
 	require.Equal(PushStateSleep, p.state)
+}
+
+func TestPusherTelemetry_StartPush(t *testing.T) {
+	require := require.New(t)
+	tp, rec := newTestTracerProvider()
+	tel := newPusherTelemetry(tp)
+
+	_, span := tel.startPush(context.Background(), "example.com/repo", true)
+	span.End()
+	ended := rec.Ended()
+	require.Len(ended, 1)
+	require.Equal("push", ended[0].Name())
+	require.Equal(instrumentation.Scope{Name: "github.com/google/abfs/gitpusher", Version: version.Version()}, ended[0].InstrumentationScope())
+	attrs := map[string]any{}
+	for _, kv := range ended[0].Attributes() {
+		attrs[string(kv.Key)] = kv.Value.AsInterface()
+	}
+	require.Equal(map[string]any{string(keys.PushFirst): true, "abfs.project": "example.com/repo"}, attrs)
+}
+
+func TestNewGitPusher_TracerProvider(t *testing.T) {
+	require := require.New(t)
+	injected, injectedRec := newTestTracerProvider()
+	g := NewGitPusher(&NewGitPusherArgs{TracerProvider: injected})
+	_, span := g.telemetry.startPush(context.Background(), "repo", true)
+	span.End()
+	require.Len(injectedRec.Ended(), 1, "the injected tracer provider records the push")
+	require.NotNil(NewGitPusher(&NewGitPusherArgs{}).telemetry.tracer, "the global tracer provider is the default")
+}
+
+func TestGitPusher_StatsHandler(t *testing.T) {
+	require := require.New(t)
+	require.Nil(NewGitPusher(&NewGitPusherArgs{}).statsHandler(), "no handler without a client handler")
+
+	tp, _ := newTestTracerProvider()
+	inner := otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tp))
+	h := NewGitPusher(&NewGitPusherArgs{ClientHandler: inner}).statsHandler()
+	require.Equal(newSkipHandler(inner), h, "the client handler skips the per-object calls")
 }

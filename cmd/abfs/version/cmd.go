@@ -32,13 +32,13 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
-	"github.com/google/abfs/shared/telemetry"
 	"github.com/google/abfs/shared/version"
 )
 
 type versionCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	client     bool
 	cacheman   bool
 	server     bool
@@ -173,7 +173,7 @@ func (c *versionCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 			client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
 				Servers:      servers,
 				AuthInfo:     c.Config.GetAuthInfo(),
-				StatsHandler: telemetry.ClientHandler(),
+				StatsHandler: c.ClientHandler,
 			})
 			if err != nil {
 				fail = true

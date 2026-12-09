@@ -12,55 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package otelmetrics registers an OpenTelemetry backend for shared/metrics.
-//
-// Select it with the metrics-provider config key set to "otel". Exporters are
-// configured with the standard OTEL_* environment variables, for example
-// OTEL_METRICS_EXPORTER=otlp|prometheus|console|none, or a comma-separated list
-// of them.
-//
-// The otlp exporter spaces the final export at exit at least 5 s from the
-// previous one, as some backends require, ignores Push, and does not support
-// OTEL_METRICS_PRODUCERS.
+// Package otelmetrics registers a shared/metrics provider that records on the
+// global OpenTelemetry meter provider.
 package otelmetrics
 
 import (
 	"context"
-	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	otelmetric "go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/sdk/instrumentation"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/google/abfs/shared/metrics"
-	"github.com/google/abfs/shared/telemetry"
 )
 
 const (
+	// ProviderName is the metrics-provider config value that selects this backend.
 	ProviderName = "otel"
-	meterName    = "github.com/google/abfs"
-	setupTimeout = 10 * time.Second
-	// The provider of a failed start does a final export at shutdown, which a
-	// slow endpoint must not turn into a slow start.
-	failedStartTimeout = time.Second
+	// CardinalityLimit is the most attribute sets per instrument, in the SDK
+	// that shared/telemetry sets up and in the caches here.
+	CardinalityLimit = 2000
+	scopeName        = "github.com/google/abfs/shared/metrics/otelmetrics"
 )
 
-// rpcDurationBuckets replace the otelgrpc buckets of rpc.server.call.duration,
-// so the histogram covers warm sub-millisecond calls and calls of up to 1 h.
-var rpcDurationBuckets = []float64{
-	0.00005, 0.0001, 0.00025, 0.0005, // sub-millisecond, warm Headers
-	0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
-	1, 2.5, 5, 10, 30,
-	60, 300, 900, 3600, // large objects and slow clients
-}
+// overflowSet is the set the SDK records under past CardinalityLimit.
+var overflowSet = attribute.NewSet(attribute.Bool("otel.metric.overflow", true))
 
 func init() {
 	metrics.Register(ProviderName, newProvider)
@@ -70,75 +50,25 @@ func newProvider(enabled bool) metrics.Provider {
 	if !enabled {
 		return metrics.NewNoopProvider()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), setupTimeout)
-	defer cancel()
-
-	res, err := telemetry.Resource(ctx)
-	if err != nil {
-		log.Printf("Warning: metrics: failed to build the resource, falling back to Noop: %v", err)
-		return metrics.NewNoopProvider()
-	}
-	r, err := newReaders(ctx, os.Getenv("OTEL_METRICS_EXPORTER"))
-	if err != nil {
-		log.Printf("Warning: metrics: failed to create the metric exporter, falling back to Noop: %v", err)
-		return metrics.NewNoopProvider()
-	}
-	provider := newMeterProvider(res, r.readers)
-	// Listeners start only once every reader exists, so a failure leaves none open.
-	if err := r.start(); err != nil {
-		log.Printf("Warning: metrics: failed to start the metric exporter, falling back to Noop: %v", err)
-		sctx, scancel := context.WithTimeout(ctx, failedStartTimeout)
-		defer scancel()
-		if err := provider.Shutdown(sctx); err != nil {
-			log.Printf("Warning: metrics: failed to shut down the metric exporters: %v", err)
-		}
-		return metrics.NewNoopProvider()
-	}
-	telemetry.SetMeterProvider(provider)
-	return metrics.WrapBackend(newBackend(provider, r.spaced))
+	return metrics.WrapBackend(newBackend(otel.GetMeterProvider()))
 }
 
-func newMeterProvider(res *resource.Resource, readers []sdkmetric.Reader) *sdkmetric.MeterProvider {
-	opts := []sdkmetric.Option{
-		sdkmetric.WithResource(res),
-		sdkmetric.WithView(sdkmetric.NewView(
-			sdkmetric.Instrument{Name: "rpc.server.call.duration"},
-			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: rpcDurationBuckets}},
-		)),
-		// The peer address and port differ per client connection, which makes
-		// the number of series unbounded.
-		sdkmetric.WithView(sdkmetric.NewView(
-			sdkmetric.Instrument{Name: "rpc.client.*", Scope: instrumentation.Scope{Name: otelgrpc.ScopeName}},
-			sdkmetric.Stream{AttributeFilter: attribute.NewDenyKeysFilter("server.address", "server.port")},
-		)),
-	}
-	for _, reader := range readers {
-		opts = append(opts, sdkmetric.WithReader(reader))
-	}
-	return sdkmetric.NewMeterProvider(opts...)
-}
-
-// backend implements metrics.Backend on an OpenTelemetry MeterProvider.
 type backend struct {
-	provider *sdkmetric.MeterProvider
-	meter    otelmetric.Meter
-	spaced   *spacedExporter
+	meter metric.Meter
 }
 
 var _ metrics.Backend = (*backend)(nil)
 
-func newBackend(provider *sdkmetric.MeterProvider, spaced *spacedExporter) *backend {
-	return &backend{
-		provider: provider,
-		meter:    provider.Meter(meterName),
-		spaced:   spaced,
-	}
+func newBackend(mp metric.MeterProvider) *backend {
+	return &backend{meter: mp.Meter(scopeName)}
 }
 
-// labelSets turns positional label values into cached attribute sets.
+// labelSets turns positional label values into attribute sets and caches up
+// to CardinalityLimit of them.
 type labelSets struct {
 	labels []string
 	sets   sync.Map
+	size   atomic.Int32
 }
 
 func (l *labelSets) get(labelValues []string) attribute.Set {
@@ -155,13 +85,19 @@ func (l *labelSets) get(labelValues []string) attribute.Set {
 		kvs[i] = attribute.String(label, v)
 	}
 	set := attribute.NewSet(kvs...)
-	l.sets.Store(key, set)
+	if l.size.Add(1) > CardinalityLimit {
+		l.size.Add(-1)
+		return set
+	}
+	if _, loaded := l.sets.LoadOrStore(key, set); loaded {
+		l.size.Add(-1)
+	}
 	return set
 }
 
 type counter struct {
 	labelSets
-	inst otelmetric.Float64Counter
+	inst metric.Float64Counter
 }
 
 func (c *counter) Inc(labelValues ...string) {
@@ -169,16 +105,16 @@ func (c *counter) Inc(labelValues ...string) {
 }
 
 func (c *counter) Add(val float64, labelValues ...string) {
-	c.inst.Add(context.Background(), val, otelmetric.WithAttributeSet(c.get(labelValues)))
+	c.inst.Add(context.Background(), val, metric.WithAttributeSet(c.get(labelValues)))
 }
 
 type histogram struct {
 	labelSets
-	inst otelmetric.Float64Histogram
+	inst metric.Float64Histogram
 }
 
 func (h *histogram) Observe(val float64, labelValues ...string) {
-	h.inst.Record(context.Background(), val, otelmetric.WithAttributeSet(h.get(labelValues)))
+	h.inst.Record(context.Background(), val, metric.WithAttributeSet(h.get(labelValues)))
 }
 
 // gauge keeps the current value per label set, since shared/metrics gauges
@@ -199,6 +135,12 @@ func (g *gauge) update(labelValues []string, f func(float64) float64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	v, ok := g.values[set.Equivalent()]
+	// The SDK keeps CardinalityLimit-1 sets plus its own overflow set, so
+	// stopping one set earlier keeps it from merging others into this one.
+	if !ok && len(g.values) >= CardinalityLimit-2 {
+		set = overflowSet
+		v, ok = g.values[set.Equivalent()]
+	}
 	if !ok {
 		v = &gaugeValue{set: set}
 		g.values[set.Equivalent()] = v
@@ -214,18 +156,18 @@ func (g *gauge) Add(val float64, labelValues ...string) {
 	g.update(labelValues, func(old float64) float64 { return old + val })
 }
 
-func (g *gauge) observe(ctx context.Context, o otelmetric.Float64Observer) error {
+func (g *gauge) observe(_ context.Context, o metric.Float64Observer) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, v := range g.values {
-		o.Observe(v.value, otelmetric.WithAttributeSet(v.set))
+		o.Observe(v.value, metric.WithAttributeSet(v.set))
 	}
 	return nil
 }
 
 // NewCounter implements metrics.Backend.
 func (b *backend) NewCounter(name, help string, labels []string) metrics.Counter {
-	inst, err := b.meter.Float64Counter(name, otelmetric.WithDescription(help))
+	inst, err := b.meter.Float64Counter(name, metric.WithDescription(help))
 	if err != nil {
 		log.Printf("Warning: metrics: failed to create counter %q: %v", name, err)
 	}
@@ -235,7 +177,7 @@ func (b *backend) NewCounter(name, help string, labels []string) metrics.Counter
 // NewGauge implements metrics.Backend.
 func (b *backend) NewGauge(name, help string, labels []string) metrics.Gauge {
 	g := &gauge{labelSets: labelSets{labels: labels}, values: make(map[attribute.Distinct]*gaugeValue)}
-	if _, err := b.meter.Float64ObservableGauge(name, otelmetric.WithDescription(help), otelmetric.WithFloat64Callback(g.observe)); err != nil {
+	if _, err := b.meter.Float64ObservableGauge(name, metric.WithDescription(help), metric.WithFloat64Callback(g.observe)); err != nil {
 		log.Printf("Warning: metrics: failed to create gauge %q: %v", name, err)
 	}
 	return g
@@ -243,9 +185,9 @@ func (b *backend) NewGauge(name, help string, labels []string) metrics.Gauge {
 
 // NewHistogram implements metrics.Backend.
 func (b *backend) NewHistogram(name, help string, buckets []float64, labels []string) metrics.Histogram {
-	opts := []otelmetric.Float64HistogramOption{otelmetric.WithDescription(help)}
+	opts := []metric.Float64HistogramOption{metric.WithDescription(help)}
 	if len(buckets) > 0 {
-		opts = append(opts, otelmetric.WithExplicitBucketBoundaries(buckets...))
+		opts = append(opts, metric.WithExplicitBucketBoundaries(buckets...))
 	}
 	inst, err := b.meter.Float64Histogram(name, opts...)
 	if err != nil {
@@ -254,25 +196,12 @@ func (b *backend) NewHistogram(name, help string, buckets []float64, labels []st
 	return &histogram{labelSets: labelSets{labels: labels}, inst: inst}
 }
 
-// Push implements metrics.Backend. The otlp reader exports on its own interval, and an
-// extra export could come less than 5 s after a periodic one, so Push does nothing for it.
-func (b *backend) Push(ctx context.Context) error {
-	if b.spaced != nil {
-		return nil
-	}
-	if err := b.provider.ForceFlush(ctx); err != nil {
-		return fmt.Errorf("failed to flush metrics: %w", err)
-	}
+// Push implements metrics.Backend. The readers export on their own schedule.
+func (b *backend) Push(context.Context) error {
 	return nil
 }
 
-// Close implements metrics.Backend.
-func (b *backend) Close(ctx context.Context) error {
-	if b.spaced != nil {
-		ctx = b.spaced.waitForFinalExport(ctx)
-	}
-	if err := b.provider.Shutdown(ctx); err != nil {
-		return fmt.Errorf("failed to shut down metrics: %w", err)
-	}
+// Close implements metrics.Backend. shared/telemetry shuts the provider down.
+func (b *backend) Close(context.Context) error {
 	return nil
 }

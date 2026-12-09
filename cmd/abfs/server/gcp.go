@@ -28,6 +28,7 @@ import (
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/remote/servers/gcp"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 const (
@@ -64,6 +65,8 @@ func (c *gcpCmd) Spec() cmd.CmdSpec {
 		Usage:   "[-p <port>] --project <project> --instance <instance> --bucket <bucket> [--db <db>] [--bt-instance <instance>]",
 		Aliases: []string{},
 		Desc:    `Run a GCP-backed ABFS server.`,
+		Daemon:  true,
+		Role:    telemetry.RoleServer,
 		Subcommands: []cmd.ABFSCmd{
 			&gcpInitCmd{RootCmd: c.RootCmd},
 			&gcpGCCmd{RootCmd: c.RootCmd},
@@ -218,6 +221,12 @@ func NewStandaloneGCPServerCmd(rootCmd *root.RootCmd) *StandaloneGCPServerCmd {
 func (s *StandaloneGCPServerCmd) RegisterFlags(fl *pflag.FlagSet) {
 	s.serverCmd.RegisterFlags(fl)
 	s.gcpCmd.RegisterFlags(fl)
+}
+
+// SetTelemetryProvider gives the server the gRPC handler and tracer provider
+// that the binary set up.
+func (s *StandaloneGCPServerCmd) SetTelemetryProvider(p *cmd.TelemetryProvider) {
+	s.serverCmd.TelemetryProvider = p
 }
 
 func (s *StandaloneGCPServerCmd) Run(ctx context.Context) error {

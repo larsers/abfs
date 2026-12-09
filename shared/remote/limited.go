@@ -62,8 +62,7 @@ func withConcurrencyLimitWithReturn[T any](ctx context.Context, sem chan token, 
 	return fn(ctx)
 }
 
-// acquire takes a token and adds the time it blocked to waitTime. The clock
-// is read only when no token is free.
+// acquire reads the clock only when no token is free.
 func acquire(ctx context.Context, sem chan token, waitTime *atomic.Int64) error {
 	select {
 	case sem <- token{}:

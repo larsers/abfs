@@ -19,64 +19,84 @@ import (
 	"os"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
-
-	"github.com/google/abfs/shared/metrics"
+	"go.opentelemetry.io/otel/sdk/resource"
 )
 
-func TestNewResource(t *testing.T) {
-	require := require.New(t)
-	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "cloud.region=region-1,service.instance.id=pod-1")
-	metrics.SetInstanceName("inst-1")
-	t.Cleanup(func() { metrics.SetInstanceName("") })
-
-	res, err := NewResource(context.Background())
-	require.NoError(err, "error creating resource")
-
-	got := map[attribute.Key]string{}
-	for _, kv := range res.Attributes() {
-		got[kv.Key] = kv.Value.String()
-	}
-	require.Equal("abfs", got["service.name"])
-	require.NotEmpty(got["service.version"])
-	require.NotEmpty(got["abfs.runID"])
-	require.Equal("pod-1", got["service.instance.id"], "the environment must override our defaults")
-	require.Equal("region-1", got["cloud.region"])
-	require.Equal("inst-1", got["abfs.instance"])
-	require.Equal("opentelemetry", got["telemetry.sdk.name"])
-	require.Equal("go", got["telemetry.sdk.language"])
-	require.NotEmpty(got["telemetry.sdk.version"])
+func resourceValue(t *testing.T, res *resource.Resource, key attribute.Key) string {
+	v, ok := res.Set().Value(key)
+	require.True(t, ok, "%s not set", key)
+	return v.AsString()
 }
 
-func TestNewResource_InstanceID(t *testing.T) {
-	host, err := os.Hostname()
-	require.NoError(t, err, "error reading host name")
-	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
-
+func TestNewResource_ServiceName(t *testing.T) {
 	tests := []struct {
-		name     string
-		instance string
-		want     string
+		role Role
+		want string
 	}{
-		{name: "instance", instance: "ci-2", want: host + "/ci-2"},
-		{name: "default instance", instance: "default", want: host + "/default"},
-		{name: "no instance", instance: "", want: host},
+		{role: RoleCommand, want: "abfs"},
+		{role: RoleServer, want: "abfs-server"},
+		{role: RoleGitPusher, want: "abfs-git-pusher"},
+		{role: RoleCacheman, want: "abfs-cacheman"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			metrics.SetInstanceName(tt.instance)
-			t.Cleanup(func() { metrics.SetInstanceName("") })
-
-			res, err := NewResource(context.Background())
-			require.NoError(t, err, "error creating resource")
-
-			got := map[attribute.Key]string{}
-			for _, kv := range res.Attributes() {
-				got[kv.Key] = kv.Value.String()
-			}
-			require.Equal(t, tt.want, got["service.instance.id"])
-			require.Equal(t, host, got["host.name"])
+		t.Run(tt.want, func(t *testing.T) {
+			res, err := newResource(context.Background(), Config{Role: tt.role})
+			require.NoError(t, err, "error from newResource")
+			require.Equal(t, tt.want, resourceValue(t, res, "service.name"))
 		})
 	}
+}
+
+func TestNewResource_Attributes(t *testing.T) {
+	require := require.New(t)
+	host, err := os.Hostname()
+	require.NoError(err, "error reading the host name")
+
+	res, err := newResource(context.Background(), Config{
+		Role:       RoleCacheman,
+		Daemon:     true,
+		Instance:   "default",
+		Attributes: []attribute.KeyValue{attribute.String("abfs.username", "hash")},
+	})
+	require.NoError(err, "error from newResource")
+	require.Equal(host+"/default", resourceValue(t, res, "service.instance.id"))
+	require.Equal("hash", resourceValue(t, res, "abfs.username"))
+	require.Equal("go", resourceValue(t, res, "telemetry.sdk.language"))
+}
+
+func TestNewResource_EnvironmentWins(t *testing.T) {
+	require := require.New(t)
+	t.Setenv("OTEL_SERVICE_NAME", "cacheman-eu")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.instance.id=builder-7,abfs.username=other,deployment.environment.name=ci")
+
+	res, err := newResource(context.Background(), Config{
+		Role:       RoleCacheman,
+		Instance:   "default",
+		Attributes: []attribute.KeyValue{attribute.String("abfs.username", "hash")},
+	})
+	require.NoError(err, "error from newResource")
+	require.Equal("cacheman-eu", resourceValue(t, res, "service.name"))
+	require.Equal("builder-7", resourceValue(t, res, "service.instance.id"))
+	require.Equal("other", resourceValue(t, res, "abfs.username"))
+	require.Equal("ci", resourceValue(t, res, "deployment.environment.name"))
+}
+
+func TestInstanceID_Daemon(t *testing.T) {
+	require.Equal(t, "build-1/default", instanceID(Config{Daemon: true, Instance: "default"}, "build-1"))
+	require.Equal(t, "build-1", instanceID(Config{Daemon: true}, "build-1"))
+}
+
+// Two short commands of one instance on one host must not write to the same
+// cumulative series.
+func TestInstanceID_CommandIsUniquePerProcess(t *testing.T) {
+	require := require.New(t)
+	cfg := Config{Instance: "default"}
+	first := instanceID(cfg, "build-1")
+	id, err := uuid.Parse(first)
+	require.NoError(err, "instance id %q is not a UUID", first)
+	require.Equal(uuid.Version(4), id.Version())
+	require.NotEqual(first, instanceID(cfg, "build-1"))
 }

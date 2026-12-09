@@ -12,23 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package server
 
-import (
-	"testing"
+import "google.golang.org/grpc/stats"
 
-	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/metric/noop"
-)
+// Opt is an option for New.
+type Opt any
 
-func TestMeterProvider(t *testing.T) {
-	require := require.New(t)
-	t.Cleanup(func() { SetMeterProvider(nil) })
+type clientHandlerOpt struct {
+	handler stats.Handler
+}
 
-	require.Nil(MeterProvider(), "no provider before one is set")
-	mp := noop.NewMeterProvider()
-	SetMeterProvider(mp)
-	require.Equal(mp, MeterProvider())
-	SetMeterProvider(nil)
-	require.Nil(MeterProvider(), "a nil provider clears it")
+// ClientHandlerOpt installs h on the connections to the ABFS servers.
+func ClientHandlerOpt(h stats.Handler) Opt {
+	return clientHandlerOpt{handler: h}
 }

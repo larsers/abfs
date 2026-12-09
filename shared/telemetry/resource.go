@@ -12,44 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package telemetry holds the OpenTelemetry resource shared by metrics and traces.
 package telemetry
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
-	"strings"
+	"os"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
-
-	"github.com/google/abfs/shared/metrics"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
-// NewResource describes the process. The environment overrides our defaults,
-// and a collector can add attributes of its platform. Call it after
-// metrics.SetInstanceName, because the instance name is a default label.
-func NewResource(ctx context.Context) (*resource.Resource, error) {
-	attrs := []attribute.KeyValue{attribute.String("service.name", "abfs")}
-	labels := metrics.DefaultLabels()
-	for k, v := range labels {
-		switch k {
-		case "hostname":
-			// Each ABFS instance on a host gets its own series and keeps it
-			// across restarts; short command runs of one instance share it.
-			id := v
-			if name := labels["abfs_instance"]; name != "" {
-				id += "/" + name
-			}
-			attrs = append(attrs, attribute.String("host.name", v), attribute.String("service.instance.id", id))
-		case "version":
-			attrs = append(attrs, attribute.String("service.version", v))
-		default:
-			attrs = append(attrs, attribute.String("abfs."+strings.TrimPrefix(k, "abfs_"), v))
-		}
+var detectResource = resource.New
+
+func (r Role) serviceName() string {
+	switch r {
+	case RoleServer:
+		return "abfs-server"
+	case RoleGitPusher:
+		return "abfs-git-pusher"
+	case RoleCacheman:
+		return "abfs-cacheman"
+	default:
+		return "abfs"
 	}
-	res, err := resource.New(ctx,
+}
+
+// instanceID is stable across restarts for a daemon. A command gets a new id
+// per process, so that two commands of one instance running at once on a host
+// do not write to the same cumulative series.
+func instanceID(cfg Config, host string) string {
+	if !cfg.Daemon {
+		return uuid.NewString()
+	}
+	if cfg.Instance == "" {
+		return host
+	}
+	return host + "/" + cfg.Instance
+}
+
+// newResource describes the process. OTEL_SERVICE_NAME and
+// OTEL_RESOURCE_ATTRIBUTES override the ABFS attributes, not telemetry.sdk.*.
+func newResource(ctx context.Context, cfg Config) (*resource.Resource, error) {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	attrs := []attribute.KeyValue{
+		semconv.ServiceName(cfg.Role.serviceName()),
+		semconv.ServiceInstanceID(instanceID(cfg, host)),
+	}
+	attrs = append(attrs, cfg.Attributes...)
+	res, err := detectResource(ctx,
 		resource.WithAttributes(attrs...),
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
@@ -58,5 +76,8 @@ func NewResource(ctx context.Context) (*resource.Resource, error) {
 		log.Printf("Warning: telemetry: %v", err)
 		return res, nil
 	}
-	return res, err
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the resource: %w", err)
+	}
+	return res, nil
 }

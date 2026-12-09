@@ -42,11 +42,11 @@ import (
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/remote/grpc/server"
 	"github.com/google/abfs/shared/remote/servers"
-	"github.com/google/abfs/shared/telemetry"
 )
 
 type serverCmd struct {
 	*root.RootCmd
+	*cmd.TelemetryProvider
 	port             int
 	httpHost         string
 	httpPort         int
@@ -171,13 +171,10 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	}
 	composedServer = servers.NewMetricsServer(composedServer, metrics.GetProvider())
 	hs := health.NewServer()
-	// The gRPC handler records into the metrics backend, so build it first.
-	metrics.Init()
 	var extraOpts []grpc.ServerOption
-	if h := telemetry.ServerHandler(); h != nil {
-		extraOpts = append(extraOpts, grpc.StatsHandler(h))
+	if c.TelemetryProvider != nil && c.ServerHandler != nil {
+		extraOpts = append(extraOpts, grpc.StatsHandler(c.ServerHandler))
 	}
-	telemetry.SetGlobals()
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
 		ProxyPrefixToConnManager: proxyMap,

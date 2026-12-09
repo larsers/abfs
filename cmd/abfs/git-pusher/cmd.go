@@ -27,11 +27,13 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/dagsync"
 	"github.com/google/abfs/shared/hashpath"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type gitPusherCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	configHashPath string
 	gitBin         string
 	storagePath    string
@@ -48,6 +50,8 @@ func (c *gitPusherCmd) Spec() cmd.CmdSpec {
 		Usage:   "[-c <config-hash-path>] [-i <instance-name>]",
 		Aliases: []string{},
 		Desc:    `Starts a daemon that will monitor the provided branches and push all git content to the ABFS servers.`,
+		Daemon:  true,
+		Role:    telemetry.RoleGitPusher,
 	}
 }
 
@@ -102,6 +106,8 @@ func (c *gitPusherCmd) run(ctx context.Context) error {
 		Servers:           config.EffectiveRemoteServers(),
 		AuthInfo:          config.GetAuthInfo(),
 		ServerWaitTimeout: config.EffectiveServerWaitTimeout(),
+		ClientHandler:     c.ClientHandler,
+		TracerProvider:    c.TracerProvider,
 	})
 
 	return pusher.Run(ctx)

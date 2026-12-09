@@ -44,7 +44,6 @@ import (
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
-	"github.com/google/abfs/shared/telemetry"
 )
 
 const (
@@ -138,6 +137,7 @@ type pusher struct {
 	// server will short circuit.
 	pushedLFSRefs map[string]struct{}
 
+	telemetry   *pusherTelemetry
 	remoteStats func() (wait time.Duration, bytesSent int64)
 	phaseSpan   trace.Span
 	phaseWait   time.Duration
@@ -159,6 +159,7 @@ func newPusher(config *ProjectConfig, g *GitPusher, pusherName string) *pusher {
 		pusherName:     pusherName,
 		metrics:        g.metrics,
 		deepTreeMap:    make(map[entities.Hash]entities.Hash),
+		telemetry:      g.telemetry,
 		remoteStats:    g.remoteStats,
 	}
 	return p
@@ -283,10 +284,7 @@ func (s *pusher) writeGitConfig() error {
 }
 
 func (s *pusher) Push(ctx context.Context) (returnErr error) {
-	ctx, span := telemetry.Tracer(tracerName).Start(ctx, "push", trace.WithAttributes(
-		telemetry.FirstPushKey.Bool(s.state == PushStateCreated),
-		attribute.String("abfs.project", s.config.Name().String()),
-	))
+	ctx, span := s.telemetry.startPush(ctx, s.config.Name().String(), s.state == PushStateCreated)
 	defer func() {
 		s.endStateSpan(returnErr)
 		endSpan(span, returnErr)

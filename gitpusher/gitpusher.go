@@ -28,6 +28,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/ssgelm/cookiejarparser"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/stats"
 
 	shellgit "github.com/google/abfs/git"
@@ -38,7 +40,6 @@ import (
 	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/remote"
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
-	"github.com/google/abfs/shared/telemetry"
 )
 
 const repoForStandalones = ""
@@ -63,6 +64,8 @@ type GitPusher struct {
 	poolConfig    *GitPusherPoolConfig
 	pusherConfig  *GitPusherConfig
 	httpGitPusher *httpGitPusher
+	clientHandler stats.Handler
+	telemetry     *pusherTelemetry
 }
 
 type NewGitPusherArgs struct {
@@ -74,9 +77,17 @@ type NewGitPusherArgs struct {
 	AuthInfo     instance.AuthInfo
 	// ServerWaitTimeout is how long calls wait for an unreachable server.
 	ServerWaitTimeout time.Duration
+
+	ClientHandler stats.Handler
+	// TracerProvider defaults to the global one.
+	TracerProvider trace.TracerProvider
 }
 
 func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
+	tp := args.TracerProvider
+	if tp == nil {
+		tp = otel.GetTracerProvider()
+	}
 	return &GitPusher{
 		instanceName:       args.InstanceName,
 		configHP:           args.ConfigHP,
@@ -86,6 +97,8 @@ func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
 		authInfo:           args.AuthInfo,
 		serverWaitTimeout:  args.ServerWaitTimeout,
 		shgit:              &shellgit.ShellGit{BinPath: args.GitBin},
+		clientHandler:      args.ClientHandler,
+		telemetry:          newPusherTelemetry(tp),
 	}
 }
 
@@ -94,15 +107,11 @@ func (g *GitPusher) Run(ctx context.Context) error {
 	g.ctx = ctx
 	g.metrics = newPusherMetrics(metrics.GetProvider())
 
-	var statsHandler stats.Handler
-	if h := telemetry.ClientHandler(); h != nil {
-		statsHandler = newSkipHandler(h)
-	}
 	client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
 		Servers:           g.servers,
 		AuthInfo:          g.authInfo,
 		ServerWaitTimeout: g.serverWaitTimeout,
-		StatsHandler:      statsHandler,
+		StatsHandler:      g.statsHandler(),
 	})
 	if err != nil {
 		return err

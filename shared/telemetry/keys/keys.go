@@ -12,29 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package metrics
+// Package keys holds the attribute keys that more than one ABFS package uses.
+package keys
 
-import (
-	"testing"
+import "go.opentelemetry.io/otel/attribute"
 
-	"github.com/stretchr/testify/require"
-)
-
-func TestInit(t *testing.T) {
-	require := require.New(t)
-	prev := GetProvider()
-	t.Cleanup(func() { SetProvider(prev) })
-
-	Init() // the default provider is not lazy
-	calls := 0
-	SetProvider(NewLazyProvider(func() Provider {
-		calls++
-		return NewNoopProvider()
-	}))
-	require.Equal(0, calls, "a lazy provider is not built when set")
-	Init()
-	require.Equal(1, calls)
-	Init()
-	GetProvider().NewCounter("abfs_test_total", "Count of tests", nil).Inc()
-	require.Equal(1, calls, "the provider is built once")
-}
+// PushFirst marks the first push of a project since git-pusher started. The
+// default git-pusher sampler starts traces only for spans that carry it.
+const PushFirst = attribute.Key("abfs.push.first")

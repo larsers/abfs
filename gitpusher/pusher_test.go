@@ -28,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/google/abfs/binding"
 	shellgit "github.com/google/abfs/git"
@@ -371,6 +372,7 @@ func TestPusher_StatDuringPush(t *testing.T) {
 		remoteName: "origin",
 		state:      PushStateInitialized,
 		lastStatus: &binding.ProjectStatus{},
+		telemetry:  newPusherTelemetry(tracenoop.NewTracerProvider()),
 	}
 	b := newRecordingBackend()
 	p.metrics = newPusherMetrics(metrics.WrapBackend(b))
@@ -466,6 +468,7 @@ func newTestPusher(dirPath, url string, client remote.RemoteCloser) *pusher {
 		state:          PushStateCreated,
 		shgit:          &shellgit.ShellGit{BinPath: "git"},
 		deepTreeMap:    make(map[entities.Hash]entities.Hash),
+		telemetry:      newPusherTelemetry(tracenoop.NewTracerProvider()),
 	}
 }
 

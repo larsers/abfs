@@ -48,6 +48,7 @@ import (
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/remoteconfig"
@@ -66,7 +67,6 @@ import (
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/remote/grpc/client"
 	"github.com/google/abfs/shared/store/localcache"
-	"github.com/google/abfs/shared/telemetry"
 	"github.com/google/abfs/shared/version"
 )
 
@@ -180,6 +180,7 @@ type CacheMan struct {
 	newConfigC           chan struct{}
 	newARES              NewARESFunc
 	newARI               func(ctx context.Context, rbeInstance, rbeRemote string) (ari.BlobClient, error)
+	clientHandler        stats.Handler
 	checkCredsFn         CheckCredsFunc
 	healthStatusCode     atomic.Int32
 	remoteFailing        atomic.Bool
@@ -279,7 +280,16 @@ type CacheMan struct {
 	recordMetrics atomic.Bool
 }
 
-func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
+func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, error) {
+	var clientHandler stats.Handler
+	for _, o := range opts {
+		switch o := o.(type) {
+		case clientHandlerOpt:
+			clientHandler = o.handler
+		default:
+			return nil, fmt.Errorf("unsupported option %T", o)
+		}
+	}
 	provider := metrics.GetProvider()
 	serverCtx, cancelServerCtx := context.WithCancel(context.Background())
 	c := &CacheMan{
@@ -289,6 +299,7 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 		healthCheckTrigger: make(chan struct{}, 1),
 		mounts:             newMountTracker(time.Now),
 		newARES:            newARES,
+		clientHandler:      clientHandler,
 		printer:            new(DefaultPrinter),
 		serverCtx:          serverCtx,
 		cancelServerCtx:    cancelServerCtx,
@@ -1180,7 +1191,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		AuthInfo:          config.GetAuthInfo(),
 		SkipHealthCheck:   true,
 		ServerWaitTimeout: config.EffectiveServerWaitTimeout(),
-		StatsHandler:      telemetry.ClientHandler(),
+		StatsHandler:      c.clientHandler,
 	})
 	if err != nil {
 		return err

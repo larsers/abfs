@@ -23,11 +23,11 @@ The standalone `abfs-server` binary reads no config; `OTEL_METRICS_EXPORTER` alo
 `OTEL_METRICS_EXPORTER` chooses the exporter:
 
 * `otlp` (the default) sends OTLP to a collector. `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` sets the protocol, `http/protobuf` (the default) or `grpc`.
-* `prometheus` serves `/metrics` for scraping on `OTEL_EXPORTER_PROMETHEUS_HOST` (default `localhost`) and `OTEL_EXPORTER_PROMETHEUS_PORT` (default `9464`). It serves values only while the process runs. Use one port per process on a host; a second process on a taken port exports nothing.
+* `prometheus` serves `/metrics` for scraping on `OTEL_EXPORTER_PROMETHEUS_HOST` (default `localhost`) and `OTEL_EXPORTER_PROMETHEUS_PORT` (default `9464`). It serves values only while the process runs, and only the daemons serve it: `abfs server`, `abfs-server`, `abfs git-pusher` and cacheman. Other commands skip it. Use one port per process on a host; a daemon whose port is taken logs a warning and runs without the Prometheus exporter, and its other exporters keep working.
 * `console` writes JSON to standard output, to check the setup.
 * `none` exports nothing.
 
-A comma-separated list combines them, for example `OTEL_METRICS_EXPORTER=otlp,prometheus` to push to a collector and serve `/metrics`. With `otlp` or in a list, `OTEL_METRICS_PRODUCERS` does not apply, and a name listed twice or a name other than these four turns export off with a warning.
+A comma-separated list combines them, for example `OTEL_METRICS_EXPORTER=otlp,prometheus` to push to a collector and serve `/metrics`. `OTEL_METRICS_PRODUCERS` does not apply. A name listed twice, a name other than these four or an unknown OTLP protocol turns metrics off with a warning; `OTEL_SDK_DISABLED=true` turns them off as well.
 
 The other standard `OTEL_*` variables apply as well, for example `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_METRIC_EXPORT_INTERVAL` (in milliseconds, 60000 by default), `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`:
 
@@ -38,15 +38,22 @@ OTEL_METRICS_EXPORTER=console OTEL_METRIC_EXPORT_INTERVAL=5000 \
 
 Things to know:
 
+* A command that is not a daemon, such as `abfs mount`, starts an exporter only when it creates its first metric instrument.
 * Each command waits up to 15 seconds at exit for its final export. With `otlp`, that export comes at least 5 seconds after the previous one, since some backends reject two points of one series less than 5 seconds apart. A command can take up to 5 seconds longer to exit. If an export still in flight leaves too little time, the final export is skipped with a warning.
-* The server sets the global OpenTelemetry providers, so libraries it uses that record through them export the same way.
+* Each process sets the global OpenTelemetry providers of the signals that are on, so libraries it uses that record through them export the same way.
+* Each metric keeps at most 2000 attribute sets for the life of the process. Measurements with a new attribute set past that go to one series with the attribute `otel.metric.overflow=true`. Over `otlp` and `console`, histograms keep at most 500.
 * A Prometheus endpoint turns dots into underscores and adds the unit, so `rpc.server.call.duration` becomes `rpc_server_call_duration_seconds` with labels such as `rpc_method` and `rpc_status_code`. The `abfs_*` names do not change.
 
 ### Resource attributes
 
-Each process describes itself with the resource attributes `service.name` (`abfs`), `service.version`, `host.name`, `service.instance.id` (the host name and the ABFS instance name, for example `buildhost/default`; `abfs-server` reports the host name only), `abfs.instance` (the ABFS instance name), `abfs.runID` (new for each process) and `abfs.username` (a hash of the user name), plus the SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours and add others, such as `cloud.region`.
+Each process describes itself with these resource attributes:
 
-A backend that identifies a series by `service.name`, `service.instance.id` and the metric labels keeps one series per ABFS instance on a host, and an instance keeps its series across restarts. Two commands of one instance that run at the same time and write the same metric with the same labels share a series; `abfs.runID` is not part of that key. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
+* `service.name`: `abfs-server` for `abfs server` and `abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, or `abfs` for the other commands.
+* `service.instance.id`: for a daemon, the host name and the ABFS instance name, for example `buildhost/default` (`abfs-server` reports the host name only), which stays the same across restarts. For other commands, a random UUID per process, so two commands of one instance that run at once write separate series.
+* `service.version`, `host.name`, `abfs.instance` (the ABFS instance name) and `abfs.username` (a hash of the user name).
+* The SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`.
+
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours except `telemetry.sdk.*` and add others, such as `cloud.region`. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
 
 ### cacheman under systemd
 
