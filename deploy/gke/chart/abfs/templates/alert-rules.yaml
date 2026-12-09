@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if and .Values.alerts.enabled .Values.pusher.enabled }}
+{{- if and .Values.alerts.enabled .Values.pusher.enabled .Values.otel.enabled }}
 # Guards against a pusher pool that no longer matches the StatefulSet, for example after a
 # manual `kubectl scale`: projects of a missing shard go unpolled without an error. Each
 # pusher reports the whole pool in abfs.pusher.pool.project.count and its own share in
