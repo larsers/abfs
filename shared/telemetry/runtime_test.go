@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/runtime"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -173,6 +174,7 @@ func TestSetup_RuntimeMetrics(t *testing.T) {
 				captureLog(t)
 			}
 
+			global := otel.GetMeterProvider()
 			tel, err := Setup(context.Background(), tt.cfg)
 			require.NoError(err, "error from Setup")
 			require.Equal(!tt.wantNoop, tel.MetricsOn(), "MetricsOn")
@@ -183,6 +185,9 @@ func TestSetup_RuntimeMetrics(t *testing.T) {
 			}
 			if tt.wantNoop {
 				require.IsType(noop.MeterProvider{}, tel.MeterProvider)
+				require.Equal(global, otel.GetMeterProvider(), "metrics off sets no global meter provider")
+			} else {
+				require.Equal(tel.MeterProvider, otel.GetMeterProvider(), "metrics on sets the global meter provider")
 			}
 			require.NoError(tel.Shutdown(context.Background()), "error from Shutdown")
 

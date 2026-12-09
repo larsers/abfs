@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -94,7 +95,8 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 
 // Setup sets the global providers and propagator of the signals that are on.
 // An error of one signal leaves it off: Setup returns the error together with
-// the Telemetry of the other signal, or with the no-op one.
+// the Telemetry of the other signal, or with the no-op one. If the Go runtime
+// metrics fail to start, Setup logs it and keeps the other metrics on.
 func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 	t := &Telemetry{MeterProvider: noop.NewMeterProvider(), TracerProvider: tracenoop.NewTracerProvider()}
 	// The SDK does not read OTEL_SDK_DISABLED itself.
@@ -159,7 +161,7 @@ func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 				t.shutdowns = append(t.shutdowns, p.shutdown)
 				if cfg.RuntimeMetrics {
 					if err := startRuntimeMetrics(p.provider); err != nil {
-						errs = append(errs, fmt.Errorf("failed to set up metrics: %w", err))
+						log.Printf("Warning: metrics: %v", err)
 					}
 				}
 			}
