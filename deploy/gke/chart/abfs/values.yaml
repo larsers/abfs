@@ -457,11 +457,14 @@ networkPolicy:
   healthCheckCidrs:
     - 35.191.0.0/16
 
-# Managed Service for Prometheus rules. Off by default: the pusher pool rules and the GC
-# collector rules (Rules object abfs-gc-collector, with gcCollector.enabled) read the OTLP
-# metrics the managed collector stores, which is not checked on a cluster yet. The node
-# disk, restart and Bigtable storage rules read system metrics through a GlobalRules
-# object.
+# Managed Service for Prometheus rules. Off by default: the pusher pool rules (Rules
+# object abfs-pusher, with pusher.enabled and otel.enabled), the build rule (abfs-builds,
+# with ci.enabled and otel.enabled) and the GC collector rules (abfs-gc-collector, with
+# gcCollector.enabled and otel.enabled) read the OTLP metrics the managed collector
+# stores. A GlobalRules
+# object reads system metrics: the node disk and cacheman restart rules with ci.enabled,
+# the pusher restart rule with pusher.enabled, the Bigtable storage rule with
+# server.enabled.
 alerts:
   enabled: false
   for: 30m

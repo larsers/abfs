@@ -139,7 +139,12 @@ template:
 	if show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set otel.enabled=false | grep -qxF '  name: abfs-pusher'; then \
 	  echo "FAIL: otel.enabled=false still renders the abfs-pusher Rules" >&2; exit 1; \
 	fi; \
-	echo "OK: the pusher and build alerts select the OpenTelemetry names with __name__, name no old metric, and the pusher Rules only render with otel.enabled"; \
+	g="--set alerts.enabled=true --set alerts.clusterName=x --set gcCollector.enabled=true --set server.gc.enabled=true"; \
+	show alert-rules.yaml $$g --set otel.enabled=true | grep -qxF '  name: abfs-gc-collector' || { echo "FAIL: the abfs-gc-collector Rules do not render" >&2; exit 1; }; \
+	if show alert-rules.yaml $$g --set otel.enabled=false | grep -qxF '  name: abfs-gc-collector'; then \
+	  echo "FAIL: otel.enabled=false still renders the abfs-gc-collector Rules" >&2; exit 1; \
+	fi; \
+	echo "OK: the pusher and build alerts select the OpenTelemetry names with __name__, name no old metric, and the pusher and GC Rules only render with otel.enabled"; \
 	r=$$(awk '/^        - alert: AbfsBigtableStorageHigh$$/ { c = 1; print; next } /^        - (alert|record):|^---$$/ { c = 0 } c' <<<"$$ar"); \
 	for w in '            bigtable_googleapis_com:cluster_autoscaling_storage_utilization_at_max{monitored_resource="bigtable_cluster",' \
 	    '            project_id="example-project", instance="abfs-objects"} > 0.7' '          for: 15m'; do \
