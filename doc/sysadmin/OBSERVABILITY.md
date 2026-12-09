@@ -42,7 +42,7 @@ Things to know:
 * Each command waits up to 15 seconds at exit for its final export. With `otlp`, that export comes at least 5 seconds after the previous one, since some backends reject two points of one series less than 5 seconds apart. A command can take up to 5 seconds longer to exit. If an export still in flight leaves too little time, the final export is skipped with a warning.
 * Each process sets the global OpenTelemetry providers of the signals that are on, so libraries it uses that record through them export the same way.
 * Each metric keeps at most 2000 attribute sets for the life of the process. Measurements with a new attribute set past that go to one series with the attribute `otel.metric.overflow=true`. Over `otlp` and `console`, histograms keep at most 500.
-* A Prometheus endpoint turns dots into underscores and adds the unit, so `rpc.server.call.duration` becomes `rpc_server_call_duration_seconds` with labels such as `rpc_method` and `rpc_status_code`. The `abfs_*` names do not change.
+* A metric has one name over OTLP and another in a Prometheus scrape; see [Metric names](#metric-names).
 
 ### Resource attributes
 
@@ -54,6 +54,16 @@ Each process describes itself with these resource attributes:
 * The SDK's `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`.
 
 `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override any of ours except `telemetry.sdk.*` and add others, such as `cloud.region`. To report under another identity, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`.
+
+### Metric names
+
+Most ABFS metrics are OpenTelemetry instruments with dotted names, such as `abfs.pusher.project.count` and `rpc.server.call.duration`. The metrics of upstream's `shared/metrics` package keep their Prometheus-style names in every exporter: the cacheman gauges `abfs_cacheman_memory_bytes`, `abfs_cacheman_local_cache_size_bytes` and `abfs_cacheman_eviction_total`, five build metrics, `abfs_mount_time_seconds`, the server health gauges and the GC cycle gauges. Their scope (`otel_scope_name`) is `github.com/google/abfs/shared/metrics/otelmetrics`.
+
+Over OTLP, the backend receives the dotted name and the attributes as they are. A Prometheus-compatible backend that keeps dotted names, such as Google Cloud Managed Service for Prometheus, keeps the name without a unit or `_total` suffix; histograms add `_bucket`, `_count` and `_sum`. Select such a name in PromQL with `__name__`, for example `{__name__="abfs.pusher.pushes"}` or `{__name__="rpc.server.call.duration_bucket"}`. It sets `job` from `service.name` and `instance` from `service.instance.id`, so each role has its own `job`.
+
+The Prometheus endpoint translates the name: dots become underscores, the unit is added unless the name already holds it (`{project}` and `1` add none), and counters get `_total`. Up-down counters become gauges without `_total`. `abfs.pusher.project.count` becomes `abfs_pusher_project_count`, `abfs.pusher.io` becomes `abfs_pusher_io_bytes_total` and `rpc.server.call.duration` becomes `rpc_server_call_duration_seconds`, with labels such as `rpc_method` and `rpc_status_code`. `job` and `instance` come from the scrape config. The resource attributes, `service_name` included, appear only on the `target_info` series.
+
+The tables below give both names. The queries in this guide use the scrape names.
 
 ### cacheman under systemd
 
@@ -74,89 +84,89 @@ Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 
 ## Metrics per component
 
+Each table gives the OpenTelemetry name, the name in a Prometheus scrape, the kind and unit, and the labels. Gauges and up-down counters of git-pusher and cacheman are read when the metrics are collected.
+
 ### Server
 
-| Metric | Type | Labels | What it answers |
-|---|---|---|---|
-| `abfs_server_requests_total` | counter | `method`, `result` | Requests by method and result |
-| `abfs_server_requests_in_flight` | gauge | `method` | Requests in progress |
-| `abfs_server_headers_keys_total` | counter | `result` (`found`, `not_found`) | Keys looked up by `Headers` |
-| `abfs_server_headers_batch_keys` | histogram | | Keys per `Headers` call |
-| `abfs_server_object_bytes_total` | counter | `direction` (`in` for `PutObject`, `out` for `GetObject`) | Encoded object bytes moved |
-| `rpc.server.call.duration` | histogram | `rpc.method` (`abfs.ABFS/<method>`), `rpc.status_code` | Latency per gRPC method and status |
-| `abfs_server_serving` | gauge | | 1 while the server reports `SERVING` |
-| `abfs_server_backend_up` | gauge | `backend` | 1 when the backend check passed in the last probe round |
+| Metric | Scrape name | Kind, unit | Labels | What it answers |
+|---|---|---|---|---|
+| `abfs.server.requests` | `abfs_server_requests_total` | counter, `{request}` | `method`, `result` | Requests by method and result |
+| `abfs.server.active_requests` | `abfs_server_active_requests` | up-down counter, `{request}` | `method` | Requests in progress; a `GetObject` until the server has sent the object |
+| `abfs.server.headers.keys` | `abfs_server_headers_keys_total` | counter, `{key}` | `result` (`found`, `not_found`) | Keys that successful `Headers` calls looked up |
+| `abfs.server.headers.batch_keys` | `abfs_server_headers_batch_keys` | histogram, `{key}` | | Keys per `Headers` call, buckets 1 to 10000 |
+| `abfs.server.object.io` | `abfs_server_object_io_bytes_total` | counter, `By` | `direction` (`in` for `PutObject`, `out` for `GetObject`) | Encoded object bytes moved |
+| `rpc.server.call.duration` | `rpc_server_call_duration_seconds` | histogram, `s` | `rpc.method` (`abfs.ABFS/<method>`), `rpc.status_code` | Latency per gRPC method and status |
+| `abfs_server_serving` | same | gauge | | 1 while the server reports `SERVING` |
+| `abfs_server_backend_up` | same | gauge | `backend` | 1 when the backend check passed in the last probe round |
 
-The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `ref_mismatch` (`XchgRef` or `XchgRefs` found a ref at a value other than the expected one), `canceled` (the client canceled the request or its deadline passed) or `error` (any other error).
+The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `ref_mismatch` (`XchgRef` or `XchgRefs` found a ref at a value other than the expected one), `canceled` or `error` (any other error). `canceled` means the client canceled the request, went away, or let its deadline pass before the server finished it. A `GetObject` is finished once the server has read the whole object; one the server stops before the end of the object counts as `error`.
 
 `rpc.server.call.duration` is recorded in the gRPC handler that also traces calls. Its buckets run from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
 
 The health gauges need `--health-probe-interval` and a backend with a probe (not `in-memory`); see [Health checks while serving](README.md#health-checks-while-serving).
 
-The GC metrics of the GCP server and of `gc run` are listed under Metrics in [GCP_GC.md](GCP_GC.md#metrics).
+The GC metrics of the GCP server and of `gc run` are listed under Metrics in [GCP_GC.md](GCP_GC.md#metrics). Their names do not change in this release.
 
 ### git-pusher
 
-The gauges are sampled every 30 seconds.
+The pusher reports its gauges and up-down counters only after it has loaded its first config. "Own projects" are the projects assigned to this pusher.
 
-| Metric | Type | Labels | What it answers |
-|---|---|---|---|
-| `abfs_pusher_pushes_total` | counter | `result` (`ok`, `canceled`, `error`) | Push rate and failures |
-| `abfs_pusher_push_duration_seconds` | histogram | `result` | Push time, fetch to end of upload |
-| `abfs_pusher_projects` | gauge | `state`, `seeded` | Projects of this pusher by push state (`created`, `initialized`, `sleep`, `fetch`, `diff`, `push-blobs`, `push-objects`, `push-packs`) and by `seeded` (pushed successfully at least once; after a pusher restart, from the start of the project's first push) |
-| `abfs_pusher_pool_projects` | gauge | | Projects in the manifests of the whole pool |
-| `abfs_pusher_projects_failing` | gauge | | Projects whose last push failed |
-| `abfs_pusher_oldest_success_age_seconds` | gauge | | Age of the stalest last successful push among seeded projects |
-| `abfs_pusher_mirror_bytes` | gauge | `seeded` | Git pack size of the local mirrors |
-| `abfs_pusher_projects_without_mirror` | gauge | | Projects not fetched yet |
-| `abfs_pusher_dagsync_requests` | gauge | `state`, `type` | dagsync upload requests of running pushes |
-| `abfs_pusher_transferred_bytes_total` | counter | `direction` (`sent`, `received`) | Bytes to and from the ABFS server |
-| `abfs_pusher_repos` | gauge | `listed` | Manifest repositories, by whether they were ever listed |
-| `abfs_pusher_repos_failing` | gauge | | Manifest repositories whose last listing failed |
+| Metric | Scrape name | Kind, unit | Labels | What it answers |
+|---|---|---|---|---|
+| `abfs.pusher.pushes` | `abfs_pusher_pushes_total` | counter, `{push}` | `result` (`ok`, `canceled`, `error`) | Push rate and failures |
+| `abfs.pusher.push.duration` | `abfs_pusher_push_duration_seconds` | histogram, `s` | `result` | Push time, fetch to end of upload, buckets 1 second to 4 hours |
+| `abfs.pusher.project.count` | `abfs_pusher_project_count` | up-down counter, `{project}` | `state`, `seeded` | Own projects by push state (`created`, `initialized`, `sleep`, `fetch`, `diff`, `push-blobs`, `push-objects`, `push-packs`; every state is reported, 0 when empty) and by `seeded` (pushed successfully at least once; after a pusher restart, from the start of the project's first push) |
+| `abfs.pusher.pool.project.count` | `abfs_pusher_pool_project_count` | gauge, `{project}` | | Projects in the manifests of the whole pool, the same on every pusher |
+| `abfs.pusher.failing_project.count` | `abfs_pusher_failing_project_count` | up-down counter, `{project}` | | Own projects whose last push failed |
+| `abfs.pusher.oldest_success.age` | `abfs_pusher_oldest_success_age_seconds` | gauge, `s` | | Age of the stalest last successful push among seeded own projects; not reported until a project is seeded |
+| `abfs.pusher.mirror.size` | `abfs_pusher_mirror_size_bytes` | up-down counter, `By` | `seeded` | Size of the pack files in the local mirrors; loose objects are not counted |
+| `abfs.pusher.unmirrored_project.count` | `abfs_pusher_unmirrored_project_count` | up-down counter, `{project}` | | Own projects whose local mirror is not initialized yet |
+| `abfs.pusher.dagsync.request.count` | `abfs_pusher_dagsync_request_count` | up-down counter, `{request}` | `state`, `type` | dagsync upload requests of the pushes that are uploading; a pair seen once reports 0 while no push uploads |
+| `abfs.pusher.io` | `abfs_pusher_io_bytes_total` | counter, `By` | `direction` (`sent`, `received`) | Message bytes to and from the ABFS server |
+| `abfs.pusher.repo.count` | `abfs_pusher_repo_count` | up-down counter, `{repo}` | `listed` | Watched manifest repositories, by whether they were ever listed |
+| `abfs.pusher.failing_repo.count` | `abfs_pusher_failing_repo_count` | up-down counter, `{repo}` | | Watched manifest repositories whose last listing failed |
 
 ### cacheman
 
-The four gauges are sampled every 2 minutes.
+| Metric | Scrape name | Kind, unit | Labels | What it answers |
+|---|---|---|---|---|
+| `abfs_cacheman_memory_bytes` | same | gauge | | Resident memory of cacheman |
+| `abfs_cacheman_local_cache_size_bytes` | same | gauge | | Disk space of the local cache |
+| `abfs_cacheman_eviction_total` | same | gauge | | Objects evicted from the local cache since start |
+| `abfs.cacheman.server_rpc.oldest.age` | `abfs_cacheman_server_rpc_oldest_age_seconds` | gauge, `s` | | Age of the oldest open RPC to the server, 0 when none |
+| `abfs.cacheman.fetch.wait_time` | `abfs_cacheman_fetch_wait_time_seconds` | histogram, `s` | `type` | Time a fetch waited in the queue for a worker |
+| `abfs.cacheman.fetch.duration` | `abfs_cacheman_fetch_duration_seconds` | histogram, `s` | `type`, `result` (`ok`, `not_found`, `error`) | Time a worker took to fetch an item from the server and store it |
 
-| Metric | Type | Labels | What it answers |
-|---|---|---|---|
-| `abfs_cacheman_memory_bytes` | gauge | | Resident memory of cacheman |
-| `abfs_cacheman_local_cache_size_bytes` | gauge | | Disk space of the local cache |
-| `abfs_cacheman_eviction_total` | gauge | | Objects evicted from the local cache since start |
-| `abfs_cacheman_server_rpc_oldest_age_seconds` | gauge | | Age of the oldest open RPC to the server, 0 when none |
-| `abfs_cacheman_fetch_queue_wait_seconds` | histogram | `type` | Time a fetch waited for a worker |
-| `abfs_cacheman_fetch_duration_seconds` | histogram | `type`, `result` (`ok`, `not_found`, `error`) | Time to fetch an item from the server and store it |
-
-`type` is `blob`, `tree`, `object`, `ari`, `cas_blob`, `map` or `other`.
+The first three gauges are sampled every 2 minutes. `type` is `blob`, `tree`, `object`, `ari`, `cas_blob`, `map` or `other`. The fetch histograms are recorded with the request's context, but cacheman starts no traces, so in practice they carry no exemplars.
 
 ### Builds
 
 At the end of each build, `abfsbox build-finished` sends the build's figures to cacheman, which records them when its metrics are on. A successful build that did no work sends nothing.
 
-All build metrics carry `build_goal`, `status` (`success`, `failure`) and `android_target` (`TARGET_PRODUCT-TARGET_BUILD_VARIANT`, or `unknown`). `build_goal` is one of `dist`, `otapackage`, `target-files-package`, `checkbuild`, `droid`, `sdk`, `platform`, `general-tests`, `nothing`, `soong` (stopped before the main ninja run), `other` or `unknown`.
+All build metrics carry `build_goal`, `status` (`success`, `failure`) and `android_target` (`TARGET_PRODUCT-TARGET_BUILD_VARIANT`, or `unknown`). `build_goal` is one of `dist`, `otapackage`, `target-files-package`, `checkbuild`, `droid`, `sdk`, `platform`, `general-tests`, `nothing`, `soong` (stopped before the main ninja run), `other` or `unknown`. A `run_type` or `reason` value that cacheman does not know becomes `other`.
 
-| Metric | Type | Extra labels | What it answers |
-|---|---|---|---|
-| `abfs_build_duration_seconds` | histogram | | Wall-clock time of a build |
-| `abfs_build_phase_duration_seconds` | histogram | `phase` | Time per ninja phase: `parse`, `load_ninja_files`, `load_files`, `build_graph`, `init_states`, `eval_files`, `eval_nodes`, `run` |
-| `abfs_build_cache_hit_ratio` | histogram | | Share of lookups that hit, per build |
-| `abfs_build_cache_time_hit_ratio` | histogram | | Share of step run time from the cache, per build |
-| `abfs_build_cache_hits_total` | counter | | Cache hits |
-| `abfs_build_cache_misses_total` | counter | | Cache misses |
-| `abfs_build_steps_total` | counter | `run_type` | Steps by run type: `local`, `local-no-tap`, `fallback-busy`, `fallback-error`, `remote`, `cached`, `delayed-cached`, `other` |
-| `abfs_build_cache_miss_reasons_total` | counter | `reason` | Steps executed after a lookup: `no_result`, `skipped`, `mismatch`, `apply_failed`, `other` |
-| `abfs_build_steps_not_looked_up_total` | counter | `reason` | Steps executed without a lookup: `cache_off`, `phony_output`, `other` |
-| `abfs_build_cache_rejected_responses_total` | counter | `reason` | Cached responses not used: `skipped`, `mismatch`, `apply_failed`, `other` |
-| `abfs_build_step_run_seconds_total` | counter | `source` | Step run time by `source`: `cache`, `executed`, `not_looked_up` |
-| `abfs_build_cache_saved_cpu_seconds_total` | counter | | CPU time of the cached steps |
+| Metric | Scrape name | Kind, unit | Extra labels | What it answers |
+|---|---|---|---|---|
+| `abfs_build_duration_seconds` | same | histogram | | Wall-clock time of a build |
+| `abfs_build_phase_duration_seconds` | same | histogram | `phase` | Time per ninja phase: `parse`, `load_ninja_files`, `load_files`, `build_graph`, `init_states`, `eval_files`, `eval_nodes`, `run` |
+| `abfs_build_cache_hit_ratio` | same | histogram | | Share of lookups that hit, per build |
+| `abfs_build_cache_hits_total` | same | counter | | Cache hits |
+| `abfs_build_cache_misses_total` | same | counter | | Cache misses |
+| `abfs.build.cache.time_hit.ratio` | `abfs_build_cache_time_hit_ratio` | histogram, `1` | | Share of step run time from the cache, per build; a build whose looked-up steps took no time records none |
+| `abfs.build.steps` | `abfs_build_steps_total` | counter, `{step}` | `run_type` | Completed steps by run type: `local`, `local-no-tap`, `fallback-busy`, `fallback-error`, `remote`, `cached`, `delayed-cached`, `other` |
+| `abfs.build.cache.lookup_misses` | `abfs_build_cache_lookup_misses_total` | counter, `{step}` | `reason` | Steps executed after a lookup: `no_result`, `skipped`, `mismatch`, `apply_failed`, `other` |
+| `abfs.build.steps.not_looked_up` | `abfs_build_steps_not_looked_up_total` | counter, `{step}` | `reason` | Steps executed without a lookup: `cache_off`, `phony_output`, `other` |
+| `abfs.build.cache.rejected_responses` | `abfs_build_cache_rejected_responses_total` | counter, `{response}` | `reason` | Cached responses not used: `skipped`, `mismatch`, `apply_failed`, `other` |
+| `abfs.build.step.time` | `abfs_build_step_time_seconds_total` | counter, `s` | `source` | Step run time by `source`: `cache` (as measured by the builds that produced the cached steps), `executed`, `not_looked_up` |
+| `abfs.build.cache.saved_cpu_time` | `abfs_build_cache_saved_cpu_time_seconds_total` | counter, `s` | | User and system CPU time of the cached steps |
 
-While a build runs, ninja reports to cacheman every 15 seconds; cacheman drops a run 45 seconds after its last report. Gauges per node:
+While a build runs, ninja reports its progress to cacheman every 15 seconds; cacheman drops a run after 3 missed reports. Ninja stops reporting when cacheman runs without `record-client-metrics: true`. Per node:
 
-| Metric | Type | Labels | What it answers |
-|---|---|---|---|
-| `abfs_build_ninja_runs_active` | gauge | | Running ninja processes |
-| `abfs_build_progress_stall_seconds` | gauge | `builders` (`idle`, `busy`) | Longest time a run made no progress, by whether a step runs |
-| `abfs_build_cache_checks_in_flight` | gauge | `phase` (`prepare`, `lookup`, `clean`) | Open cache checks: request building in ninja, lookup through cacheman, up-to-date check |
+| Metric | Scrape name | Kind, unit | Labels | What it answers |
+|---|---|---|---|---|
+| `abfs.build.active_ninja_runs` | `abfs_build_active_ninja_runs` | up-down counter, `{run}` | | Ninja runs that report their progress |
+| `abfs.build.progress.stall` | `abfs_build_progress_stall_seconds` | gauge, `s` | `builders` (`idle`, `busy`) | Longest time a run made no progress, by whether any of its builders runs a step; 0 when no run is in that class |
+| `abfs.build.cache.active_checks` | `abfs_build_cache_active_checks` | up-down counter, `{check}` | `phase` (`prepare`, `lookup`, `clean`) | Open cache checks: request building in ninja, lookup through cacheman, up-to-date check |
 
 With `setup.psi-cpu`, `setup.psi-io` or `setup.psi-mem` set, ninja holds its builders under node pressure, which also reads as an idle stall.
 
@@ -214,13 +224,13 @@ abfs server --port 50051 --log-sample-rate .01 file-based --local-dir "$SERVER_D
 
 ## Which signal answers which question
 
-* **Can CI start a build on a branch?** Run `abfs ready -b <branch> --wait -o pinned.xml` and mount the pinned file (see [Mounting from CI](README.md#mounting-from-ci)). Do not use the pusher gauges for this: a project counts as seeded after its first successful push, so the gauges can show a full seed while the branch's latest revision is not pushed yet.
-* **Is the seed progressing?** `sum(abfs_pusher_projects{seeded="true"}) / max(abfs_pusher_pool_projects)`, see [Seed progress](#seed-progress).
-* **Is a pusher behind or failing?** `abfs_pusher_oldest_success_age_seconds` and the `_failing` gauges; per project, [git-pusher status](README.md#git-pusher-status).
-* **Is the server healthy and fast?** `abfs_server_serving`, `abfs_server_backend_up`, the share of `abfs_server_requests_total` with `result="error"`, and `rpc.server.call.duration` per method.
+* **Can CI start a build on a branch?** Run `abfs ready -b <branch> --wait -o pinned.xml` and mount the pinned file (see [Mounting from CI](README.md#mounting-from-ci)). Do not use the pusher metrics for this: a project counts as seeded after its first successful push, so they can show a full seed while the branch's latest revision is not pushed yet.
+* **Is the seed progressing?** `sum(abfs_pusher_project_count{seeded="true"}) / max(abfs_pusher_pool_project_count)`, see [Seed progress](#seed-progress).
+* **Is a pusher behind or failing?** `abfs_pusher_oldest_success_age_seconds`, `abfs_pusher_failing_project_count` and `abfs_pusher_failing_repo_count`; per project, [git-pusher status](README.md#git-pusher-status).
+* **Is the server healthy and fast?** `abfs_server_serving`, `abfs_server_backend_up`, the share of `abfs_server_requests_total` with `result="error"`, and `rpc_server_call_duration_seconds` per method.
 * **Is cacheman stuck on the server?** `abfs_cacheman_server_rpc_oldest_age_seconds` keeps growing while an RPC hangs.
-* **Is cacheman slow to fetch from the server?** `abfs_cacheman_fetch_queue_wait_seconds` (queue) against `abfs_cacheman_fetch_duration_seconds` (fetch).
-* **Is a build stuck?** `abfs_build_progress_stall_seconds{builders="idle"}` grows; `abfs_build_cache_checks_in_flight` shows whether it waits in ninja (`prepare`) or on cacheman (`lookup`).
+* **Is cacheman slow to fetch from the server?** `abfs_cacheman_fetch_wait_time_seconds` (queue) against `abfs_cacheman_fetch_duration_seconds` (fetch).
+* **Is a build stuck?** `abfs_build_progress_stall_seconds{builders="idle"}` grows; `abfs_build_cache_active_checks` shows whether it waits in ninja (`prepare`) or on cacheman (`lookup`).
 * **Why is a build slow, what is its cache hit rate?** The `abfs_build_*` metrics; the reason counters say why steps ran.
 
 ### Seed progress
@@ -228,39 +238,91 @@ abfs server --port 50051 --log-sample-rate .01 file-based --local-dir "$SERVER_D
 The seed progress is:
 
 ```promql
-sum(abfs_pusher_projects{seeded="true"}) / max(abfs_pusher_pool_projects)
+sum(abfs_pusher_project_count{seeded="true"}) / max(abfs_pusher_pool_project_count)
+```
+
+On a backend that receives OTLP and keeps dotted names, the same query is:
+
+```promql
+sum({__name__="abfs.pusher.project.count", seeded="true"}) / max({__name__="abfs.pusher.pool.project.count"})
 ```
 
 The denominator is the pool gauge because a stopped pusher stops reporting, so a sum over running pushers alone would look complete. A pusher is missing or has not reported yet when this is above 0:
 
 ```promql
-max(abfs_pusher_pool_projects) - sum(abfs_pusher_projects)
+max(abfs_pusher_pool_project_count) - sum(abfs_pusher_project_count)
 ```
 
 The seed is ready when all of these hold. The first line rules out a pool whose manifests are not listed yet.
 
 ```promql
-max(abfs_pusher_pool_projects) > 0
-sum(abfs_pusher_projects{seeded="true"}) == max(abfs_pusher_pool_projects)
-sum(abfs_pusher_projects_failing) == 0
-sum(abfs_pusher_repos{listed="false"}) == 0
+max(abfs_pusher_pool_project_count) > 0
+sum(abfs_pusher_project_count{seeded="true"}) == max(abfs_pusher_pool_project_count)
+sum(abfs_pusher_failing_project_count) == 0
+sum(abfs_pusher_repo_count{listed="false"}) == 0
 ```
 
 ## Suggested alerts
 
 Set the thresholds and `for` durations from your own push interval and traffic.
 
+The expressions use the scrape names. Over OTLP, write the dotted names, for example `sum({__name__="abfs.pusher.project.count"}) < max({__name__="abfs.pusher.pool.project.count"})` or `max by (instance) ({__name__="abfs.build.progress.stall", builders="idle"}) > 600`.
+
 | Expression | Catches |
 |---|---|
 | `abfs_server_serving == 0` | A server that reports `NOT_SERVING` or shuts down |
 | `abfs_server_backend_up == 0` | A backend check that fails |
 | `sum(rate(abfs_server_requests_total{result="error"}[5m])) / sum(rate(abfs_server_requests_total[5m])) > 0.01` | Errors above 1% of requests |
-| `absent(abfs_pusher_pool_projects)` | No git-pusher reports |
-| `sum(abfs_pusher_projects) < max(abfs_pusher_pool_projects)` | Projects no running pusher holds |
-| `sum(abfs_pusher_projects_failing) > 0` | Projects whose last push failed |
-| `sum(abfs_pusher_repos_failing) > 0` | Manifest listing fails |
+| `absent(abfs_pusher_pool_project_count)` | No git-pusher reports |
+| `sum(abfs_pusher_project_count) < max(abfs_pusher_pool_project_count)` | Projects no running pusher holds |
+| `sum(abfs_pusher_failing_project_count) > 0` | Projects whose last push failed |
+| `sum(abfs_pusher_failing_repo_count) > 0` | Manifest listing fails |
 | `max(abfs_pusher_oldest_success_age_seconds) > 3600` | A project not pushed for an hour |
 | `max(abfs_cacheman_server_rpc_oldest_age_seconds) > 600` | A cacheman RPC open for 10 minutes |
 | `max by (instance) (abfs_build_progress_stall_seconds{builders="idle"}) > 600` | A build that ran no step and made no progress for 10 minutes |
 
 For the GC cycle gauges, see [GCP_GC.md](GCP_GC.md#metrics).
+
+## Upgrading to the OpenTelemetry metric names
+
+This release changes how ABFS names and identifies its metrics. Move dashboards and alerts in the same release as the binaries: old queries return nothing once the new binaries run, and new queries return nothing before.
+
+* Names: every metric in the table below has a new OpenTelemetry name, and 17 of them also have a new scrape name. Over OTLP, the old name was the scrape name, so every one of them changes there. The other metrics keep their names (see [Metric names](#metric-names)).
+* `job` over OTLP: the role's `service.name` (`abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, `abfs`) instead of `abfs` for every process. In a scrape, `job` still comes from the scrape config.
+* Scope: the metrics that keep their names now carry `otel_scope_name="github.com/google/abfs/shared/metrics/otelmetrics"` instead of `github.com/google/abfs`.
+* Resource: `abfs.runID` is gone, and short commands report a random `service.instance.id` per process.
+
+The new `job` and scope label give every series a new identity once, at the upgrade. A query that does not aggregate over `job` and `otel_scope_name` shows a gap there.
+
+| Old name | OpenTelemetry name | Scrape name |
+|---|---|---|
+| `abfs_server_requests_total` | `abfs.server.requests` | same as old |
+| `abfs_server_requests_in_flight` | `abfs.server.active_requests` | `abfs_server_active_requests` |
+| `abfs_server_headers_keys_total` | `abfs.server.headers.keys` | same as old |
+| `abfs_server_headers_batch_keys` | `abfs.server.headers.batch_keys` | same as old |
+| `abfs_server_object_bytes_total` | `abfs.server.object.io` | `abfs_server_object_io_bytes_total` |
+| `abfs_pusher_pushes_total` | `abfs.pusher.pushes` | same as old |
+| `abfs_pusher_push_duration_seconds` | `abfs.pusher.push.duration` | same as old |
+| `abfs_pusher_projects` | `abfs.pusher.project.count` | `abfs_pusher_project_count` |
+| `abfs_pusher_pool_projects` | `abfs.pusher.pool.project.count` | `abfs_pusher_pool_project_count` |
+| `abfs_pusher_projects_failing` | `abfs.pusher.failing_project.count` | `abfs_pusher_failing_project_count` |
+| `abfs_pusher_oldest_success_age_seconds` | `abfs.pusher.oldest_success.age` | same as old |
+| `abfs_pusher_mirror_bytes` | `abfs.pusher.mirror.size` | `abfs_pusher_mirror_size_bytes` |
+| `abfs_pusher_projects_without_mirror` | `abfs.pusher.unmirrored_project.count` | `abfs_pusher_unmirrored_project_count` |
+| `abfs_pusher_dagsync_requests` | `abfs.pusher.dagsync.request.count` | `abfs_pusher_dagsync_request_count` |
+| `abfs_pusher_transferred_bytes_total` | `abfs.pusher.io` | `abfs_pusher_io_bytes_total` |
+| `abfs_pusher_repos` | `abfs.pusher.repo.count` | `abfs_pusher_repo_count` |
+| `abfs_pusher_repos_failing` | `abfs.pusher.failing_repo.count` | `abfs_pusher_failing_repo_count` |
+| `abfs_cacheman_server_rpc_oldest_age_seconds` | `abfs.cacheman.server_rpc.oldest.age` | same as old |
+| `abfs_cacheman_fetch_queue_wait_seconds` | `abfs.cacheman.fetch.wait_time` | `abfs_cacheman_fetch_wait_time_seconds` |
+| `abfs_cacheman_fetch_duration_seconds` | `abfs.cacheman.fetch.duration` | same as old |
+| `abfs_build_steps_total` | `abfs.build.steps` | same as old |
+| `abfs_build_cache_miss_reasons_total` | `abfs.build.cache.lookup_misses` | `abfs_build_cache_lookup_misses_total` |
+| `abfs_build_steps_not_looked_up_total` | `abfs.build.steps.not_looked_up` | same as old |
+| `abfs_build_cache_rejected_responses_total` | `abfs.build.cache.rejected_responses` | same as old |
+| `abfs_build_step_run_seconds_total` | `abfs.build.step.time` | `abfs_build_step_time_seconds_total` |
+| `abfs_build_cache_saved_cpu_seconds_total` | `abfs.build.cache.saved_cpu_time` | `abfs_build_cache_saved_cpu_time_seconds_total` |
+| `abfs_build_cache_time_hit_ratio` | `abfs.build.cache.time_hit.ratio` | same as old |
+| `abfs_build_ninja_runs_active` | `abfs.build.active_ninja_runs` | `abfs_build_active_ninja_runs` |
+| `abfs_build_progress_stall_seconds` | `abfs.build.progress.stall` | same as old |
+| `abfs_build_cache_checks_in_flight` | `abfs.build.cache.active_checks` | `abfs_build_cache_active_checks` |
