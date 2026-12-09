@@ -52,7 +52,7 @@ spec:
           annotations:
             summary: No pusher reports metrics.
 {{- end }}
-{{- if and .Values.alerts.enabled .Values.gcCollector.enabled }}
+{{- if and .Values.alerts.enabled .Values.gcCollector.enabled .Values.otel.enabled }}
 {{- /* The collector's end-of-cycle gauge, labels mode and result; the one place of its name. */}}
 {{- $end := "abfs_gc_cycle_end_timestamp_seconds" }}
 {{- $window := printf "%dh" (add 24 (div (include "abfs.gcCollector.startingDeadlineSeconds" .) 3600) (div (add .Values.gcCollector.deadlineSeconds 3599) 3600) 1) }}
