@@ -128,6 +128,18 @@ template:
 	  echo "FAIL: ci.enabled=false still renders AbfsCachemanRestarted" >&2; exit 1; \
 	fi; \
 	echo "OK: AbfsCachemanRestarted matches cacheman in abfs-ci and only renders with ci.enabled"; \
+	ao=$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set otel.enabled=true); \
+	for w in '{__name__="abfs.pusher.project.count"}' '{__name__="abfs.pusher.pool.project.count"}' \
+	    '{__name__="abfs.build.progress.stall"'; do \
+	  grep -qF -- "$$w" <<<"$$ao" || { echo "FAIL: the alert rules lack '$$w'" >&2; exit 1; }; \
+	done; \
+	if grep -qE 'abfs_pusher_projects|abfs_pusher_pool_projects|abfs_build_progress_stall_seconds' <<<"$$ao"; then \
+	  echo "FAIL: the alert rules still name a metric by its old name" >&2; exit 1; \
+	fi; \
+	if show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set otel.enabled=false | grep -qxF '  name: abfs-pusher'; then \
+	  echo "FAIL: otel.enabled=false still renders the abfs-pusher Rules" >&2; exit 1; \
+	fi; \
+	echo "OK: the pusher and build alerts select the OpenTelemetry names with __name__, name no old metric, and the pusher Rules only render with otel.enabled"; \
 	r=$$(awk '/^        - alert: AbfsBigtableStorageHigh$$/ { c = 1; print; next } /^        - (alert|record):|^---$$/ { c = 0 } c' <<<"$$ar"); \
 	for w in '            bigtable_googleapis_com:cluster_autoscaling_storage_utilization_at_max{monitored_resource="bigtable_cluster",' \
 	    '            project_id="example-project", instance="abfs-objects"} > 0.7' '          for: 15m'; do \

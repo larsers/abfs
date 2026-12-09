@@ -144,7 +144,7 @@ Upgrade the server before the clients. A server refuses a client older than it s
 | Stuck builds | `alerts.enabled` rule `AbfsBuildStalled`, `abfs.build.progress.stall` and `abfs.build.cache.active_checks` | a build that runs no step and makes no progress, and whether it waits in ninja or on cacheman |
 | cacheman memory | the VerticalPodAutoscaler `abfs-cacheman` ([configuration](configuration.md#right-sizing)) | the memory request that cacheman needs under your load |
 
-Every workload sends OpenTelemetry metrics and traces to `otel.endpoint`. Managed Service for Prometheus keeps the OpenTelemetry names of these metrics as they are, with dots and without a unit or `_total` suffix, so PromQL names them with `__name__`: `max by (instance) ({__name__="abfs.build.progress.stall", builders="idle"})`. A histogram adds `_bucket`, `_count` and `_sum` to its name. Metric names with underscores, such as `abfs_server_serving`, are queried as they are. `job` is the daemon's service name: `abfs-server`, `abfs-git-pusher` or `abfs-cacheman`.
+Every workload sends OpenTelemetry metrics to `otel.endpoint`. Only the server and the pushers send traces as well; the other workloads leave `OTEL_TRACES_EXPORTER` unset. Managed Service for Prometheus keeps the OpenTelemetry names of these metrics as they are, with dots and without a unit or `_total` suffix, so PromQL names them with `__name__`: `max by (instance) ({__name__="abfs.build.progress.stall", builders="idle"})`. A histogram adds `_bucket`, `_count` and `_sum` to its name. Metric names with underscores, such as `abfs_server_serving`, are queried as they are. `job` is the daemon's service name: `abfs-server`, `abfs-git-pusher` or `abfs-cacheman`.
 
 ## Not covered
 
