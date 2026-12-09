@@ -122,7 +122,7 @@ The pusher reports its gauges and up-down counters only after it has loaded its 
 | `abfs.pusher.mirror.size` | `abfs_pusher_mirror_size_bytes` | up-down counter, `By` | `seeded` | Size of the pack files in the local mirrors, read from disk every 30 s; loose objects are not counted |
 | `abfs.pusher.unmirrored_project.count` | `abfs_pusher_unmirrored_project_count` | up-down counter, `{project}` | | Own projects whose local mirror is not initialized yet |
 | `abfs.pusher.dagsync.request.count` | `abfs_pusher_dagsync_request_count` | up-down counter, `{request}` | `state`, `type` | dagsync upload requests of the pushes that are uploading; a pair seen once reports 0 while no push uploads |
-| `abfs.pusher.io` | `abfs_pusher_io_bytes_total` | counter, `By` | `direction` (`sent`, `received`) | Message bytes to and from the ABFS server |
+| `abfs.pusher.io` | `abfs_pusher_io_bytes_total` | counter, `By` | `direction` (`sent`, `received`) | Message bytes to and from the ABFS server; no exemplars on purpose, since it is recorded per gRPC message without the push context, which keeps the exemplar reservoir from being locked on every object chunk |
 | `abfs.pusher.repo.count` | `abfs_pusher_repo_count` | up-down counter, `{repo}` | `listed` | Watched manifest repositories, by whether they were ever listed |
 | `abfs.pusher.failing_repo.count` | `abfs_pusher_failing_repo_count` | up-down counter, `{repo}` | | Watched manifest repositories whose last listing failed |
 
