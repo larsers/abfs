@@ -98,6 +98,8 @@ type ABFSBackend struct {
 	failedsLock     sync.Mutex
 	faileds         []*FailedStep
 	steps           stepCounter
+	progress        buildProgress
+	reporter        *progressReporter
 	ninjaEntryFile  string
 	ninjaFiles      []string
 	hashFetchC      chan HashFetchReq
@@ -431,6 +433,7 @@ func (c *ABFSBackend) BuildInit(engine *build.Engine) error {
 	}
 
 	c.log.Infof("Starting ABFS build with ninjago to build %s...", strings.Join(c.graph.GoalTargets, ","))
+	c.startProgressReporter()
 	return nil
 }
 
@@ -457,6 +460,7 @@ func (c *ABFSBackend) evalReqResp(reqHash, respHash entities.Hash) (req *binding
 
 // IsClean implements backends.Backend.
 func (c *ABFSBackend) IsClean(step *build.Step) (bool, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.clean))
 	if step.IsPhonyOutput() { // phony-output is always dirty
 		return false, nil
 	}
@@ -555,6 +559,7 @@ func (c *ABFSBackend) ApplyIfCached(step *build.Step) (bool, error) {
 }
 
 func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed bool) (bool, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.lookup))
 	eval.cacheStart = time.Now()
 	defer func() {
 		eval.cacheEnd = time.Now()
@@ -858,6 +863,7 @@ func (c *ABFSBackend) eval(ctx context.Context, step *build.Step, runType ninjal
 }
 
 func (c *ABFSBackend) exec(ctx context.Context, eval *Eval, runType ninjalog.RunType) (*binding.EvalResponse, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.builders))
 	switch runType {
 	case ninjalog.RunTypeLocalNoTap:
 		return c.execNoTapLocal(ctx, eval)
@@ -1119,6 +1125,7 @@ func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputs *[]entitie
 }
 
 func (c *ABFSBackend) toEvalRequest(step *build.Step) (*binding.EvalRequest, error) {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	b := step.Node.Build
 
 	if err := c.reqHashForInput(b); err != nil {
@@ -1209,6 +1216,7 @@ func (c *ABFSBackend) MkdirAll(dir string) error {
 
 // CreateDirs implements backends.Backend.
 func (c *ABFSBackend) CreateDirs(step *build.Step) error {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	if c.dryRun {
 		return nil
 	}
@@ -1230,6 +1238,7 @@ func (c *ABFSBackend) CreateDirs(step *build.Step) error {
 
 // CreateRSP implements backends.Backend.
 func (c *ABFSBackend) CreateRSP(step *build.Step) error {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	if c.dryRun {
 		return nil
 	}
@@ -1270,6 +1279,7 @@ func (c *ABFSBackend) FinalizeStep(step *build.Step) {
 
 // FinalizeBuild implements backends.Backend.
 func (c *ABFSBackend) FinalizeBuild(err error) error {
+	c.stopProgressReporter()
 	close(c.hashFetchC)
 	c.pendingJobs.Wait()
 

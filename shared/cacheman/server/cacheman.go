@@ -273,6 +273,10 @@ type CacheMan struct {
 	fetchDurationHist  metrics.Histogram
 	serverRPCs         inFlightRPCs
 	serverRPCAgeGauge  metrics.Gauge
+	buildRuns          buildRuns
+
+	// recordMetrics is decided when Serve starts; a config change does not turn it on or off.
+	recordMetrics atomic.Bool
 }
 
 func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
@@ -413,6 +417,23 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 			"Age of the oldest RPC that cacheman has open to the ABFS server, 0 when none is open.",
 			nil,
 		),
+		buildRuns: buildRuns{
+			runsGauge: provider.NewGauge(
+				"abfs_build_ninja_runs_active",
+				"Number of ninja runs on the node that reported their progress in the last 3 report intervals.",
+				nil,
+			),
+			stallGauge: provider.NewGauge(
+				"abfs_build_progress_stall_seconds",
+				"Longest time a ninja run on the node has gone without progress, by whether any of its builders runs a step, 0 when no run is in that class.",
+				[]string{"builders"},
+			),
+			checksGauge: provider.NewGauge(
+				"abfs_build_cache_checks_in_flight",
+				"Number of cache checks open in the ninja runs on the node, by phase.",
+				[]string{"phase"},
+			),
+		},
 	}
 	inst.RegisterConfigChange(func(config *instance.Config) {
 		c.incomingConfig.Store(config)
@@ -2068,7 +2089,7 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 }
 
 func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
-	if c.config == nil || !c.config.RecordClientMetrics {
+	if !c.recordMetrics.Load() {
 		return
 	}
 
@@ -2080,17 +2101,7 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			var rssBytes uint64
-			if p, err := procfs.Self(); err == nil {
-				if stat, err := p.Stat(); err == nil {
-					rssBytes = uint64(stat.ResidentMemory())
-				}
-			}
-
-			c.memGauge.Set(float64(rssBytes))
-			c.cacheSizeGauge.Set(float64(c.index.TotalSize()))
-			c.evictionGauge.Set(float64(c.index.EvictCount()))
-			c.serverRPCAgeGauge.Set(c.serverRPCs.oldestAge(time.Now()).Seconds())
+			c.setPeriodicGauges(time.Now())
 
 			pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			if err := c.provider.Push(pushCtx); err != nil {
@@ -2099,6 +2110,22 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 			cancel()
 		}
 	}
+}
+
+// setPeriodicGauges sets the gauges that cacheman updates before each metrics push.
+func (c *CacheMan) setPeriodicGauges(now time.Time) {
+	var rssBytes uint64
+	if p, err := procfs.Self(); err == nil {
+		if stat, err := p.Stat(); err == nil {
+			rssBytes = uint64(stat.ResidentMemory())
+		}
+	}
+
+	c.memGauge.Set(float64(rssBytes))
+	c.cacheSizeGauge.Set(float64(c.index.TotalSize()))
+	c.evictionGauge.Set(float64(c.index.EvictCount()))
+	c.serverRPCAgeGauge.Set(c.serverRPCs.oldestAge(now).Seconds())
+	c.setBuildProgressGauges(now)
 }
 
 func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
@@ -2312,6 +2339,7 @@ func (c *CacheMan) checkCreds(ctx context.Context) error {
 }
 
 func (c *CacheMan) Serve(ctx context.Context) error {
+	c.recordMetrics.Store(c.config != nil && c.config.RecordClientMetrics)
 	c.printer.Printf("Listening on %s...\n", c.socket.Addr())
 
 	c.startLocalWriteCheck(ctx)
