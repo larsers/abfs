@@ -108,6 +108,7 @@ func (c *gitPusherCmd) run(ctx context.Context) error {
 		ServerWaitTimeout: config.EffectiveServerWaitTimeout(),
 		ClientHandler:     c.ClientHandler,
 		TracerProvider:    c.TracerProvider,
+		MeterProvider:     c.MeterProvider,
 	})
 
 	return pusher.Run(ctx)

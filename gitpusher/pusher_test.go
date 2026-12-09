@@ -28,12 +28,13 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/google/abfs/binding"
 	shellgit "github.com/google/abfs/git"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
@@ -372,10 +373,9 @@ func TestPusher_StatDuringPush(t *testing.T) {
 		remoteName: "origin",
 		state:      PushStateInitialized,
 		lastStatus: &binding.ProjectStatus{},
-		telemetry:  newPusherTelemetry(tracenoop.NewTracerProvider()),
 	}
-	b := newRecordingBackend()
-	p.metrics = newPusherMetrics(metrics.WrapBackend(b))
+	tel, reader := newMeteredTelemetry(t)
+	p.telemetry = tel
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -394,7 +394,7 @@ func TestPusher_StatDuringPush(t *testing.T) {
 	require.NotEmpty(t, stat.LastError)
 	require.Empty(t, stat.LastUpload, "a project that never pushed has no last upload")
 	require.Equal(t, int64(0), stat.MirrorBytes, "an empty mirror has no packs")
-	require.Equal(t, 3.0, b.value("abfs_pusher_pushes_total", "error"))
+	requireValue(t, 3, collectMetrics(t, reader)["abfs.pusher.pushes"], attribute.String("result", "error"))
 }
 
 // blockingServer blocks the upload of one object until the context of the
@@ -447,7 +447,7 @@ func newUpstreamRepo(t *testing.T, content []byte) (string, entities.Hash) {
 	return upstreamDir, entities.NewHash(runGit(worktreeDir, "rev-parse", "HEAD"))
 }
 
-func newTestPusher(dirPath, url string, client remote.RemoteCloser) *pusher {
+func newTestPusher(t *testing.T, dirPath, url string, client remote.RemoteCloser) *pusher {
 	return &pusher{
 		config: &ProjectConfig{
 			Server:  "example.com",
@@ -468,7 +468,7 @@ func newTestPusher(dirPath, url string, client remote.RemoteCloser) *pusher {
 		state:          PushStateCreated,
 		shgit:          &shellgit.ShellGit{BinPath: "git"},
 		deepTreeMap:    make(map[entities.Hash]entities.Hash),
-		telemetry:      newPusherTelemetry(tracenoop.NewTracerProvider()),
+		telemetry:      newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider()),
 	}
 }
 
@@ -487,7 +487,7 @@ func TestPush_CancelledDuringUpload(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pushErr := make(chan error, 1)
 	go func() {
-		pushErr <- newTestPusher(dirPath, upstreamDir, blocking).Push(ctx)
+		pushErr <- newTestPusher(t, dirPath, upstreamDir, blocking).Push(ctx)
 	}()
 	select {
 	case <-blocking.blocked:
@@ -504,7 +504,7 @@ func TestPush_CancelledDuringUpload(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, entities.ZeroHash, refs[0])
 
-	require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 	refs, err = server.GetRefs(context.Background(), "example.com", "repo", []string{"refs/heads/main"})
 	require.NoError(t, err)
 	require.Equal(t, head, refs[0])
@@ -550,7 +550,7 @@ func TestPush_CancelledDuringPutRefs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pushErr := make(chan error, 1)
 	go func() {
-		pushErr <- newTestPusher(dirPath, upstreamDir, blocking).Push(ctx)
+		pushErr <- newTestPusher(t, dirPath, upstreamDir, blocking).Push(ctx)
 	}()
 	select {
 	case <-blocking.blocked:
@@ -578,7 +578,7 @@ func TestPush_CancelledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.ErrorIs(t, newTestPusher(dirPath, upstreamDir, server).Push(ctx), context.Canceled)
+	require.ErrorIs(t, newTestPusher(t, dirPath, upstreamDir, server).Push(ctx), context.Canceled)
 
 	pushedRefs, err := readPushedRefs(filepath.Join(dirPath, pushedRefsFile))
 	require.NoError(t, err)
@@ -596,7 +596,7 @@ func TestPush_PushedRefsMissingOnServer(t *testing.T) {
 	require.NoError(t, ensureGitRepo(dirPath))
 	require.NoError(t, writePushedRefs(filepath.Join(dirPath, pushedRefsFile), map[string]entities.Hash{"refs/heads/main": head}))
 
-	require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 	refs, err := server.GetRefs(context.Background(), "example.com", "repo", []string{"refs/heads/main"})
 	require.NoError(t, err)
 	require.Equal(t, head, refs[0])
@@ -691,7 +691,7 @@ func TestCheckPushedRefs(t *testing.T) {
 			fileName := filepath.Join(dirPath, pushedRefsFile)
 			require.NoError(t, writePushedRefs(fileName, recorded))
 
-			p := newTestPusher(dirPath, "", &refsServer{refs: tt.server, err: tt.err, short: tt.short})
+			p := newTestPusher(t, dirPath, "", &refsServer{refs: tt.server, err: tt.err, short: tt.short})
 
 			err := p.checkPushedRefs(context.Background())
 			if tt.wantErr {
@@ -728,7 +728,7 @@ func TestCheckPushedRefs_Chunked(t *testing.T) {
 	require.NoError(t, server.PutRefs(context.Background(), "example.com", "repo", refHashes))
 	require.NoError(t, writePushedRefs(fileName, recorded))
 
-	require.NoError(t, newTestPusher(dirPath, "", server).checkPushedRefs(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, "", server).checkPushedRefs(context.Background()))
 	require.Equal(t, 3, server.getRefsCalls)
 	require.Equal(t, pushedRefsCheckChunkSize, server.maxNames)
 	got, err := readPushedRefs(fileName)
@@ -758,7 +758,7 @@ func TestPush_PushedRefsCheckRetried(t *testing.T) {
 	require.NoError(t, ensureGitRepo(dirPath))
 	require.NoError(t, writePushedRefs(filepath.Join(dirPath, pushedRefsFile), map[string]entities.Hash{"refs/heads/main": head}))
 
-	p := newTestPusher(dirPath, upstreamDir, server)
+	p := newTestPusher(t, dirPath, upstreamDir, server)
 	require.NoError(t, p.Push(context.Background()))
 	require.False(t, p.pushedRefsChecked)
 
@@ -790,7 +790,7 @@ func TestPush_PushedRefsDifferOnServer(t *testing.T) {
 
 			dirPath := filepath.Join(t.TempDir(), "repo.git")
 			server := inmemory.New()
-			require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+			require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 
 			if !tt.serverHasLocal {
 				content := []byte("not in the local repository")
@@ -809,7 +809,7 @@ func TestPush_PushedRefsDifferOnServer(t *testing.T) {
 			out, err = gitCmd.CombinedOutput()
 			require.NoError(t, err, string(out))
 
-			require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+			require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 			refs, err := server.GetRefs(context.Background(), "example.com", "repo", []string{"refs/heads/main", "refs/heads/x"})
 			require.NoError(t, err)
 			require.Equal(t, []entities.Hash{head, entities.ZeroHash}, refs)
@@ -824,7 +824,7 @@ func TestPush_PushedRefsUnknownAfterRestart(t *testing.T) {
 	upstreamDir, head := newUpstreamRepo(t, []byte("content of a restarted pusher"))
 	dirPath := filepath.Join(t.TempDir(), "repo.git")
 	server := inmemory.New()
-	require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 
 	content := []byte("not in the local repository")
 	hash := objects.HashBlobBytes(content)
@@ -836,7 +836,7 @@ func TestPush_PushedRefsUnknownAfterRestart(t *testing.T) {
 		"refs/heads/x":    hash,
 	}))
 
-	require.NoError(t, newTestPusher(dirPath, upstreamDir, server).Push(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, upstreamDir, server).Push(context.Background()))
 	refs, err := server.GetRefs(context.Background(), "example.com", "repo", []string{"refs/heads/main", "refs/heads/x"})
 	require.NoError(t, err)
 	require.Equal(t, []entities.Hash{head, entities.ZeroHash}, refs)
@@ -859,7 +859,7 @@ func TestPush_CorrectedRefHelperObjects(t *testing.T) {
 	upstreamDir, head := newUpstreamRepo(t, []byte("content of a corrected branch"))
 	dirPath := filepath.Join(t.TempDir(), "repo.git")
 	server := inmemory.New()
-	require.NoError(t, newTestPusher(dirPath, upstreamDir, &noMapsServer{InMemoryServer: server}).Push(context.Background()))
+	require.NoError(t, newTestPusher(t, dirPath, upstreamDir, &noMapsServer{InMemoryServer: server}).Push(context.Background()))
 
 	gitCmd := exec.Command("git", "rev-parse", head.String()+"^{tree}")
 	gitCmd.Dir = upstreamDir
@@ -879,7 +879,7 @@ func TestPush_CorrectedRefHelperObjects(t *testing.T) {
 		"refs/heads/main": entities.NewHash("2222222222222222222222222222222222222222"),
 	}))
 
-	p := newTestPusher(dirPath, upstreamDir, server)
+	p := newTestPusher(t, dirPath, upstreamDir, server)
 	require.NoError(t, p.Push(context.Background()))
 	results, err = server.MapResults(context.Background(), request.Hash)
 	require.NoError(t, err)

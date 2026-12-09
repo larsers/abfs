@@ -58,6 +58,7 @@ type RepoWatcher struct {
 	lastErr          error
 	lastManifestRead time.Time
 	lastReport       atomic.Pointer[listingReport]
+	rec              repoRecord
 }
 
 type RepoWatcherState int
@@ -90,7 +91,7 @@ func (s RepoWatcherState) String() string {
 func newRepoWatcher(config *RepoConfig, g *GitPusher) ProjectLister {
 	dirPath := path.Join(g.projectStoragePath, "manifest", config.Manifest.Server, config.Manifest.Project+".git")
 
-	return &RepoWatcher{
+	w := &RepoWatcher{
 		config:         config,
 		dirPath:        dirPath,
 		remoteName:     defaultRemoteName,
@@ -98,6 +99,8 @@ func newRepoWatcher(config *RepoConfig, g *GitPusher) ProjectLister {
 		pushedRefsFile: path.Join(dirPath, pushedRefsFile),
 		shgit:          g.shgit,
 	}
+	g.telemetry.watchRepo(config.Name(), &w.rec)
+	return w
 }
 
 // Stat implements ProjectLister.
@@ -122,7 +125,6 @@ func (m *RepoWatcher) Stat() RepoStat {
 		FetchStart:    m.listStart.Format(time.RFC3339),
 		FetchDuration: m.listDuration.Seconds(),
 		LastError:     lastErr,
-		lastSuccess:   m.lastSuccess,
 	}
 	if !m.lastSuccess.IsZero() {
 		stat.LastSuccess = m.lastSuccess.Format(time.RFC3339)
@@ -172,6 +174,7 @@ func (m *RepoWatcher) ListProjects(ctx context.Context) (projects []*ProjectConf
 		m.statMu.Lock()
 		defer m.statMu.Unlock()
 		m.lastErr = err
+		m.rec.failing.Store(err != nil)
 	}()
 
 	if m.state == RepoWatcherCreated {
@@ -265,6 +268,7 @@ func (m *RepoWatcher) ListProjects(ctx context.Context) (projects []*ProjectConf
 	m.statMu.Lock()
 	m.lastSuccess = time.Now()
 	m.statMu.Unlock()
+	m.rec.listed.Store(true)
 	return result, nil
 }
 

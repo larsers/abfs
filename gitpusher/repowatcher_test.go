@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	shellgit "github.com/google/abfs/git"
 )
@@ -367,7 +369,11 @@ func newTestRepoWatcher(t *testing.T, u *manifestUpstream, files ...ManifestFile
 		Files:   files,
 	}}
 	require.NoError(t, config.Validate())
-	g := &GitPusher{projectStoragePath: t.TempDir(), shgit: shellgit.NewShellGit("/usr/bin/git")}
+	g := &GitPusher{
+		projectStoragePath: t.TempDir(),
+		shgit:              shellgit.NewShellGit("/usr/bin/git"),
+		telemetry:          newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider()),
+	}
 	return newRepoWatcher(config, g).(*RepoWatcher)
 }
 

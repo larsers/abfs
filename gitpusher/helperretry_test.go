@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -166,7 +167,7 @@ func newHelperFixture(t *testing.T) *helperFixture {
 		shgit:          &shellgit.ShellGit{BinPath: "git"},
 		deepTreeMap:    make(map[entities.Hash]entities.Hash),
 		lastPackPushed: time.Now(),
-		telemetry:      newPusherTelemetry(tracenoop.NewTracerProvider()),
+		telemetry:      newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider()),
 	}
 	f.commit()
 	require.NoError(f.p.Push(context.Background()))

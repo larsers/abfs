@@ -53,8 +53,6 @@ type PusherStat struct {
 	LastError    string
 	MirrorBytes  int64
 	DagSync      *dagsync.Stats
-
-	lastPushed time.Time
 }
 
 type pushersScheduler struct {
@@ -408,13 +406,6 @@ func (s *pushersScheduler) Projects() []string {
 }
 
 func (s *pushersScheduler) ProjectsStats() []PusherStat {
-	stats, _ := s.projectsStats()
-	return stats
-}
-
-// projectsStats returns the stats of this worker's pushers and the number of
-// projects in the whole pool, read under one lock.
-func (s *pushersScheduler) projectsStats() ([]PusherStat, int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -422,7 +413,20 @@ func (s *pushersScheduler) projectsStats() ([]PusherStat, int) {
 	for _, s := range s.pushers {
 		stats = append(stats, s.pusher.Stat())
 	}
-	return stats, len(s.projects)
+	return stats
+}
+
+// pushersAndPoolSize returns this worker's pushers and the number of projects
+// in the whole pool, read under one lock.
+func (s *pushersScheduler) pushersAndPoolSize() ([]Pusher, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pushers := make([]Pusher, 0, len(s.pushers))
+	for _, pp := range s.pushers {
+		pushers = append(pushers, pp.pusher)
+	}
+	return pushers, len(s.projects)
 }
 
 func (s *pushersScheduler) cancelAll() {
