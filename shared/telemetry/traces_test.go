@@ -17,8 +17,10 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +36,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	collectormetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/google/abfs/shared/telemetry/keys"
 )
@@ -317,11 +321,50 @@ func TestPropagator(t *testing.T) {
 	require.Contains(carrier["traceparent"], span.SpanContext().TraceID().String())
 }
 
-// otlpCollector counts the OTLP/HTTP exports it receives per signal. With
-// hang set, it answers no request until the test ends.
+// otlpCollector counts the OTLP/HTTP exports it receives per signal and keeps
+// the metric requests. With hang set, it answers no request until the test
+// ends.
 type otlpCollector struct {
 	traces  atomic.Int32
 	metrics atomic.Int32
+
+	mu            sync.Mutex
+	metricsBodies [][]byte
+}
+
+// exportedMetrics decodes the metric requests and returns the attribute keys
+// of the points of each metric name.
+func (c *otlpCollector) exportedMetrics(t *testing.T) map[string]map[string]bool {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	metrics := make(map[string]map[string]bool)
+	for _, body := range c.metricsBodies {
+		var req collectormetricpb.ExportMetricsServiceRequest
+		require.NoError(t, proto.Unmarshal(body, &req), "error decoding a metric request")
+		for _, rm := range req.GetResourceMetrics() {
+			for _, sm := range rm.GetScopeMetrics() {
+				for _, m := range sm.GetMetrics() {
+					attrs, ok := metrics[m.GetName()]
+					if !ok {
+						attrs = make(map[string]bool)
+						metrics[m.GetName()] = attrs
+					}
+					for _, dp := range m.GetSum().GetDataPoints() {
+						for _, kv := range dp.GetAttributes() {
+							attrs[kv.GetKey()] = true
+						}
+					}
+					for _, dp := range m.GetGauge().GetDataPoints() {
+						for _, kv := range dp.GetAttributes() {
+							attrs[kv.GetKey()] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return metrics
 }
 
 func newOTLPCollector(t *testing.T, hang bool) *otlpCollector {
@@ -333,6 +376,10 @@ func newOTLPCollector(t *testing.T, hang bool) *otlpCollector {
 			c.traces.Add(1)
 		case "/v1/metrics":
 			c.metrics.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			c.mu.Lock()
+			c.metricsBodies = append(c.metricsBodies, body)
+			c.mu.Unlock()
 		}
 		if hang {
 			select {

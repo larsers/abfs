@@ -56,6 +56,9 @@ type Config struct {
 	Instance   string
 	Metrics    bool
 	Attributes []attribute.KeyValue
+	// RuntimeMetrics reports the Go runtime metrics of a daemon. Setup ignores
+	// it for other commands, since it would build their lazy pipeline.
+	RuntimeMetrics bool
 }
 
 // Telemetry holds what Setup built. A nil handler is not needed.
@@ -154,6 +157,11 @@ func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 			default:
 				t.MeterProvider = p.provider
 				t.shutdowns = append(t.shutdowns, p.shutdown)
+				if cfg.RuntimeMetrics {
+					if err := startRuntimeMetrics(p.provider); err != nil {
+						errs = append(errs, fmt.Errorf("failed to set up metrics: %w", err))
+					}
+				}
 			}
 		} else {
 			lazy := newLazyMeterProvider(func() (*meterPipeline, error) {
