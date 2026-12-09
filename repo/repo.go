@@ -241,7 +241,7 @@ func (r *Repo) manifestFileAt(ctx context.Context, commitHash entities.Hash, man
 	r.rootHash = entities.Hash(commit.TreeHash)
 	manifestHash, err := bindcas.ResolveToHash(r.store, r.rootHash, manifestFile)
 	if err != nil {
-		return entities.Hash{}, fmt.Errorf("cannot get file %q from %s: %s", manifestFile, commitHash, err)
+		return entities.Hash{}, fmt.Errorf("cannot get file %q from %s: %w", manifestFile, commitHash, err)
 	}
 	return manifestHash, nil
 }
@@ -353,7 +353,7 @@ func (r *Repo) manifestFromBlobHash(ctx context.Context, manifestHash entities.H
 func (r *Repo) readManifest(ctx context.Context, manifestHash entities.Hash) (*manifest.Manifest, error) {
 	manBytes, err := store.ReadAllBlob(ctx, r.store, manifestHash)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read default.xml (blob=%s): %s", manifestHash, err)
+		return nil, fmt.Errorf("cannot read default.xml (blob=%s): %w", manifestHash, err)
 	}
 
 	return manifest.Parse(manBytes)

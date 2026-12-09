@@ -355,7 +355,7 @@ func TestRun_TimeoutBoundsACheck(t *testing.T) {
 			c := &readyCmd{wait: wait, output: path, timeout: 20 * time.Millisecond, interval: time.Millisecond}
 			err := c.run(context.Background(), func(ctx context.Context) (*report, error) {
 				<-ctx.Done()
-				return nil, fmt.Errorf("cannot load manifest commit: %s", ctx.Err())
+				return nil, fmt.Errorf("cannot load manifest commit: %w", ctx.Err())
 			})
 			requireExitCode(t, 1, err)
 			require.NoFileExists(t, path)
@@ -414,8 +414,7 @@ func TestCheck_DeadlineReachesTreeReads(t *testing.T) {
 	defer cancel()
 
 	_, err := check(ctx, &stallingServer{newServer(t)}, testOpts("main"))
-	// repo formats this error with %s, which cuts the chain.
-	require.ErrorContains(err, context.DeadlineExceeded.Error())
+	require.ErrorIs(err, context.DeadlineExceeded)
 }
 
 func TestRun_OutputWrittenWhenReady(t *testing.T) {

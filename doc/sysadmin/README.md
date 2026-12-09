@@ -428,7 +428,7 @@ Some things to know:
 
 - It takes `-b` as a branch name under `refs/heads/`. Tags and commit hashes are not accepted.
 - `abfs mount --fallback-to-git` clones projects that are missing from ABFS with git.
-- With `--tmp-ws` or `--ws`, a group filter that names a group both ways (`-g -tools,tools`) selects differently.
+- With `--tmp-ws` or `--ws`, an exclude in `-g` wins over a later include (`-g -tools,tools`), so the mount can select fewer projects.
 
 ### Release branches
 
