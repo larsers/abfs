@@ -111,6 +111,9 @@ spec:
               value: {{ div (mul $mem 9) 10 | quote }}
             - name: HOME
               value: /tmp
+            # abfs needs a user name; the image has no passwd entry for 65532.
+            - name: USER
+              value: abfs-server
             {{- include "abfs.otelEnv" (dict "root" . "queue" 32768 "traces" true) | trim | nindent 12 }}
           ports:
             - name: grpc

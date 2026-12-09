@@ -178,3 +178,28 @@ spec:
             summary: Bigtable storage is over 70 % of what the cluster holds at its maximum node count; writes stop at 100 %. Raise maxNodes.
     {{- end }}
 {{- end }}
+{{- if and .Values.alerts.enabled .Values.ci.enabled .Values.otel.enabled }}
+---
+# A build whose builders run no step and that reports no progress for 10 minutes is stuck
+# inside ninja or waiting on something that never answers. cacheman reports the longest
+# such stall per node; the open cache checks by phase in abfs_build_cache_checks_in_flight
+# tell where it waits. The rule lives in the CI namespace, where cacheman's metrics are.
+apiVersion: monitoring.googleapis.com/v1
+kind: Rules
+metadata:
+  name: abfs-builds
+  namespace: {{ .Values.ci.namespace }}
+  labels:
+    {{- include "abfs.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: abfs-builds
+      interval: 60s
+      rules:
+        - alert: AbfsBuildStalled
+          expr: max by (instance) (abfs_build_progress_stall_seconds{builders="idle"}) > 600
+          labels:
+            severity: warning
+          annotations:
+            summary: A build on this node has run no step and made no progress for over 10 minutes; check abfs_build_cache_checks_in_flight and the build log.
+{{- end }}

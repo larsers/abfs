@@ -18,7 +18,7 @@ NET_P=$P                        # the project of the network: $P, or the host pr
 NET=example-network             # the VPC network
 SUBNET=example-subnet           # the cluster's subnet in $REGION
 CLUSTER=abfs                    # the cluster name
-GKE_VERSION=1.37.2-gke.1325000  # see step 3
+GKE_VERSION=1.37.2-gke.1803000  # see step 3
 AR=abfs                         # the Artifact Registry repository
 REG=$REGION-docker.pkg.dev/$P/$AR
 PSC_IP=10.100.0.5               # a free address for the Private Service Connect endpoint
@@ -97,10 +97,10 @@ It lists all nine. In a Shared VPC, run it with `--project $NET_P` too; it lists
 
 ## 3. GKE version for the CI nodes
 
-With the default `ci.casfs.provider: image`, the COS node image must ship casfs 0.1.24 or later ([GKE version for the CI nodes](prerequisites.md#gke-version-for-the-ci-nodes)). `1.37.2-gke.1325000` (Rapid) uses `cos-133-19999-44-193`, which does. For another version, find its COS image in the GKE release notes and check it, with the build number in dots:
+With the default `ci.casfs.provider: image`, the COS node image must ship casfs 0.1.24 or later ([GKE version for the CI nodes](prerequisites.md#gke-version-for-the-ci-nodes)). `1.37.2-gke.1803000` (Rapid) uses `cos-133-19999-44-261`, which does. Rapid versions leave the channel within weeks; when the example is no longer listed, take the newest patch of the same minor version. For another version, find its COS image in the GKE release notes and check it, with the build number in dots:
 
 ```sh
-gcloud storage cat gs://cos-tools/19999.44.193/cos-package-info.json \
+gcloud storage cat gs://cos-tools/19999.44.261/cos-package-info.json \
   | jq -c '.installedPackages[] | select(.name == "casfs")'
 gcloud container get-server-config --location $REGION --project $P \
   --flatten channels --filter 'channels.channel=RAPID' --format 'value(channels.validVersions)'

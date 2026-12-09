@@ -44,7 +44,7 @@ Ask for each; say which defaults they may keep.
 - What the network has (step 4.0): private zones for `googleapis.com`, `pkg.dev`, `gcr.io`, endpoints for Google APIs, a Cloud NAT gateway; whether other subnets may get NAT egress.
 - An existing proxy-only subnet, or a free `/23` (`/22` for thousands of CI nodes) outside the node subnet, the Pod range, `PSC_IP` and peered ranges; in a Shared VPC also outside the Pod and Service secondary ranges.
 - A free IP for the Private Service Connect endpoint; whether admin hosts need the `gke.goog` zone.
-- Cluster name, GKE version and channel (default `1.37.2-gke.1325000`, Rapid), maintenance window.
+- Cluster name, GKE version and channel (default `1.37.2-gke.1803000`, Rapid), maintenance window.
 - The admin account, and who gets cluster access with which role.
 - The CI system, where it runs, and its Google service account (attached or through Workload Identity Federation, never a key).
 - Backend mode: `backend-new`, or `backend-existing` with the existing resource names.
