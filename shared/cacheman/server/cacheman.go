@@ -2584,6 +2584,12 @@ func (c *CacheMan) Stop() error {
 	close(c.relFetchObjectReqs)
 	c.activeWorkers.Wait()
 
+	// Unregister the metric callbacks before taking maintenanceLock, so that no metrics SDK
+	// lock is taken while it is held.
+	if c.telemetry != nil {
+		multierr.AppendInto(&err, c.telemetry.Close())
+	}
+
 	// Wait for any in-flight maintenance run to finish before closing index/store.
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
@@ -2615,9 +2621,6 @@ func (c *CacheMan) Stop() error {
 	}
 	if c.store != nil {
 		multierr.AppendInto(&err, c.store.Close())
-	}
-	if c.telemetry != nil {
-		multierr.AppendInto(&err, c.telemetry.Close())
 	}
 
 	// The failed push lines go to the printer, so write their count before it closes.
@@ -3266,6 +3269,9 @@ func (c *CacheMan) maintenance(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
+		// Metric collection only skips build runs that stopped reporting. Drop them here in
+		// case no new report arrives to do it.
+		c.expireBuildRuns(time.Now())
 		if err := c.maintenanceWork(); err != nil {
 			c.printer.Printf("Maintenance failed with error: %v\n", err)
 		}

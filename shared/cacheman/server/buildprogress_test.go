@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -86,16 +87,71 @@ func TestBuildRuns_Expire(t *testing.T) {
 	require.Equal(t, buildProgressState{}, c.buildProgress(t0.Add(80*time.Second)))
 }
 
+// Metric collection skips the runs that stopped reporting without deleting or logging
+// them, since it must not write the log.
+func TestBuildRuns_ProgressIgnoresStaleRun(t *testing.T) {
+	p := new(capturingPrinter)
+	c := newBuildProgressCacheMan(true)
+	c.printer = p
+	t0 := time.Unix(1000, 0)
+
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15, ChecksLookup: 1}, t0)
+	require.Equal(t, buildProgressState{}, c.buildProgress(t0.Add(46*time.Second)))
+	require.Contains(t, c.buildRuns.runs, "a")
+	require.Empty(t, p.logs)
+}
+
 // A report also drops the runs that stopped reporting, so the table stays small when
 // nothing collects the metrics.
 func TestBuildRuns_ExpireOnReport(t *testing.T) {
 	c := newBuildProgressCacheMan(true)
+	p := &lockCheckingPrinter{runs: &c.buildRuns}
+	c.printer = p
 	t0 := time.Unix(1000, 0)
 
-	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15}, t0)
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", BuildID: "build-1", IntervalSecs: 15}, t0)
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "b", IntervalSecs: 15}, t0.Add(46*time.Second))
 	require.Len(t, c.buildRuns.runs, 1)
 	require.Contains(t, c.buildRuns.runs, "b")
+	require.Equal(t, []string{"Forgot ninja run a of build build-1 after 46s without a report\n"}, p.logs)
+	require.False(t, p.lockHeld)
+}
+
+func TestBuildRuns_ExpireOnMaintenance(t *testing.T) {
+	c := newBuildProgressCacheMan(true)
+	p := &lockCheckingPrinter{runs: &c.buildRuns}
+	c.printer = p
+	now := time.Now()
+	c.buildRuns.runs = map[string]buildRun{
+		"old": {req: protocol.PushBuildProgressReq{RunID: "old", BuildID: "build-1", IntervalSecs: 15}, receivedAt: now.Add(-time.Hour)},
+		"new": {req: protocol.PushBuildProgressReq{RunID: "new", IntervalSecs: 15}, receivedAt: now},
+	}
+
+	// A cancelled context makes maintenance return after its first pass.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, c.maintenance(ctx))
+	require.Len(t, c.buildRuns.runs, 1)
+	require.Contains(t, c.buildRuns.runs, "new")
+	require.Len(t, p.logs, 1)
+	require.True(t, strings.HasPrefix(p.logs[0], "Forgot ninja run old of build build-1 after "), p.logs[0])
+	require.False(t, p.lockHeld)
+}
+
+// lockCheckingPrinter records whether buildRuns.mu was held when a line was written.
+type lockCheckingPrinter struct {
+	capturingPrinter
+	runs     *buildRuns
+	lockHeld bool
+}
+
+func (p *lockCheckingPrinter) Printf(format string, v ...any) {
+	if p.runs.mu.TryLock() {
+		p.runs.mu.Unlock()
+	} else {
+		p.lockHeld = true
+	}
+	p.capturingPrinter.Printf(format, v...)
 }
 
 func TestClientDuration(t *testing.T) {
@@ -128,7 +184,7 @@ func TestBuildRuns_BadDurations(t *testing.T) {
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "negative", IntervalSecs: 15, StallSecs: -5, BuildersBusy: 1}, t0)
 	require.Equal(t, buildProgressState{runs: 2, stallIdle: maxClientDuration + time.Second, stallBusy: time.Second}, c.buildProgress(t0.Add(time.Second)))
 
-	// A NaN interval counts as 0, so the run is dropped as soon as time passes.
+	// A NaN interval counts as 0, so the run is skipped as soon as time passes.
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "nan", IntervalSecs: math.NaN(), StallSecs: math.NaN()}, t0.Add(time.Second))
 	require.Contains(t, c.buildRuns.runs, "nan")
 	require.Equal(t, buildProgressState{runs: 2, stallIdle: maxClientDuration + 2*time.Second, stallBusy: 2 * time.Second}, c.buildProgress(t0.Add(2*time.Second)))

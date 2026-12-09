@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -111,7 +112,7 @@ func newCachemanTelemetry(mp metric.MeterProvider, state telemetryState) (*cache
 		metric.WithDescription("Cache checks open in the ninja runs on the node, by phase."),
 		metric.WithUnit("{check}"))
 	if err := errors.Join(errs[:]...); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create cacheman instruments: %w", err)
 	}
 
 	var err error
@@ -128,7 +129,7 @@ func newCachemanTelemetry(mp metric.MeterProvider, state telemetryState) (*cache
 		return nil
 	}, rpcAge, runs, stall, checks)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to register cacheman metric callback: %w", err)
 	}
 	return t, nil
 }
