@@ -33,8 +33,10 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 
@@ -102,6 +104,12 @@ func newMeterProvider(res *resource.Resource, readers []sdkmetric.Reader) *sdkme
 		sdkmetric.WithView(sdkmetric.NewView(
 			sdkmetric.Instrument{Name: "rpc.server.call.duration"},
 			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: rpcDurationBuckets}},
+		)),
+		// The peer address and port differ per client connection, which makes
+		// the number of series unbounded.
+		sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "rpc.client.*", Scope: instrumentation.Scope{Name: otelgrpc.ScopeName}},
+			sdkmetric.Stream{AttributeFilter: attribute.NewDenyKeysFilter("server.address", "server.port")},
 		)),
 	}
 	for _, reader := range readers {

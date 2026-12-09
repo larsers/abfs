@@ -16,10 +16,12 @@ package otelmetrics
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -167,4 +169,40 @@ func TestNewMeterProvider_RPCDurationBuckets(t *testing.T) {
 	require.Len(points, 1)
 	require.Equal(rpcDurationBuckets, points[0].Bounds)
 	require.Equal(uint64(1), points[0].BucketCounts[2], "a 200 us call lands in the bucket up to 250 us")
+}
+
+// recordClientCalls records one client call per port through otelgrpc, as a
+// client library does that dials a new connection per backend address and port.
+func recordClientCalls(provider *sdkmetric.MeterProvider, ports ...int) {
+	h := otelgrpc.NewClientHandler(otelgrpc.WithMeterProvider(provider))
+	for _, port := range ports {
+		start := time.Now()
+		ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/storage.v2.Storage/ReadObject"})
+		h.HandleRPC(ctx, &stats.Begin{Client: true, BeginTime: start})
+		h.HandleRPC(ctx, &stats.OutHeader{Client: true, RemoteAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: port}})
+		h.HandleRPC(ctx, &stats.End{Client: true, BeginTime: start, EndTime: start.Add(time.Millisecond)})
+	}
+}
+
+func TestNewMeterProvider_RPCClientDropsServerAddress(t *testing.T) {
+	require := require.New(t)
+	reader := sdkmetric.NewManualReader()
+	provider := newMeterProvider(resource.Empty(), []sdkmetric.Reader{reader})
+	t.Cleanup(func() { require.NoError(provider.Shutdown(context.Background())) })
+	plainReader := sdkmetric.NewManualReader()
+	plain := sdkmetric.NewMeterProvider(sdkmetric.WithReader(plainReader))
+	t.Cleanup(func() { require.NoError(plain.Shutdown(context.Background())) })
+
+	recordClientCalls(provider, 40001, 40002)
+	recordClientCalls(plain, 40001)
+
+	points := collect(t, reader, "rpc.client.call.duration").(metricdata.Histogram[float64]).DataPoints
+	require.Len(points, 1, "calls on two ports form one series")
+	require.Equal(uint64(2), points[0].Count)
+	for _, key := range []attribute.Key{"server.address", "server.port"} {
+		require.False(points[0].Attributes.HasValue(key), "%s is dropped", key)
+	}
+	require.True(points[0].Attributes.HasValue("rpc.method"))
+	plainPoints := collect(t, plainReader, "rpc.client.call.duration").(metricdata.Histogram[float64]).DataPoints
+	require.Equal(plainPoints[0].Bounds, points[0].Bounds, "the otelgrpc buckets stay")
 }
