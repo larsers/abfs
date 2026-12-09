@@ -345,7 +345,7 @@ git-pusher records the metrics below. Each line gives the OpenTelemetry name, th
 * `abfs.pusher.pool.project.count` (`abfs_pusher_pool_project_count`): gauge, `{project}`. Projects in the manifests of the whole pool, the same on every pusher.
 * `abfs.pusher.failing_project.count` (`abfs_pusher_failing_project_count`): up-down counter, `{project}`. Own projects whose last push failed.
 * `abfs.pusher.oldest_success.age` (`abfs_pusher_oldest_success_age_seconds`): gauge, `s`. Time since the least recent last successful push among the seeded own projects. Not reported until a project is seeded.
-* `abfs.pusher.mirror.size` (`abfs_pusher_mirror_size_bytes`): up-down counter, `By`, `seeded`. Size of the pack files in the local mirrors. Loose objects are not counted.
+* `abfs.pusher.mirror.size` (`abfs_pusher_mirror_size_bytes`): up-down counter, `By`, `seeded`. Size of the pack files in the local mirrors, read from disk every 30 s. Loose objects are not counted.
 * `abfs.pusher.unmirrored_project.count` (`abfs_pusher_unmirrored_project_count`): up-down counter, `{project}`. Own projects whose local mirror is not initialized yet.
 * `abfs.pusher.dagsync.request.count` (`abfs_pusher_dagsync_request_count`): up-down counter, `{request}`, `state` and `type` (dagsync's names). Upload requests of the pushes that are uploading. A pair seen once is reported as 0 while no push uploads.
 * `abfs.pusher.io` (`abfs_pusher_io_bytes_total`): counter, `By`, `direction` (`sent`, `received`). Message bytes to and from the ABFS server.

@@ -255,7 +255,7 @@ func TestNewGitPusher_Providers(t *testing.T) {
 	g := NewGitPusher(&NewGitPusherArgs{TracerProvider: injected, MeterProvider: mp})
 	tel := newTestTelemetry(t, g.meterProvider, g.tracerProvider)
 	ctx, span := tel.startPush(context.Background(), "repo", true)
-	tel.pushed(ctx, time.Second, nil)
+	tel.pushed(ctx, nil, time.Second, true)
 	span.End()
 	require.Len(injectedRec.Ended(), 1, "the injected tracer provider records the push")
 	require.Contains(collectMetrics(t, reader), "abfs.pusher.pushes", "the injected meter provider records the push")
@@ -407,19 +407,20 @@ var testNow = time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
 func recordAll(t *testing.T, tel *pusherTelemetry) map[string]*recordedTestPusher {
 	tel.now = func() time.Time { return testNow }
 	pushers := map[string]*recordedTestPusher{"a": {}, "b": {}, "c": {}, "d": {}}
-	pushers["a"].rec.dirPath = mirrorWithPacks(t, 600, 400)
+	pushers["a"].rec.setDir(mirrorWithPacks(t, 600, 400))
 	pushers["a"].rec.setState(PushStateSleep)
 	pushers["a"].rec.setLastSuccess(testNow.Add(-time.Hour))
-	pushers["b"].rec.dirPath = mirrorWithPacks(t, 500)
+	pushers["b"].rec.setDir(mirrorWithPacks(t, 500))
 	pushers["b"].rec.setState(PushStateSleep)
 	pushers["b"].rec.setLastSuccess(testNow.Add(-time.Minute))
 	pushers["b"].rec.setFailing(true)
-	pushers["c"].rec.dirPath = mirrorWithPacks(t, 4000)
+	pushers["c"].rec.setDir(mirrorWithPacks(t, 4000))
 	pushers["c"].rec.setState(PushStatePushBlobs)
 	pushers["c"].rec.setDAGSync(fakeDAGStats{"queued": {"blob": 7}})
-	pushers["d"].rec.dirPath = filepath.Join(t.TempDir(), "not-fetched.git")
+	pushers["d"].rec.setDir(filepath.Join(t.TempDir(), "not-fetched.git"))
 	pushers["d"].rec.setState(PushStateFetch)
 	tel.watchProjects(newRecordedScheduler(t, pushers))
+	tel.refreshMirrors()
 
 	listed := &repoRecord{}
 	listed.listed.Store(true)
@@ -429,7 +430,7 @@ func recordAll(t *testing.T, tel *pusherTelemetry) map[string]*recordedTestPushe
 	tel.watchRepo("failing", failing)
 	tel.watchRepo("new", &repoRecord{})
 
-	tel.pushed(context.Background(), 90*time.Second, nil)
+	tel.pushed(context.Background(), nil, 90*time.Second, true)
 	h := tel.ioHandler(nil)
 	ctx := h.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: "/abfs.ABFS/PutObject"})
 	h.HandleRPC(ctx, &stats.OutPayload{Client: true, Length: 100})
@@ -669,21 +670,124 @@ func TestPusherTelemetry_Pushed(t *testing.T) {
 			tel, reader := newMeteredTelemetry(t)
 			tp, _ := newTestTracerProvider()
 			ctx, span := tp.Tracer("test").Start(context.Background(), "push")
-			tel.pushed(ctx, 90*time.Second, tt.err)
+			tel.pushed(ctx, tt.err, 90*time.Second, true)
 			span.End()
 
 			got := collectMetrics(t, reader)
 			result := attribute.String("result", tt.want)
 			requireValue(t, 1, got["abfs.pusher.pushes"], result)
+			requirePushExemplar(t, span.SpanContext().TraceID(), got)
 			points := got["abfs.pusher.push.duration"].Data.(metricdata.Histogram[float64]).DataPoints
 			require.Len(points, 1)
 			require.Equal(attribute.NewSet(result), points[0].Attributes)
 			require.Equal(90.0, points[0].Sum)
 			require.Equal(pushDurationBounds, points[0].Bounds)
-			require.Len(points[0].Exemplars, 1, "the push span is the exemplar")
-			require.Equal(span.SpanContext().TraceID().String(), fmt.Sprintf("%x", points[0].Exemplars[0].TraceID))
 		})
 	}
+}
+
+func TestPusherTelemetry_PushedNotSynced(t *testing.T) {
+	require := require.New(t)
+	tel, reader := newMeteredTelemetry(t)
+	tel.pushed(context.Background(), errors.New("init failed"), 0, false)
+
+	got := collectMetrics(t, reader)
+	requireValue(t, 1, got["abfs.pusher.pushes"], attribute.String("result", "error"))
+	_, ok := got["abfs.pusher.push.duration"]
+	require.False(ok, "a push that never synced has no duration")
+}
+
+// requirePushExemplar checks that each push point carries the push span as
+// exemplar, the duration's only if it has a point.
+func requirePushExemplar(t *testing.T, traceID trace.TraceID, got map[string]metricdata.Metrics) {
+	t.Helper()
+	require := require.New(t)
+	pushes := got["abfs.pusher.pushes"].Data.(metricdata.Sum[int64]).DataPoints
+	require.NotEmpty(pushes)
+	for _, p := range pushes {
+		require.Len(p.Exemplars, 1, "the push span is the exemplar of pushes")
+		require.Equal(traceID.String(), fmt.Sprintf("%x", p.Exemplars[0].TraceID))
+	}
+	if m, ok := got["abfs.pusher.push.duration"]; ok {
+		for _, p := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+			require.Len(p.Exemplars, 1, "the push span is the exemplar of push.duration")
+			require.Equal(traceID.String(), fmt.Sprintf("%x", p.Exemplars[0].TraceID))
+		}
+	}
+}
+
+// The collection reads the size of the last refresh, never the disk.
+func TestPusherTelemetry_MirrorSizeIsCached(t *testing.T) {
+	require := require.New(t)
+	tel, reader := newMeteredTelemetry(t)
+	p := &recordedTestPusher{}
+	dir := mirrorWithPacks(t, 100)
+	p.rec.setDir(dir)
+	// Set without watchProjects, so no refresh loop runs.
+	tel.mu.Lock()
+	tel.sched = newRecordedScheduler(t, map[string]*recordedTestPusher{"a": p})
+	tel.mu.Unlock()
+
+	got := collectMetrics(t, reader)
+	requireValue(t, 1, got["abfs.pusher.unmirrored_project.count"])
+	requireValue(t, 0, got["abfs.pusher.mirror.size"], attribute.Bool("seeded", false))
+
+	tel.refreshMirrors()
+	got = collectMetrics(t, reader)
+	requireValue(t, 0, got["abfs.pusher.unmirrored_project.count"])
+	requireValue(t, 100, got["abfs.pusher.mirror.size"], attribute.Bool("seeded", false))
+
+	require.NoError(os.WriteFile(filepath.Join(dir, "objects", "pack", "pack-new.pack"), make([]byte, 50), 0o644))
+	requireValue(t, 100, collectMetrics(t, reader)["abfs.pusher.mirror.size"], attribute.Bool("seeded", false))
+	tel.refreshMirrors()
+	requireValue(t, 150, collectMetrics(t, reader)["abfs.pusher.mirror.size"], attribute.Bool("seeded", false))
+}
+
+func TestPusherTelemetry_MirrorRefreshLoop(t *testing.T) {
+	require := require.New(t)
+	mp, reader := newTestMeterProvider(t)
+	tel, err := newPusherTelemetry(mp, tracenoop.NewTracerProvider())
+	require.NoError(err)
+	tel.mirrorInterval = time.Millisecond
+	p := &recordedTestPusher{}
+	dir := mirrorWithPacks(t, 100)
+	p.rec.setDir(dir)
+	tel.watchProjects(newRecordedScheduler(t, map[string]*recordedTestPusher{"a": p}))
+
+	require.Eventually(func() bool {
+		return p.rec.mirrorBytes.Load() == 100
+	}, time.Minute, time.Millisecond, "the loop refreshes the size on its own")
+	requireValue(t, 100, collectMetrics(t, reader)["abfs.pusher.mirror.size"], attribute.Bool("seeded", false))
+
+	require.NoError(os.WriteFile(filepath.Join(dir, "objects", "pack", "pack-new.pack"), make([]byte, 50), 0o644))
+	require.Eventually(func() bool {
+		return p.rec.mirrorBytes.Load() == 150
+	}, time.Minute, time.Millisecond, "the loop picks up a new pack")
+
+	require.NoError(tel.Close())
+	select {
+	case <-tel.mirrorsDone:
+	default:
+		require.Fail("Close returns after the loop stopped")
+	}
+	require.NoError(tel.Close(), "a second Close is harmless")
+}
+
+func TestPusherTelemetry_CloseUnregisters(t *testing.T) {
+	require := require.New(t)
+	mp, reader := newTestMeterProvider(t)
+	tel, err := newPusherTelemetry(mp, tracenoop.NewTracerProvider())
+	require.NoError(err)
+	recordAll(t, tel)
+	require.Len(collectMetrics(t, reader), 12)
+
+	require.NoError(tel.Close())
+	var names []string
+	for name := range collectMetrics(t, reader) {
+		names = append(names, name)
+	}
+	require.ElementsMatch([]string{"abfs.pusher.pushes", "abfs.pusher.push.duration", "abfs.pusher.io"}, names,
+		"only the synchronous instruments keep their points after Close")
 }
 
 // countingHandler counts the payloads it is handed.
@@ -758,7 +862,7 @@ func TestPusherTelemetry_CollectDuringPush(t *testing.T) {
 		lastStatus: &binding.ProjectStatus{},
 		telemetry:  tel,
 	}
-	p.rec.dirPath = repoPath
+	p.rec.setDir(repoPath)
 	sched := newPushersScheduler(0, 1, 1, 0, func(*ProjectConfig) Pusher { return p })
 	require.NoError(sched.AddProject(p.config, "test-repo"))
 	tel.watchProjects(sched)
@@ -811,6 +915,72 @@ func TestPush_InitFailureEndsCreatedSpanBeforeStatus(t *testing.T) {
 	}
 	require.Equal([]string{"created", "put-refs", "push"}, names)
 	require.False(byName["created"].EndTime().After(byName["put-refs"].StartTime()), "the status write is not part of the created phase")
+}
+
+// pushSpanTraceID returns the trace of the one ended push span.
+func pushSpanTraceID(t *testing.T, rec *tracetest.SpanRecorder) trace.TraceID {
+	var ids []trace.TraceID
+	for _, s := range rec.Ended() {
+		if s.Name() == "push" {
+			ids = append(ids, s.SpanContext().TraceID())
+		}
+	}
+	require.Len(t, ids, 1)
+	return ids[0]
+}
+
+func TestPush_InitFailureRecordsPush(t *testing.T) {
+	require := require.New(t)
+	tp, rec := newTestTracerProvider()
+	mp, reader := newTestMeterProvider(t)
+	notDir := filepath.Join(t.TempDir(), "file")
+	require.NoError(os.WriteFile(notDir, nil, 0o644))
+	p := &pusher{
+		dirPath:    filepath.Join(notDir, "repo.git"),
+		abfsClient: inmemory.New(),
+		store:      &fakeCASStore{objects: make(map[entities.Hash][]byte)},
+		config:     &ProjectConfig{Server: "example.com", Project: "repo"},
+		state:      PushStateCreated,
+		telemetry:  newTestTelemetry(t, mp, tp),
+	}
+	require.Error(p.Push(context.Background()), "the mirror cannot be created under a file")
+
+	got := collectMetrics(t, reader)
+	requireValue(t, 1, got["abfs.pusher.pushes"], attribute.String("result", "error"))
+	_, ok := got["abfs.pusher.push.duration"]
+	require.False(ok, "a push that failed in init has no duration")
+	requirePushExemplar(t, pushSpanTraceID(t, rec), got)
+}
+
+// statusFailRemote fails to write the project status ref.
+type statusFailRemote struct {
+	remote.RemoteCloser
+}
+
+func (r *statusFailRemote) PutRefs(ctx context.Context, server, project string, refs []entities.RefHash) error {
+	for _, ref := range refs {
+		if ref.Ref == binding.ProjectStatusRef {
+			return errors.New("status write failed")
+		}
+	}
+	return r.RemoteCloser.PutRefs(ctx, server, project, refs)
+}
+
+func TestPush_StatusFailureRecordsError(t *testing.T) {
+	require := require.New(t)
+	tp, rec := newTestTracerProvider()
+	mp, reader := newTestMeterProvider(t)
+	srv := inmemory.New()
+	p := newSourcePusher(t, newTestTelemetry(t, mp, tp), srv)
+	p.abfsClient = &statusFailRemote{RemoteCloser: srv}
+	require.ErrorContains(p.Push(context.Background()), "failed to put project status")
+
+	got := collectMetrics(t, reader)
+	_, ok := value(got["abfs.pusher.pushes"], attribute.String("result", "ok"))
+	require.False(ok, "the status failure is the push result")
+	requireValue(t, 1, got["abfs.pusher.pushes"], attribute.String("result", "error"))
+	requireValue(t, 1, got["abfs.pusher.push.duration"], attribute.String("result", "error"))
+	requirePushExemplar(t, pushSpanTraceID(t, rec), got)
 }
 
 func TestEndSpan(t *testing.T) {
@@ -879,15 +1049,15 @@ func newSourceRepo(t *testing.T) string {
 	return src
 }
 
-func TestPusherTelemetry_SuccessfulPush(t *testing.T) {
-	require := require.New(t)
-	tel, reader := newMeteredTelemetry(t)
-	srv := inmemory.New()
+// newSourcePusher returns a pusher of a fresh source repository, which reads
+// and writes srv.
+func newSourcePusher(t *testing.T, tel *pusherTelemetry, srv remote.RemoteCloser) *pusher {
 	repoPath := filepath.Join(t.TempDir(), "repo.git")
 	p := &pusher{
 		dirPath:        repoPath,
 		pushedRefsFile: filepath.Join(repoPath, pushedRefsFile),
 		shgit:          &shellgit.ShellGit{BinPath: "/usr/bin/git"},
+		abfsClient:     srv,
 		store:          remote.NewRemoteStore(srv),
 		deepTreeMap:    make(map[entities.Hash]entities.Hash),
 		config: &ProjectConfig{Server: "example.com", Project: "repo", URL: newSourceRepo(t),
@@ -901,7 +1071,15 @@ func TestPusherTelemetry_SuccessfulPush(t *testing.T) {
 		state:      PushStateCreated,
 		telemetry:  tel,
 	}
-	p.rec.dirPath = repoPath
+	p.rec.setDir(repoPath)
+	return p
+}
+
+func TestPusherTelemetry_SuccessfulPush(t *testing.T) {
+	require := require.New(t)
+	tel, reader := newMeteredTelemetry(t)
+	srv := inmemory.New()
+	p := newSourcePusher(t, tel, srv)
 	// A collection while dagsync uploads teaches the telemetry its state and
 	// type pairs.
 	var once sync.Once

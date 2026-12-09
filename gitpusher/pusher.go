@@ -148,7 +148,7 @@ func newPusher(config *ProjectConfig, g *GitPusher, pusherName string) *pusher {
 		telemetry:      g.telemetry,
 		remoteStats:    g.remoteStats,
 	}
-	p.rec.dirPath = dirPath
+	p.rec.setDir(dirPath)
 	return p
 }
 
@@ -240,8 +240,12 @@ func (s *pusher) writeGitConfig() error {
 
 func (s *pusher) Push(ctx context.Context) (returnErr error) {
 	ctx, span := s.telemetry.startPush(ctx, s.config.Name().String(), s.state == PushStateCreated)
+	synced := false
+	// The push is recorded here, after the status write below has settled
+	// returnErr.
 	defer func() {
 		s.endStateSpan(returnErr)
+		s.telemetry.pushed(ctx, returnErr, s.syncDuration, synced)
 		endSpan(span, returnErr)
 	}()
 	defer func() {
@@ -266,11 +270,11 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 	}
 
 	s.pushStart = time.Now()
+	synced = true
 	defer func() {
 		s.syncDuration = time.Since(s.pushStart)
 		s.endStateSpan(returnErr)
 		s.setState(ctx, PushStateSleep)
-		s.telemetry.pushed(ctx, s.syncDuration, returnErr)
 	}()
 
 	s.setState(ctx, PushStateFetch)
