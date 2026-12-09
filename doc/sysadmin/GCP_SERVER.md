@@ -91,7 +91,7 @@ abfs-server --port 50051 --project <project> --instance <spanner-instance> --buc
 
 The other flags (`--port`, TLS, `--auth-enabled`, `--acl-enabled`, logging) are the same as for the file-based server.
 
-In builds that export metrics with OpenTelemetry, `OTEL_METRICS_EXPORTER` chooses where the server's metrics go, as described under Metrics in the [System Admin doc](README.md). Builds whose System Admin doc has no such section serve Prometheus metrics on `/metrics` of the HTTP server.
+In builds that export metrics with OpenTelemetry, `OTEL_METRICS_EXPORTER` chooses where the server's metrics go, as described in [OBSERVABILITY.md](OBSERVABILITY.md). Builds without that doc serve Prometheus metrics on `/metrics` of the HTTP server.
 
 `abfs server gcp` turns metrics on with the `metrics-provider` and `record-client-metrics` config keys, as the other servers do. `abfs-server` reads no instance config, so those keys do not apply to it. It records metrics when `OTEL_METRICS_EXPORTER` names an exporter other than `none`, and traces when `OTEL_TRACES_EXPORTER` does. With neither variable set it exports nothing. (`abfs server` with metrics turned on and no `OTEL_METRICS_EXPORTER` exports with `otlp`.)
 
