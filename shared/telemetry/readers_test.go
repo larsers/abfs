@@ -34,6 +34,7 @@ import (
 )
 
 func TestReaderConfigFromEnv(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name          string
 		exporter      string
@@ -78,6 +79,7 @@ func TestReaderConfigFromEnv(t *testing.T) {
 }
 
 func TestReaderConfigFromEnv_PrometheusAddress(t *testing.T) {
+	clearOTelEnv(t)
 	t.Setenv("OTEL_METRICS_EXPORTER", "prometheus")
 	rc, err := readerConfigFromEnv(true)
 	require.NoError(t, err, "error from readerConfigFromEnv")

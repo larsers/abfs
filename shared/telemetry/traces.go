@@ -131,7 +131,8 @@ func pushRatio() float64 {
 		return defaultPushRatio
 	}
 	ratio, err := strconv.ParseFloat(v, 64)
-	if err != nil || ratio < 0 || ratio > 1 {
+	// Written this way round, the check also rejects NaN.
+	if err != nil || !(ratio >= 0 && ratio <= 1) {
 		log.Printf("Warning: traces: OTEL_TRACES_SAMPLER_ARG %q is not a ratio between 0 and 1, using %v", v, defaultPushRatio)
 		return defaultPushRatio
 	}
