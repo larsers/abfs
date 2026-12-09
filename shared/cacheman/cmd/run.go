@@ -82,7 +82,7 @@ func (c *runCmd) run(ctx context.Context) error {
 	newServer := c.newServer
 	if newServer == nil {
 		newServer = func(inst *instance.Instance, newARES server.NewARESFunc) (cachemanServer, error) {
-			return server.New(inst, newARES, server.ClientHandlerOpt(c.ClientHandler))
+			return server.New(inst, newARES, server.ClientHandlerOpt(c.ClientHandler), server.MeterProviderOpt(c.MeterProvider))
 		}
 	}
 	s, err := newServer(c.Instance, c.newARES)

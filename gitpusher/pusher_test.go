@@ -484,10 +484,11 @@ func TestPush_CancelledDuringUpload(t *testing.T) {
 		blocked:        make(chan struct{}),
 	}
 
+	p := newTestPusher(t, dirPath, upstreamDir, blocking)
 	ctx, cancel := context.WithCancel(context.Background())
 	pushErr := make(chan error, 1)
 	go func() {
-		pushErr <- newTestPusher(t, dirPath, upstreamDir, blocking).Push(ctx)
+		pushErr <- p.Push(ctx)
 	}()
 	select {
 	case <-blocking.blocked:
@@ -547,10 +548,11 @@ func TestPush_CancelledDuringPutRefs(t *testing.T) {
 	server := inmemory.New()
 	blocking := &blockingRefsServer{InMemoryServer: server, blocked: make(chan struct{})}
 
+	p := newTestPusher(t, dirPath, upstreamDir, blocking)
 	ctx, cancel := context.WithCancel(context.Background())
 	pushErr := make(chan error, 1)
 	go func() {
-		pushErr <- newTestPusher(t, dirPath, upstreamDir, blocking).Push(ctx)
+		pushErr <- p.Push(ctx)
 	}()
 	select {
 	case <-blocking.blocked:

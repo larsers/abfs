@@ -16,6 +16,7 @@ package server
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,98 +29,109 @@ import (
 	"github.com/google/abfs/shared/instance"
 )
 
-type buildProgressFakes struct {
-	runs, stall, checks *fakeMetric
-}
-
-func newBuildProgressCacheMan(enabled bool) (*CacheMan, *buildProgressFakes) {
-	f := &buildProgressFakes{runs: newFakeMetric(), stall: newFakeMetric(), checks: newFakeMetric()}
+func newBuildProgressCacheMan(enabled bool) *CacheMan {
 	c := &CacheMan{
 		printer: new(DefaultPrinter),
 		config:  &instance.Config{RecordClientMetrics: true},
-		buildRuns: buildRuns{
-			runsGauge:   f.runs,
-			stallGauge:  f.stall,
-			checksGauge: f.checks,
-		},
 	}
 	c.recordMetrics.Store(enabled)
-	return c, f
-}
-
-// lastValues returns the last value set for each label value.
-func lastValues(m *fakeMetric) map[string]float64 {
-	last := make(map[string]float64)
-	for k, v := range m.get() {
-		last[k] = v[len(v)-1]
-	}
-	return last
+	return c
 }
 
 func TestBuildRuns_Aggregate(t *testing.T) {
-	c, f := newBuildProgressCacheMan(true)
+	c := newBuildProgressCacheMan(true)
 	t0 := time.Unix(1000, 0)
 
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15, StallSecs: 100, ChecksPrepare: 1, ChecksLookup: 2}, t0)
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "b", IntervalSecs: 15, StallSecs: 50, ChecksPrepare: 3}, t0.Add(10*time.Second))
-	require.Equal(t, map[string]float64{"": 2}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 110, "busy": 0}, lastValues(f.stall))
+	require.Equal(t, buildProgressState{runs: 2, stallIdle: 110 * time.Second, checksPrepare: 4, checksLookup: 2}, c.buildProgress(t0.Add(10*time.Second)))
 
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "c", IntervalSecs: 15, StallSecs: 20, BuildersBusy: 2, ChecksLookup: 4, ChecksClean: 5}, t0.Add(10*time.Second))
-	require.Equal(t, map[string]float64{"": 3}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 110, "busy": 20}, lastValues(f.stall))
-	require.Equal(t, map[string]float64{"prepare": 4, "lookup": 6, "clean": 5}, lastValues(f.checks))
+	require.Equal(t, buildProgressState{
+		runs:          3,
+		stallIdle:     110 * time.Second,
+		stallBusy:     20 * time.Second,
+		checksPrepare: 4,
+		checksLookup:  6,
+		checksClean:   5,
+	}, c.buildProgress(t0.Add(10*time.Second)))
 
 	// A new report of a run replaces its previous one.
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15, BuildersBusy: 1}, t0.Add(15*time.Second))
-	require.Equal(t, map[string]float64{"": 3}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 55, "busy": 25}, lastValues(f.stall))
-	require.Equal(t, map[string]float64{"prepare": 3, "lookup": 4, "clean": 5}, lastValues(f.checks))
+	require.Equal(t, buildProgressState{
+		runs:          3,
+		stallIdle:     55 * time.Second,
+		stallBusy:     25 * time.Second,
+		checksPrepare: 3,
+		checksLookup:  4,
+		checksClean:   5,
+	}, c.buildProgress(t0.Add(15*time.Second)))
 }
 
 func TestBuildRuns_Expire(t *testing.T) {
-	c, f := newBuildProgressCacheMan(true)
+	c := newBuildProgressCacheMan(true)
 	t0 := time.Unix(1000, 0)
 
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15, StallSecs: 700, ChecksLookup: 1}, t0)
 	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "b", IntervalSecs: 15, BuildersBusy: 1}, t0.Add(30*time.Second))
 
-	c.setBuildProgressGauges(t0.Add(44 * time.Second))
-	require.Equal(t, map[string]float64{"": 2}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 744, "busy": 14}, lastValues(f.stall))
+	require.Equal(t, buildProgressState{runs: 2, stallIdle: 744 * time.Second, stallBusy: 14 * time.Second, checksLookup: 1}, c.buildProgress(t0.Add(44*time.Second)))
 
 	// a is kept until it has missed 3 intervals.
-	c.setBuildProgressGauges(t0.Add(45 * time.Second))
-	require.Equal(t, map[string]float64{"": 2}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 745, "busy": 15}, lastValues(f.stall))
+	require.Equal(t, buildProgressState{runs: 2, stallIdle: 745 * time.Second, stallBusy: 15 * time.Second, checksLookup: 1}, c.buildProgress(t0.Add(45*time.Second)))
 
 	// a missed 3 intervals, b missed one.
-	c.setBuildProgressGauges(t0.Add(46 * time.Second))
-	require.Equal(t, map[string]float64{"": 1}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 0, "busy": 16}, lastValues(f.stall))
-	require.Equal(t, map[string]float64{"prepare": 0, "lookup": 0, "clean": 0}, lastValues(f.checks))
+	require.Equal(t, buildProgressState{runs: 1, stallBusy: 16 * time.Second}, c.buildProgress(t0.Add(46*time.Second)))
 
-	c.setBuildProgressGauges(t0.Add(80 * time.Second))
-	require.Equal(t, map[string]float64{"": 0}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"idle": 0, "busy": 0}, lastValues(f.stall))
+	require.Equal(t, buildProgressState{}, c.buildProgress(t0.Add(80*time.Second)))
 }
 
-func TestSetPeriodicGauges(t *testing.T) {
-	c, f := newBuildProgressCacheMan(true)
-	c.index = &EmptyIndex{}
-	c.memGauge = newFakeMetric()
-	c.cacheSizeGauge = newFakeMetric()
-	c.evictionGauge = newFakeMetric()
-	c.serverRPCAgeGauge = newFakeMetric()
+// A report also drops the runs that stopped reporting, so the table stays small when
+// nothing collects the metrics.
+func TestBuildRuns_ExpireOnReport(t *testing.T) {
+	c := newBuildProgressCacheMan(true)
 	t0 := time.Unix(1000, 0)
 
-	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15, StallSecs: 5, ChecksLookup: 1}, t0)
-	c.setPeriodicGauges(t0.Add(10 * time.Second))
-	require.Equal(t, map[string]float64{"idle": 15, "busy": 0}, lastValues(f.stall))
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "a", IntervalSecs: 15}, t0)
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "b", IntervalSecs: 15}, t0.Add(46*time.Second))
+	require.Len(t, c.buildRuns.runs, 1)
+	require.Contains(t, c.buildRuns.runs, "b")
+}
 
-	c.setPeriodicGauges(t0.Add(46 * time.Second))
-	require.Equal(t, map[string]float64{"": 0}, lastValues(f.runs))
-	require.Equal(t, map[string]float64{"prepare": 0, "lookup": 0, "clean": 0}, lastValues(f.checks))
+func TestClientDuration(t *testing.T) {
+	tests := []struct {
+		name string
+		secs float64
+		want time.Duration
+	}{
+		{name: "Zero", secs: 0, want: 0},
+		{name: "Seconds", secs: 1.5, want: 1500 * time.Millisecond},
+		{name: "Negative", secs: -3, want: 0},
+		{name: "NaN", secs: math.NaN(), want: 0},
+		{name: "NegativeInf", secs: math.Inf(-1), want: 0},
+		{name: "Max", secs: maxClientDuration.Seconds(), want: maxClientDuration},
+		{name: "Huge", secs: 1e19, want: maxClientDuration},
+		{name: "Inf", secs: math.Inf(1), want: maxClientDuration},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, clientDuration(tt.secs))
+		})
+	}
+}
+
+func TestBuildRuns_BadDurations(t *testing.T) {
+	c := newBuildProgressCacheMan(true)
+	t0 := time.Unix(1000, 0)
+
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "huge", IntervalSecs: 1e19, StallSecs: 1e19}, t0)
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "negative", IntervalSecs: 15, StallSecs: -5, BuildersBusy: 1}, t0)
+	require.Equal(t, buildProgressState{runs: 2, stallIdle: maxClientDuration + time.Second, stallBusy: time.Second}, c.buildProgress(t0.Add(time.Second)))
+
+	// A NaN interval counts as 0, so the run is dropped as soon as time passes.
+	c.recordBuildProgress(&protocol.PushBuildProgressReq{RunID: "nan", IntervalSecs: math.NaN(), StallSecs: math.NaN()}, t0.Add(time.Second))
+	require.Contains(t, c.buildRuns.runs, "nan")
+	require.Equal(t, buildProgressState{runs: 2, stallIdle: maxClientDuration + 2*time.Second, stallBusy: 2 * time.Second}, c.buildProgress(t0.Add(2*time.Second)))
 }
 
 func TestHandlePushBuildProgress(t *testing.T) {
@@ -133,7 +145,11 @@ func TestHandlePushBuildProgress(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, f := newBuildProgressCacheMan(tt.enabled)
+			mp, reader := newTestMeterProvider(t)
+			c := newBuildProgressCacheMan(tt.enabled)
+			tel, err := newCachemanTelemetry(mp, c)
+			require.NoError(t, err)
+			c.telemetry = tel
 			w := httptest.NewRecorder()
 			body := `{"RunID": "a", "BuildID": "b", "IntervalSecs": 15, "StallSecs": 3, "ChecksPrepare": 1}`
 			r := httptest.NewRequest(http.MethodPost, "/push-build-progress", strings.NewReader(body))
@@ -144,14 +160,15 @@ func TestHandlePushBuildProgress(t *testing.T) {
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 			require.Equal(t, tt.enabled, resp.Enabled)
 			if !tt.enabled {
-				require.Empty(t, f.runs.get())
-				require.Empty(t, f.stall.get())
-				require.Empty(t, f.checks.get())
+				require.Empty(t, c.buildRuns.runs)
+				require.Equal(t, map[string]float64{"": 0}, values(t, reader, "abfs.build.active_ninja_runs"))
 				return
 			}
-			require.Equal(t, map[string]float64{"": 1}, lastValues(f.runs))
-			require.Equal(t, map[string]float64{"prepare": 1, "lookup": 0, "clean": 0}, lastValues(f.checks))
-			require.InDelta(t, 3.0, lastValues(f.stall)["idle"], 1)
+			require.Equal(t, map[string]float64{"": 1}, values(t, reader, "abfs.build.active_ninja_runs"))
+			require.Equal(t, map[string]float64{"prepare": 1, "lookup": 0, "clean": 0}, values(t, reader, "abfs.build.cache.active_checks", "phase"))
+			stall := values(t, reader, "abfs.build.progress.stall", "builders")
+			require.InDelta(t, 3.0, stall["idle"], 1)
+			require.Zero(t, stall["busy"])
 		})
 	}
 }

@@ -45,6 +45,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/iafan/cwalk"
 	"github.com/prometheus/procfs"
+	"go.opentelemetry.io/otel"
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -262,30 +263,24 @@ type CacheMan struct {
 	buildCacheHitsTotal    metrics.Counter
 	buildCacheMissesTotal  metrics.Counter
 
-	buildStepsTotal                metrics.Counter
-	buildMissReasonsTotal          metrics.Counter
-	buildNotLookedUpTotal          metrics.Counter
-	buildRejectedResponsesTotal    metrics.Counter
-	buildStepRunSecondsTotal       metrics.Counter
-	buildCacheSavedCPUSecondsTotal metrics.Counter
-	buildCacheTimeHitRatioHist     metrics.Histogram
-
-	fetchQueueWaitHist metrics.Histogram
-	fetchDurationHist  metrics.Histogram
-	serverRPCs         inFlightRPCs
-	serverRPCAgeGauge  metrics.Gauge
-	buildRuns          buildRuns
-
+	telemetry  *cachemanTelemetry
+	serverRPCs inFlightRPCs
+	buildRuns  buildRuns
 	// recordMetrics is decided when Serve starts; a config change does not turn it on or off.
 	recordMetrics atomic.Bool
 }
 
 func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, error) {
 	var clientHandler stats.Handler
+	meterProvider := otel.GetMeterProvider()
 	for _, o := range opts {
 		switch o := o.(type) {
 		case clientHandlerOpt:
 			clientHandler = o.handler
+		case meterProviderOpt:
+			if o.provider != nil {
+				meterProvider = o.provider
+			}
 		default:
 			return nil, fmt.Errorf("unsupported option %T", o)
 		}
@@ -375,76 +370,6 @@ func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, 
 			"Total number of cache misses in builds.",
 			[]string{"build_goal", "status", "android_target"},
 		),
-		buildStepsTotal: provider.NewCounter(
-			"abfs_build_steps_total",
-			"Total number of build steps that completed, by run type.",
-			[]string{"build_goal", "status", "android_target", "run_type"},
-		),
-		buildMissReasonsTotal: provider.NewCounter(
-			"abfs_build_cache_miss_reasons_total",
-			"Total number of build steps executed because the cache had no usable response, by reason.",
-			[]string{"build_goal", "status", "android_target", "reason"},
-		),
-		buildNotLookedUpTotal: provider.NewCounter(
-			"abfs_build_steps_not_looked_up_total",
-			"Total number of build steps executed without a cache lookup, by reason.",
-			[]string{"build_goal", "status", "android_target", "reason"},
-		),
-		buildRejectedResponsesTotal: provider.NewCounter(
-			"abfs_build_cache_rejected_responses_total",
-			"Total number of cached responses that builds did not use, by reason.",
-			[]string{"build_goal", "status", "android_target", "reason"},
-		),
-		buildStepRunSecondsTotal: provider.NewCounter(
-			"abfs_build_step_run_seconds_total",
-			"Total run time of build steps: source=cache is the time measured by the builds that produced the cached steps, source=executed is the time of the steps executed after a cache miss, source=not_looked_up is the time of the steps executed without a cache lookup.",
-			[]string{"build_goal", "status", "android_target", "source"},
-		),
-		buildCacheSavedCPUSecondsTotal: provider.NewCounter(
-			"abfs_build_cache_saved_cpu_seconds_total",
-			"Total user and system CPU time of the build steps taken from the cache, as measured by the builds that produced them.",
-			[]string{"build_goal", "status", "android_target"},
-		),
-		buildCacheTimeHitRatioHist: provider.NewHistogram(
-			"abfs_build_cache_time_hit_ratio",
-			"Ratio (0.0 to 1.0) of step run time taken from the cache in the build, each step weighted by its run time.",
-			[]float64{0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0},
-			[]string{"build_goal", "status", "android_target"},
-		),
-		fetchQueueWaitHist: provider.NewHistogram(
-			"abfs_cacheman_fetch_queue_wait_seconds",
-			"Time a fetch request waited in the cacheman queue before a worker took it.",
-			fetchDurationBuckets,
-			[]string{"type"},
-		),
-		fetchDurationHist: provider.NewHistogram(
-			"abfs_cacheman_fetch_duration_seconds",
-			"Time a cacheman worker took to fetch a requested item from the server and store it.",
-			fetchDurationBuckets,
-			[]string{"type", "result"},
-		),
-		serverRPCAgeGauge: provider.NewGauge(
-			"abfs_cacheman_server_rpc_oldest_age_seconds",
-			"Age of the oldest RPC that cacheman has open to the ABFS server, 0 when none is open.",
-			nil,
-		),
-		buildRuns: buildRuns{
-			runsGauge: provider.NewGauge(
-				"abfs_build_ninja_runs_active",
-				"Number of ninja runs on the node that reported their progress in the last 3 report intervals.",
-				nil,
-			),
-			stallGauge: provider.NewGauge(
-				"abfs_build_progress_stall_seconds",
-				"Longest time a ninja run on the node has gone without progress, by whether any of its builders runs a step, 0 when no run is in that class.",
-				[]string{"builders"},
-			),
-			checksGauge: provider.NewGauge(
-				"abfs_build_cache_checks_in_flight",
-				"Number of cache checks open in the ninja runs on the node, by phase.",
-				[]string{"phase"},
-			),
-		},
 	}
 	inst.RegisterConfigChange(func(config *instance.Config) {
 		c.incomingConfig.Store(config)
@@ -472,6 +397,12 @@ func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, 
 	if !c.config.LocalOnly {
 		c.healthStatusCode.Store(int32(syscall.ENOTCONN))
 	}
+
+	tel, err := newCachemanTelemetry(meterProvider, c)
+	if err != nil {
+		return nil, err
+	}
+	c.telemetry = tel
 
 	return c, nil
 }
@@ -1197,7 +1128,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return err
 	}
 
-	c.setABFSClient(c.trackServerRPCs(config, abfsClient))
+	c.setABFSClient(c.trackServerRPCs(abfsClient))
 
 	return nil
 }
@@ -1596,8 +1527,8 @@ func (c *CacheMan) handleFetchReq(ctx context.Context, req FetchReq) {
 	reqStat.Active.Add(1)
 	defer reqStat.Active.Add(-1)
 	reqStat.Output.Add(1)
-	typeLabel := fetchTypeLabel(req.ObjType)
-	c.fetchQueueWaitHist.Observe(time.Since(req.Time).Seconds(), typeLabel)
+	kind := fetchTypeLabel(req.ObjType)
+	c.telemetry.fetchDequeued(ctx, kind, time.Since(req.Time))
 
 	// Synchronously track this hash in pendingAdd before writing the file to disk or
 	// unblocking CASFS callbacks. This ensures neither maintenanceWalkDir nor NewObject
@@ -1614,7 +1545,7 @@ func (c *CacheMan) handleFetchReq(ctx context.Context, req FetchReq) {
 
 	fetchStart := time.Now()
 	t, sz, err := c.doFetch(ctx, req)
-	c.fetchDurationHist.Observe(time.Since(fetchStart).Seconds(), typeLabel, fetchResultLabel(err))
+	c.telemetry.fetched(ctx, kind, time.Since(fetchStart), err)
 	if err != nil {
 		if c.pendingAdd != nil {
 			c.pendingAdd.Remove(req.Hash)
@@ -2061,13 +1992,13 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 		waiters := c.takeQueuedMap(req.Hash)
 		c.fetchMapsStat.Output.Add(int64(len(waiters)))
 		for _, w := range waiters {
-			c.fetchQueueWaitHist.Observe(time.Since(w.Time).Seconds(), fetchTypeMap)
+			c.telemetry.fetchDequeued(ctx, fetchTypeMap, time.Since(w.Time))
 		}
 		fetchStart := time.Now()
 		func() {
 			var err error
 			defer func() {
-				c.fetchDurationHist.Observe(time.Since(fetchStart).Seconds(), fetchTypeMap, fetchResultLabel(err))
+				c.telemetry.fetched(ctx, fetchTypeMap, time.Since(fetchStart), err)
 				if err != nil {
 					c.fetchMapsStat.Errors.Add(int64(len(waiters)))
 				}
@@ -2100,7 +2031,7 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 }
 
 func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
-	if !c.recordMetrics.Load() {
+	if c.config == nil || !c.config.RecordClientMetrics {
 		return
 	}
 
@@ -2112,7 +2043,16 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.setPeriodicGauges(time.Now())
+			var rssBytes uint64
+			if p, err := procfs.Self(); err == nil {
+				if stat, err := p.Stat(); err == nil {
+					rssBytes = uint64(stat.ResidentMemory())
+				}
+			}
+
+			c.memGauge.Set(float64(rssBytes))
+			c.cacheSizeGauge.Set(float64(c.index.TotalSize()))
+			c.evictionGauge.Set(float64(c.index.EvictCount()))
 
 			pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			if err := c.provider.Push(pushCtx); err != nil {
@@ -2121,22 +2061,6 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 			cancel()
 		}
 	}
-}
-
-// setPeriodicGauges sets the gauges that cacheman updates before each metrics push.
-func (c *CacheMan) setPeriodicGauges(now time.Time) {
-	var rssBytes uint64
-	if p, err := procfs.Self(); err == nil {
-		if stat, err := p.Stat(); err == nil {
-			rssBytes = uint64(stat.ResidentMemory())
-		}
-	}
-
-	c.memGauge.Set(float64(rssBytes))
-	c.cacheSizeGauge.Set(float64(c.index.TotalSize()))
-	c.evictionGauge.Set(float64(c.index.EvictCount()))
-	c.serverRPCAgeGauge.Set(c.serverRPCs.oldestAge(now).Seconds())
-	c.setBuildProgressGauges(now)
 }
 
 func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
@@ -2691,6 +2615,9 @@ func (c *CacheMan) Stop() error {
 	}
 	if c.store != nil {
 		multierr.AppendInto(&err, c.store.Close())
+	}
+	if c.telemetry != nil {
+		multierr.AppendInto(&err, c.telemetry.Close())
 	}
 
 	// The failed push lines go to the printer, so write their count before it closes.

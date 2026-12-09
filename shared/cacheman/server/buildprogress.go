@@ -15,30 +15,36 @@
 package server
 
 import (
+	"math"
 	"sync"
 	"time"
 
 	"github.com/google/abfs/shared/cacheman/protocol"
-	"github.com/google/abfs/shared/metrics"
 )
 
-// buildRunMissedIntervals is how many report intervals a ninja run may miss before
-// cacheman drops it as ended.
 const buildRunMissedIntervals = 3
+
+// maxClientDuration caps the durations a client sends so that they cannot overflow.
+const maxClientDuration = 30 * 24 * time.Hour
 
 type buildRun struct {
 	req        protocol.PushBuildProgressReq
 	receivedAt time.Time
 }
 
-// buildRuns keeps the last progress report of each ninja run on the node.
 type buildRuns struct {
-	runsGauge   metrics.Gauge
-	stallGauge  metrics.Gauge
-	checksGauge metrics.Gauge
-
 	mu   sync.Mutex
 	runs map[string]buildRun
+}
+
+// buildProgressState counts a run as idle when none of its builders runs a step.
+type buildProgressState struct {
+	runs          int64
+	stallIdle     time.Duration
+	stallBusy     time.Duration
+	checksPrepare int64
+	checksLookup  int64
+	checksClean   int64
 }
 
 func (c *CacheMan) recordBuildProgress(req *protocol.PushBuildProgressReq, now time.Time) {
@@ -49,44 +55,49 @@ func (c *CacheMan) recordBuildProgress(req *protocol.PushBuildProgressReq, now t
 		b.runs = make(map[string]buildRun)
 	}
 	b.runs[req.RunID] = buildRun{req: *req, receivedAt: now}
-	c.setBuildProgressGaugesLocked(now)
+	// Also expire here, so the table stays small when nothing collects the metrics.
+	c.expireBuildRunsLocked(now)
 }
 
-func (c *CacheMan) setBuildProgressGauges(now time.Time) {
-	c.buildRuns.mu.Lock()
-	defer c.buildRuns.mu.Unlock()
-	c.setBuildProgressGaugesLocked(now)
-}
-
-// setBuildProgressGaugesLocked drops the runs that stopped reporting and sets the gauges
-// from the others. A run is idle when none of its builders runs a step, and the stall of a
-// class is the longest time any of its runs has gone without progress.
-func (c *CacheMan) setBuildProgressGaugesLocked(now time.Time) {
+func (c *CacheMan) buildProgress(now time.Time) buildProgressState {
 	b := &c.buildRuns
-	var stallIdle, stallBusy float64
-	var prepare, lookup, clean int64
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.expireBuildRunsLocked(now)
+	var s buildProgressState
+	for _, run := range b.runs {
+		stall := clientDuration(run.req.StallSecs) + now.Sub(run.receivedAt)
+		if run.req.BuildersBusy > 0 {
+			s.stallBusy = max(s.stallBusy, stall)
+		} else {
+			s.stallIdle = max(s.stallIdle, stall)
+		}
+		s.checksPrepare += run.req.ChecksPrepare
+		s.checksLookup += run.req.ChecksLookup
+		s.checksClean += run.req.ChecksClean
+	}
+	s.runs = int64(len(b.runs))
+	return s
+}
+
+func (c *CacheMan) expireBuildRunsLocked(now time.Time) {
+	b := &c.buildRuns
 	for id, run := range b.runs {
 		age := now.Sub(run.receivedAt)
-		interval := time.Duration(run.req.IntervalSecs * float64(time.Second))
+		interval := clientDuration(run.req.IntervalSecs)
 		if age > buildRunMissedIntervals*interval {
 			c.printer.Printf("Forgot ninja run %s of build %s after %s without a report\n", id, run.req.BuildID, age.Round(time.Second))
 			delete(b.runs, id)
-			continue
 		}
-		stall := run.req.StallSecs + age.Seconds()
-		if run.req.BuildersBusy > 0 {
-			stallBusy = max(stallBusy, stall)
-		} else {
-			stallIdle = max(stallIdle, stall)
-		}
-		prepare += run.req.ChecksPrepare
-		lookup += run.req.ChecksLookup
-		clean += run.req.ChecksClean
 	}
-	b.runsGauge.Set(float64(len(b.runs)))
-	b.stallGauge.Set(stallIdle, "idle")
-	b.stallGauge.Set(stallBusy, "busy")
-	b.checksGauge.Set(float64(prepare), "prepare")
-	b.checksGauge.Set(float64(lookup), "lookup")
-	b.checksGauge.Set(float64(clean), "clean")
+}
+
+func clientDuration(secs float64) time.Duration {
+	switch {
+	case math.IsNaN(secs) || secs <= 0:
+		return 0
+	case secs >= maxClientDuration.Seconds():
+		return maxClientDuration
+	}
+	return time.Duration(secs * float64(time.Second))
 }

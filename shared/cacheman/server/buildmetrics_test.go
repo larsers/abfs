@@ -15,15 +15,18 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/ninjago/ninjalog"
@@ -65,43 +68,52 @@ func (f *fakeMetric) get() map[string][]float64 {
 	return values
 }
 
+// buildMetricsFakes holds the facade metrics of a build; the reader collects the others.
 type buildMetricsFakes struct {
-	duration, hitRatio, phases, hits, misses                    *fakeMetric
-	steps, missReasons, notLookedUp, rejected, runSecs, cpuSecs *fakeMetric
-	timeHitRatio                                                *fakeMetric
+	duration, hitRatio, phases, hits, misses *fakeMetric
+	reader                                   *sdkmetric.ManualReader
 }
 
-func newBuildMetricsCacheMan() (*CacheMan, *buildMetricsFakes) {
+var buildKeys = []string{"build_goal", "status", "android_target"}
+
+func (f *buildMetricsFakes) values(t *testing.T, name string, key string) map[string]float64 {
+	t.Helper()
+	return values(t, f.reader, name, append(slices.Clone(buildKeys), key)...)
+}
+
+func newBuildMetricsCacheMan(t *testing.T) (*CacheMan, *buildMetricsFakes) {
+	mp, reader := newTestMeterProvider(t)
 	f := &buildMetricsFakes{
-		duration:     newFakeMetric(),
-		hitRatio:     newFakeMetric(),
-		phases:       newFakeMetric(),
-		hits:         newFakeMetric(),
-		misses:       newFakeMetric(),
-		steps:        newFakeMetric(),
-		missReasons:  newFakeMetric(),
-		notLookedUp:  newFakeMetric(),
-		rejected:     newFakeMetric(),
-		runSecs:      newFakeMetric(),
-		cpuSecs:      newFakeMetric(),
-		timeHitRatio: newFakeMetric(),
+		duration: newFakeMetric(),
+		hitRatio: newFakeMetric(),
+		phases:   newFakeMetric(),
+		hits:     newFakeMetric(),
+		misses:   newFakeMetric(),
+		reader:   reader,
 	}
 	c := &CacheMan{
-		printer:                        new(DefaultPrinter),
-		buildDurationHist:              f.duration,
-		buildCacheHitRatioHist:         f.hitRatio,
-		buildPhaseDurationHist:         f.phases,
-		buildCacheHitsTotal:            f.hits,
-		buildCacheMissesTotal:          f.misses,
-		buildStepsTotal:                f.steps,
-		buildMissReasonsTotal:          f.missReasons,
-		buildNotLookedUpTotal:          f.notLookedUp,
-		buildRejectedResponsesTotal:    f.rejected,
-		buildStepRunSecondsTotal:       f.runSecs,
-		buildCacheSavedCPUSecondsTotal: f.cpuSecs,
-		buildCacheTimeHitRatioHist:     f.timeHitRatio,
+		printer:                new(DefaultPrinter),
+		buildDurationHist:      f.duration,
+		buildCacheHitRatioHist: f.hitRatio,
+		buildPhaseDurationHist: f.phases,
+		buildCacheHitsTotal:    f.hits,
+		buildCacheMissesTotal:  f.misses,
 	}
+	tel, err := newCachemanTelemetry(mp, c)
+	require.NoError(t, err)
+	c.telemetry = tel
 	return c, f
+}
+
+// buildMetricNames are the metrics that only requests with step counts record.
+var buildMetricNames = []string{
+	"abfs.build.steps",
+	"abfs.build.cache.lookup_misses",
+	"abfs.build.steps.not_looked_up",
+	"abfs.build.cache.rejected_responses",
+	"abfs.build.step.time",
+	"abfs.build.cache.saved_cpu_time",
+	"abfs.build.cache.time_hit.ratio",
 }
 
 func pushBuildMetrics(t *testing.T, c *CacheMan, body string) {
@@ -126,7 +138,7 @@ const oldBuildMetricsReq = `{
 }`
 
 func TestPushBuildMetrics_OldRequest(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, oldBuildMetricsReq)
 
 	labels := "droid,success,aosp_cf_x86_64_phone-trunk_staging-userdebug"
@@ -136,13 +148,14 @@ func TestPushBuildMetrics_OldRequest(t *testing.T) {
 	require.Equal(t, map[string][]float64{labels: {1}}, f.misses.get())
 	require.Equal(t, map[string][]float64{labels + ",run": {100}}, f.phases.get())
 
-	for _, m := range []*fakeMetric{f.steps, f.missReasons, f.notLookedUp, f.rejected, f.runSecs, f.cpuSecs, f.timeHitRatio} {
-		require.Empty(t, m.get())
+	got := collectMetrics(t, f.reader)
+	for _, name := range buildMetricNames {
+		require.NotContains(t, got, name)
 	}
 }
 
 func TestPushBuildMetrics_Steps(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, `{
 		"AndroidTarget": "p-userdebug",
 		"BuildGoal": "libfoo",
@@ -162,66 +175,66 @@ func TestPushBuildMetrics_Steps(t *testing.T) {
 	}`)
 
 	labels := "other,success,p-userdebug"
-	require.Equal(t, map[string][]float64{
-		labels + ",cached":         {2},
-		labels + ",delayed-cached": {1},
-		labels + ",local":          {1},
-		labels + ",remote":         {1},
-		labels + ",other":          {4},
-	}, f.steps.get())
-	require.Equal(t, map[string][]float64{
-		labels + ",mismatch":  {1},
-		labels + ",no_result": {1},
-		labels + ",other":     {2},
-	}, f.missReasons.get())
-	require.Equal(t, map[string][]float64{
-		labels + ",skipped":      {5},
-		labels + ",mismatch":     {1},
-		labels + ",apply_failed": {1},
-	}, f.rejected.get())
-	require.Equal(t, map[string][]float64{
-		labels + ",cache":         {30},
-		labels + ",executed":      {10},
-		labels + ",not_looked_up": {0},
-	}, f.runSecs.get())
-	require.Equal(t, map[string][]float64{labels: {50}}, f.cpuSecs.get())
-	require.Equal(t, map[string][]float64{labels: {0.75}}, f.timeHitRatio.get())
+	require.Equal(t, map[string]float64{
+		labels + ",cached":         2,
+		labels + ",delayed-cached": 1,
+		labels + ",local":          1,
+		labels + ",remote":         1,
+		labels + ",other":          4,
+	}, f.values(t, "abfs.build.steps", "run_type"))
+	require.Equal(t, map[string]float64{
+		labels + ",mismatch":  1,
+		labels + ",no_result": 1,
+		labels + ",other":     2,
+	}, f.values(t, "abfs.build.cache.lookup_misses", "reason"))
+	require.Equal(t, map[string]float64{
+		labels + ",skipped":      5,
+		labels + ",mismatch":     1,
+		labels + ",apply_failed": 1,
+	}, f.values(t, "abfs.build.cache.rejected_responses", "reason"))
+	require.Equal(t, map[string]float64{
+		labels + ",cache":         30,
+		labels + ",executed":      10,
+		labels + ",not_looked_up": 0,
+	}, f.values(t, "abfs.build.step.time", "source"))
+	require.Equal(t, map[string]float64{labels: 50}, values(t, f.reader, "abfs.build.cache.saved_cpu_time", buildKeys...))
+	require.Equal(t, map[string]histPoint{labels: {count: 1, sum: 0.75}}, histograms(t, f.reader, "abfs.build.cache.time_hit.ratio", buildKeys...))
 }
 
 func TestPushBuildMetrics_StepsWithoutRunTime(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, `{"BuildGoal": "droid", "Status": "success", "HasNinjaRun": true, "Steps": {}}`)
 
-	require.Equal(t, map[string][]float64{
-		"droid,success,,cache":         {0},
-		"droid,success,,executed":      {0},
-		"droid,success,,not_looked_up": {0},
-	}, f.runSecs.get())
-	require.Empty(t, f.timeHitRatio.get())
+	require.Equal(t, map[string]float64{
+		"droid,success,,cache":         0,
+		"droid,success,,executed":      0,
+		"droid,success,,not_looked_up": 0,
+	}, f.values(t, "abfs.build.step.time", "source"))
+	require.Empty(t, histograms(t, f.reader, "abfs.build.cache.time_hit.ratio"))
 }
 
 func TestPushBuildMetrics_NotLookedUp(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, `{"BuildGoal": "droid", "Status": "success", "AndroidTarget": "t", "HasNinjaRun": true,
 		"CacheHitRatio": 0.75, "CacheHitCount": 3, "CacheMissCount": 1,
 		"Steps": {"RunTypes": {"cached": 3, "local": 3}, "MissReasons": {"no_result": 1},
 		"NotLookedUp": {"cache_off": 2, "free text": 1}, "CacheHitRunSecs": 6, "ExecutedRunSecs": 2, "NotLookedUpRunSecs": 5}}`)
 
 	labels := "droid,success,t"
-	require.Equal(t, map[string][]float64{labels + ",no_result": {1}}, f.missReasons.get())
-	require.Equal(t, map[string][]float64{labels + ",cache_off": {2}, labels + ",other": {1}}, f.notLookedUp.get())
-	require.Equal(t, map[string][]float64{
-		labels + ",cache":         {6},
-		labels + ",executed":      {2},
-		labels + ",not_looked_up": {5},
-	}, f.runSecs.get())
+	require.Equal(t, map[string]float64{labels + ",no_result": 1}, f.values(t, "abfs.build.cache.lookup_misses", "reason"))
+	require.Equal(t, map[string]float64{labels + ",cache_off": 2, labels + ",other": 1}, f.values(t, "abfs.build.steps.not_looked_up", "reason"))
+	require.Equal(t, map[string]float64{
+		labels + ",cache":         6,
+		labels + ",executed":      2,
+		labels + ",not_looked_up": 5,
+	}, f.values(t, "abfs.build.step.time", "source"))
 	// Steps that were not looked up leave the time ratio to the looked up steps.
-	require.Equal(t, map[string][]float64{labels: {0.75}}, f.timeHitRatio.get())
+	require.Equal(t, map[string]histPoint{labels: {count: 1, sum: 0.75}}, histograms(t, f.reader, "abfs.build.cache.time_hit.ratio", buildKeys...))
 	require.Equal(t, map[string][]float64{labels: {0.75}}, f.hitRatio.get())
 }
 
 func TestPushBuildMetrics_NoLookup(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, `{"BuildGoal": "droid", "Status": "success", "AndroidTarget": "t", "HasNinjaRun": true,
 		"BuildDurationSecs": 30, "Steps": {"RunTypes": {"local": 4}, "NotLookedUp": {"cache_off": 4}, "NotLookedUpRunSecs": 8}}`)
 
@@ -230,31 +243,31 @@ func TestPushBuildMetrics_NoLookup(t *testing.T) {
 	require.Equal(t, map[string][]float64{labels: {30}}, f.duration.get())
 	require.Equal(t, map[string][]float64{labels: {0}}, f.hits.get())
 	require.Equal(t, map[string][]float64{labels: {0}}, f.misses.get())
-	require.Equal(t, map[string][]float64{labels + ",cache_off": {4}}, f.notLookedUp.get())
+	require.Equal(t, map[string]float64{labels + ",cache_off": 4}, f.values(t, "abfs.build.steps.not_looked_up", "reason"))
 }
 
 func TestPushBuildMetrics_StepsWithoutNinjaRun(t *testing.T) {
-	c, f := newBuildMetricsCacheMan()
+	c, f := newBuildMetricsCacheMan(t)
 	pushBuildMetrics(t, c, `{"BuildGoal": "droid", "Status": "failure", "Steps": {"RunTypes": {"local": 1}}}`)
 
-	require.Empty(t, f.steps.get())
+	require.Empty(t, values(t, f.reader, "abfs.build.steps"))
 	require.Empty(t, f.hits.get())
 }
 
 func TestRecordBuildSteps_InvalidSeconds(t *testing.T) {
 	for _, v := range []float64{-1, math.Inf(1), math.NaN()} {
-		c, f := newBuildMetricsCacheMan()
-		c.recordBuildSteps(&protocol.PushBuildMetricsReq{
+		c, f := newBuildMetricsCacheMan(t)
+		c.telemetry.stepsReported(context.Background(), &protocol.PushBuildMetricsReq{
 			Steps: &protocol.BuildStepStats{
 				RunTypes:        map[string]uint32{"local": 1},
 				CacheHitRunSecs: v,
 				ExecutedRunSecs: 1,
 			},
 		})
-		require.Equal(t, map[string][]float64{",,,local": {1}}, f.steps.get())
-		require.Empty(t, f.runSecs.get())
-		require.Empty(t, f.cpuSecs.get())
-		require.Empty(t, f.timeHitRatio.get())
+		require.Equal(t, map[string]float64{",,,local": 1}, f.values(t, "abfs.build.steps", "run_type"))
+		require.Empty(t, values(t, f.reader, "abfs.build.step.time"))
+		require.Empty(t, values(t, f.reader, "abfs.build.cache.saved_cpu_time"))
+		require.Empty(t, histograms(t, f.reader, "abfs.build.cache.time_hit.ratio"))
 	}
 }
 

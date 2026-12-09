@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
@@ -126,26 +128,13 @@ func TestTrackingClient_OpenRPC(t *testing.T) {
 }
 
 func TestTrackServerRPCs(t *testing.T) {
-	tests := []struct {
-		name     string
-		provider string
-		record   bool
-		tracked  bool
-	}{
-		{name: "NoProvider", record: true},
-		{name: "NotRecording", provider: "otel"},
-		{name: "Recording", provider: "otel", record: true, tracked: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &CacheMan{}
-			inner := &localOnlyClient{}
-			got := c.trackServerRPCs(&instance.Config{MetricsProvider: tt.provider, RecordClientMetrics: tt.record}, inner)
-			_, tracked := got.(*trackingClient)
-			require.Equal(t, tt.tracked, tracked)
-			require.Same(t, inner, unwrapABFSClient(got))
-		})
-	}
+	c := &CacheMan{}
+	inner := &localOnlyClient{}
+	got := c.trackServerRPCs(inner)
+	tracked, ok := got.(*trackingClient)
+	require.True(t, ok)
+	require.Same(t, &c.serverRPCs, tracked.rpcs)
+	require.Same(t, inner, unwrapABFSClient(got))
 }
 
 func TestTrackingClient_GetObject(t *testing.T) {
@@ -199,13 +188,16 @@ func TestCachemanFetchMetrics(t *testing.T) {
 		require.NoError(t, inst.Close())
 	}()
 
-	c, err := New(inst, nil)
+	mp, reader := newTestMeterProvider(t)
+	c, err := New(inst, nil, MeterProviderOpt(mp))
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, c.Stop())
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// The worker's context reaches the fetch timings, so they carry its span as an exemplar.
+	sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{7}, SpanID: trace.SpanID{8}, TraceFlags: trace.FlagsSampled})
+	ctx, cancel := context.WithCancel(trace.ContextWithSpanContext(context.Background(), sc))
 	defer cancel()
 	server := inmemory.New()
 	content := []byte("hello")
@@ -213,9 +205,6 @@ func TestCachemanFetchMetrics(t *testing.T) {
 	require.NoError(t, server.PutObject(ctx, hash, remote.NewBlobReaderFromBytes(content)))
 	c.abfsClient = &trackingClient{ABFSClient: server, rpcs: &c.serverRPCs}
 
-	queueWait, duration := newFakeMetric(), newFakeMetric()
-	c.fetchQueueWaitHist = queueWait
-	c.fetchDurationHist = duration
 	go c.fetchObjectsWorker(ctx)
 
 	fetch := func(h entities.Hash) error {
@@ -234,10 +223,16 @@ func TestCachemanFetchMetrics(t *testing.T) {
 	require.NoError(t, fetch(hash))
 	require.Error(t, fetch(objects.HashBlobBytes([]byte("missing"))))
 
-	require.Len(t, queueWait.get()["blob"], 2)
-	durations := duration.get()
-	require.Len(t, durations["blob,ok"], 1)
-	require.Len(t, durations["blob,not_found"], 1)
+	waits := histograms(t, reader, "abfs.cacheman.fetch.wait_time", "type")
+	require.Len(t, waits, 1)
+	require.Equal(t, uint64(2), waits["blob"].count)
+	durations := histograms(t, reader, "abfs.cacheman.fetch.duration", "type", "result")
 	require.Len(t, durations, 2)
+	require.Equal(t, uint64(1), durations["blob,ok"].count)
+	require.Equal(t, uint64(1), durations["blob,not_found"].count)
 	require.Zero(t, c.serverRPCs.oldestAge(time.Now()))
+	for _, p := range collectMetrics(t, reader)["abfs.cacheman.fetch.duration"].Data.(metricdata.Histogram[float64]).DataPoints {
+		require.Len(t, p.Exemplars, 1)
+		require.Equal(t, sc.TraceID(), trace.TraceID(p.Exemplars[0].TraceID))
+	}
 }

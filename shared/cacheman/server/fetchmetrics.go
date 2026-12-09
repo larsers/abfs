@@ -21,16 +21,11 @@ import (
 
 	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote"
 )
 
-// fetchTypeMap is the type label of map result fetches.
 const fetchTypeMap = "map"
 
-var fetchDurationBuckets = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300}
-
-// fetchTypeLabel returns the type label of an object fetch.
 func fetchTypeLabel(t protocol.RequestObjectType) string {
 	switch t {
 	case protocol.TypeBlob, protocol.TypeTree, protocol.TypeObject, protocol.TypeARI, protocol.TypeCASBlob:
@@ -40,8 +35,7 @@ func fetchTypeLabel(t protocol.RequestObjectType) string {
 	}
 }
 
-// fetchResultLabel returns the result label of a fetch, matching the result cacheman sends
-// to the requester.
+// fetchResultLabel matches the result cacheman sends to the requester.
 func fetchResultLabel(err error) string {
 	switch {
 	case err == nil:
@@ -53,8 +47,6 @@ func fetchResultLabel(err error) string {
 	}
 }
 
-// inFlightRPCs keeps the start time of every RPC that is open to the server. The zero value
-// is ready to use.
 type inFlightRPCs struct {
 	mu     sync.Mutex
 	nextID uint64
@@ -72,14 +64,12 @@ func (r *inFlightRPCs) begin() uint64 {
 	return r.nextID
 }
 
-// end removes an RPC. Ending an RPC more than once is harmless.
 func (r *inFlightRPCs) end(id uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.starts, id)
 }
 
-// oldestAge returns how long the oldest open RPC has been open at now, or 0 when none is.
 func (r *inFlightRPCs) oldestAge(now time.Time) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -90,8 +80,11 @@ func (r *inFlightRPCs) oldestAge(now time.Time) time.Duration {
 	return oldest
 }
 
-// trackingClient records the RPCs of an ABFSClient in inFlightRPCs. An object read stays
-// open until its reader is closed, as the RPC does.
+func (c *CacheMan) oldestServerRPCAge(now time.Time) time.Duration {
+	return c.serverRPCs.oldestAge(now)
+}
+
+// trackingClient keeps an object read open until its reader is closed, as the RPC does.
 type trackingClient struct {
 	ABFSClient
 	rpcs *inFlightRPCs
@@ -169,17 +162,12 @@ func (c *trackingClient) WhoAmI(ctx context.Context) (string, error) {
 	return c.ABFSClient.WhoAmI(ctx)
 }
 
-// trackServerRPCs wraps cli in a trackingClient when a metrics provider is configured and
-// recording, so that without metrics the client is used as it is. The config decides, so a
-// provider name that is not registered still wraps it.
-func (c *CacheMan) trackServerRPCs(config *instance.Config, cli ABFSClient) ABFSClient {
-	if config.MetricsProvider == "" || !config.RecordClientMetrics {
-		return cli
-	}
+// trackServerRPCs wraps every client: the exporter is chosen once at start, so a gate on
+// the live config could leave the RPC age at 0.
+func (c *CacheMan) trackServerRPCs(cli ABFSClient) ABFSClient {
 	return &trackingClient{ABFSClient: cli, rpcs: &c.serverRPCs}
 }
 
-// unwrapABFSClient returns the client that a trackingClient wraps, or client itself.
 func unwrapABFSClient(client ABFSClient) ABFSClient {
 	if t, ok := client.(*trackingClient); ok {
 		return t.ABFSClient
