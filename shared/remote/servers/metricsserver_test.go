@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -453,29 +452,6 @@ func TestMetricsServer_HeadersNoopAllocs(t *testing.T) {
 	keys := make([]remote.Hash, 10)
 	allocs := testing.AllocsPerRun(100, func() { _, _ = s.Headers(context.Background(), keys) })
 	require.Zero(t, allocs, "allocations per Headers call")
-}
-
-func BenchmarkMetricsServer_Headers(b *testing.B) {
-	backend := fixedHeaders{inmemory.New(), make([]entities.ObjectHeader, 100)}
-	keys := make([]remote.Hash, 100)
-	providers := []struct {
-		name     string
-		provider metric.MeterProvider
-	}{
-		{name: "Noop", provider: noop.NewMeterProvider()},
-		{name: "SDK", provider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))},
-	}
-	for _, p := range providers {
-		b.Run(p.name, func(b *testing.B) {
-			s, err := servers.NewMetricsServer(backend, servers.MeterProviderOpt(p.provider))
-			require.NoError(b, err, "error creating the metrics server")
-			ctx := context.Background()
-			b.ReportAllocs()
-			for b.Loop() {
-				_, _ = s.Headers(ctx, keys)
-			}
-		})
-	}
 }
 
 func TestNewMetricsServer_DefaultsToGlobalMeterProvider(t *testing.T) {
