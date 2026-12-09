@@ -66,7 +66,9 @@ type pusherTelemetry struct {
 	received       metric.AddOption
 	now            func() time.Time
 	mirrorInterval time.Duration
+	readMirror     func(gitDir string) int64
 	stop           chan struct{}
+	kick           chan struct{}
 
 	mu          sync.Mutex
 	sched       *pushersScheduler
@@ -84,7 +86,9 @@ func newPusherTelemetry(mp metric.MeterProvider, tp trace.TracerProvider) (*push
 		received:       metric.WithAttributeSet(attribute.NewSet(attribute.String("direction", "received"))),
 		now:            time.Now,
 		mirrorInterval: mirrorRefreshInterval,
+		readMirror:     packBytes,
 		stop:           make(chan struct{}),
+		kick:           make(chan struct{}, 1),
 		repoByName:     make(map[RepoName]*repoRecord),
 		dagKeys:        make(map[[2]string]bool),
 	}
@@ -196,15 +200,41 @@ func (t *pusherTelemetry) refreshMirrorsLoop(done chan struct{}) {
 	ticker := time.NewTicker(t.mirrorInterval)
 	defer ticker.Stop()
 	for {
+		// A select picks at random among ready cases, so a closed stop alone
+		// does not keep a ready ticker from starting another sweep.
+		if t.stopped() {
+			return
+		}
 		t.refreshMirrors()
 		select {
 		case <-t.stop:
 			return
 		case <-ticker.C:
+		case <-t.kick:
 		}
 	}
 }
 
+// refreshMirrorsSoon starts a sweep without waiting for the ticker, so the
+// mirrors of new projects do not read as unmirrored until the next tick.
+func (t *pusherTelemetry) refreshMirrorsSoon() {
+	select {
+	case t.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (t *pusherTelemetry) stopped() bool {
+	select {
+	case <-t.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// refreshMirrors stops between projects once Close is called, as Close waits
+// for it.
 func (t *pusherTelemetry) refreshMirrors() {
 	t.mu.Lock()
 	sched := t.sched
@@ -214,9 +244,12 @@ func (t *pusherTelemetry) refreshMirrors() {
 	}
 	pushers, _ := sched.pushersAndPoolSize()
 	for _, p := range pushers {
+		if t.stopped() {
+			return
+		}
 		if rp, ok := p.(recordedPusher); ok {
 			rec := rp.record()
-			rec.mirrorBytes.Store(packBytes(rec.dirPath))
+			rec.mirrorBytes.Store(t.readMirror(rec.dirPath))
 		}
 	}
 }

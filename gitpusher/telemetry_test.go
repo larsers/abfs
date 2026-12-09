@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -373,15 +374,19 @@ func (f fakeDAGStats) Stats() dagsync.Stats { return dagsync.Stats{States: f} }
 func newRecordedScheduler(t *testing.T, pushers map[string]*recordedTestPusher) *pushersScheduler {
 	sched := newPushersScheduler(0, 1, 1, 0, func(pc *ProjectConfig) Pusher { return pushers[pc.Project] })
 	for name := range pushers {
-		require.NoError(t, sched.AddProject(&ProjectConfig{
-			Server:      "example.com",
-			Project:     name,
-			URL:         "example.com/" + name,
-			FetchConfig: FetchConfig{PushInterval: time.Hour},
-		}, "test-repo"))
+		require.NoError(t, sched.AddProject(recordedProject(name), "test-repo"))
 	}
 	t.Cleanup(func() { require.NoError(t, sched.Stop()) })
 	return sched
+}
+
+func recordedProject(name string) *ProjectConfig {
+	return &ProjectConfig{
+		Server:      "example.com",
+		Project:     name,
+		URL:         "example.com/" + name,
+		FetchConfig: FetchConfig{PushInterval: time.Hour},
+	}
 }
 
 // mirrorWithPacks returns a bare repository directory whose pack files have
@@ -748,6 +753,7 @@ func TestPusherTelemetry_MirrorRefreshLoop(t *testing.T) {
 	mp, reader := newTestMeterProvider(t)
 	tel, err := newPusherTelemetry(mp, tracenoop.NewTracerProvider())
 	require.NoError(err)
+	t.Cleanup(func() { _ = tel.Close() })
 	tel.mirrorInterval = time.Millisecond
 	p := &recordedTestPusher{}
 	dir := mirrorWithPacks(t, 100)
@@ -778,6 +784,7 @@ func TestPusherTelemetry_CloseUnregisters(t *testing.T) {
 	mp, reader := newTestMeterProvider(t)
 	tel, err := newPusherTelemetry(mp, tracenoop.NewTracerProvider())
 	require.NoError(err)
+	t.Cleanup(func() { _ = tel.Close() })
 	recordAll(t, tel)
 	require.Len(collectMetrics(t, reader), 12)
 
@@ -788,6 +795,77 @@ func TestPusherTelemetry_CloseUnregisters(t *testing.T) {
 	}
 	require.ElementsMatch([]string{"abfs.pusher.pushes", "abfs.pusher.push.duration", "abfs.pusher.io"}, names,
 		"only the synchronous instruments keep their points after Close")
+}
+
+func TestPusherTelemetry_CloseStopsSweep(t *testing.T) {
+	require := require.New(t)
+	tel := newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var reads atomic.Int32
+	tel.readMirror = func(string) int64 {
+		if reads.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return 1
+	}
+	pushers := map[string]*recordedTestPusher{"a": {}, "b": {}, "c": {}}
+	for _, p := range pushers {
+		p.rec.setDir(t.TempDir())
+	}
+	tel.watchProjects(newRecordedScheduler(t, pushers))
+	<-entered
+
+	closed := make(chan error, 1)
+	go func() { closed <- tel.Close() }()
+	require.Eventually(tel.stopped, time.Minute, time.Millisecond)
+	close(release)
+	require.NoError(<-closed)
+	require.Equal(int32(1), reads.Load(), "the sweep stops after the project it was reading")
+	var unread int
+	for _, p := range pushers {
+		if p.rec.mirrorBytes.Load() < 0 {
+			unread++
+		}
+	}
+	require.Equal(2, unread)
+}
+
+func TestPusherTelemetry_RefreshMirrorsSoon(t *testing.T) {
+	require := require.New(t)
+	tel := newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider())
+	tel.mirrorInterval = time.Hour
+	swept := make(chan struct{})
+	var once sync.Once
+	tel.readMirror = func(dir string) int64 {
+		once.Do(func() { close(swept) })
+		return packBytes(dir)
+	}
+	early := &recordedTestPusher{}
+	early.rec.setDir(t.TempDir())
+	pushers := map[string]*recordedTestPusher{"early": early}
+	sched := newRecordedScheduler(t, pushers)
+	tel.watchProjects(sched)
+	// The first sweep has listed the projects before a is added, as at startup.
+	<-swept
+
+	p := &recordedTestPusher{}
+	p.rec.setDir(mirrorWithPacks(t, 100))
+	pushers["a"] = p
+	require.NoError(sched.AddProject(recordedProject("a"), "test-repo"))
+	tel.refreshMirrorsSoon()
+	require.Eventually(func() bool {
+		return p.rec.mirrorBytes.Load() == 100
+	}, time.Minute, time.Millisecond, "the kick sweeps long before the ticker")
+}
+
+func TestGitPusher_NewProjectPusherRefreshesMirrors(t *testing.T) {
+	tel := newTestTelemetry(t, metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider())
+	g := &GitPusher{telemetry: tel, projectStoragePath: t.TempDir()}
+	g.newProjectPusher(recordedProject("a"))
+	g.newProjectPusher(recordedProject("b"))
+	require.Len(t, tel.kick, 1, "kicks wait as one sweep")
 }
 
 // countingHandler counts the payloads it is handed.

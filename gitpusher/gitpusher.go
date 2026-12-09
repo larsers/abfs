@@ -242,7 +242,10 @@ func (g *GitPusher) handleReposChange(newConfig *GitPusherPoolConfig) {
 	}
 }
 
+// newProjectPusher runs under the scheduler lock, which the sweep waits for, so
+// the sweep sees the new pusher.
 func (g *GitPusher) newProjectPusher(config *ProjectConfig) Pusher {
+	g.telemetry.refreshMirrorsSoon()
 	return newPusher(config, g, g.instanceName)
 }
 
