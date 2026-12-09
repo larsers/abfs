@@ -50,22 +50,27 @@ type buildProgressState struct {
 func (c *CacheMan) recordBuildProgress(req *protocol.PushBuildProgressReq, now time.Time) {
 	b := &c.buildRuns
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.runs == nil {
 		b.runs = make(map[string]buildRun)
 	}
 	b.runs[req.RunID] = buildRun{req: *req, receivedAt: now}
 	// Also expire here, so the table stays small when nothing collects the metrics.
-	c.expireBuildRunsLocked(now)
+	expired := b.expireLocked(now)
+	b.mu.Unlock()
+	c.logExpiredBuildRuns(expired, now)
 }
 
+// buildProgress is read at metric collection, so it skips stale runs instead of
+// deleting and logging them.
 func (c *CacheMan) buildProgress(now time.Time) buildProgressState {
 	b := &c.buildRuns
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	c.expireBuildRunsLocked(now)
 	var s buildProgressState
 	for _, run := range b.runs {
+		if run.expired(now) {
+			continue
+		}
 		stall := clientDuration(run.req.StallSecs) + now.Sub(run.receivedAt)
 		if run.req.BuildersBusy > 0 {
 			s.stallBusy = max(s.stallBusy, stall)
@@ -75,21 +80,42 @@ func (c *CacheMan) buildProgress(now time.Time) buildProgressState {
 		s.checksPrepare += run.req.ChecksPrepare
 		s.checksLookup += run.req.ChecksLookup
 		s.checksClean += run.req.ChecksClean
+		s.runs++
 	}
-	s.runs = int64(len(b.runs))
 	return s
 }
 
-func (c *CacheMan) expireBuildRunsLocked(now time.Time) {
+func (c *CacheMan) expireBuildRuns(now time.Time) {
 	b := &c.buildRuns
+	b.mu.Lock()
+	expired := b.expireLocked(now)
+	b.mu.Unlock()
+	c.logExpiredBuildRuns(expired, now)
+}
+
+func (b *buildRuns) expireLocked(now time.Time) map[string]buildRun {
+	var expired map[string]buildRun
 	for id, run := range b.runs {
-		age := now.Sub(run.receivedAt)
-		interval := clientDuration(run.req.IntervalSecs)
-		if age > buildRunMissedIntervals*interval {
-			c.printer.Printf("Forgot ninja run %s of build %s after %s without a report\n", id, run.req.BuildID, age.Round(time.Second))
-			delete(b.runs, id)
+		if !run.expired(now) {
+			continue
 		}
+		if expired == nil {
+			expired = make(map[string]buildRun)
+		}
+		expired[id] = run
+		delete(b.runs, id)
 	}
+	return expired
+}
+
+func (c *CacheMan) logExpiredBuildRuns(expired map[string]buildRun, now time.Time) {
+	for id, run := range expired {
+		c.printer.Printf("Forgot ninja run %s of build %s after %s without a report\n", id, run.req.BuildID, now.Sub(run.receivedAt).Round(time.Second))
+	}
+}
+
+func (r buildRun) expired(now time.Time) bool {
+	return now.Sub(r.receivedAt) > buildRunMissedIntervals*clientDuration(r.req.IntervalSecs)
 }
 
 func clientDuration(secs float64) time.Duration {
