@@ -16,6 +16,9 @@ package telemetry
 
 import (
 	"context"
+	"net"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,28 +26,13 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
-// clearOTelEnv unsets the OTEL_* variables that Setup and the SDK read, so
-// that a test does not depend on the environment it runs in.
+// clearOTelEnv empties every OTEL_* variable of the environment, so that a
+// test does not depend on the environment it runs in.
 func clearOTelEnv(t *testing.T) {
-	for _, key := range []string{
-		"OTEL_SDK_DISABLED",
-		"OTEL_METRICS_EXPORTER",
-		"OTEL_TRACES_EXPORTER",
-		"OTEL_TRACES_SAMPLER",
-		"OTEL_TRACES_SAMPLER_ARG",
-		"OTEL_EXPORTER_OTLP_PROTOCOL",
-		"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-		"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-		"OTEL_EXPORTER_OTLP_ENDPOINT",
-		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-		"OTEL_EXPORTER_PROMETHEUS_HOST",
-		"OTEL_EXPORTER_PROMETHEUS_PORT",
-		"OTEL_SERVICE_NAME",
-		"OTEL_RESOURCE_ATTRIBUTES",
-		"OTEL_METRIC_EXPORT_INTERVAL",
-	} {
-		t.Setenv(key, "")
+	for _, kv := range os.Environ() {
+		if key, _, _ := strings.Cut(kv, "="); strings.HasPrefix(key, "OTEL_") {
+			t.Setenv(key, "")
+		}
 	}
 }
 
@@ -113,6 +101,34 @@ func TestSetup_Activation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A daemon whose only reader is a Prometheus listener that cannot bind has no
+// reader left, so metrics stay off.
+func TestSetup_NoReaderLeft(t *testing.T) {
+	clearOTelEnv(t)
+	require := require.New(t)
+	keepGlobalTracing(t)
+	keepGlobalMeterProvider(t)
+	held, err := net.Listen("tcp", "localhost:0")
+	require.NoError(err, "error holding a port")
+	t.Cleanup(func() { require.NoError(held.Close()) })
+	host, port, err := net.SplitHostPort(held.Addr().String())
+	require.NoError(err, "error splitting the held address")
+	t.Setenv("OTEL_METRICS_EXPORTER", "prometheus")
+	t.Setenv("OTEL_EXPORTER_PROMETHEUS_HOST", host)
+	t.Setenv("OTEL_EXPORTER_PROMETHEUS_PORT", port)
+	logs := captureLog(t)
+	global := otel.GetMeterProvider()
+
+	tel, err := Setup(context.Background(), Config{Role: RoleServer, Daemon: true, Metrics: true})
+	require.NoError(err, "error from Setup")
+	t.Cleanup(func() { require.NoError(tel.Shutdown(context.Background()), "error from Shutdown") })
+	require.False(tel.MetricsOn(), "MetricsOn")
+	require.IsType(noop.MeterProvider{}, tel.MeterProvider)
+	require.Equal(global, otel.GetMeterProvider(), "no reader sets no global meter provider")
+	require.Nil(tel.ServerHandler, "no signal is on")
+	require.Contains(logs.String(), "Warning: metrics: failed to listen on "+held.Addr().String())
 }
 
 func TestMetricsExporterNamed(t *testing.T) {

@@ -154,6 +154,7 @@ func TestTracerConfigFromEnv(t *testing.T) {
 }
 
 func TestNewSpanExporter(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name  string
 		proto string

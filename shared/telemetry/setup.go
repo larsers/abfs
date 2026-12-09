@@ -69,8 +69,11 @@ type Telemetry struct {
 	shutdowns []func(context.Context) error
 }
 
-// MetricsOn reports whether Setup built a meter pipeline and set it as the
-// global meter provider.
+// MetricsOn reports whether Setup set MeterProvider as the global meter
+// provider. For a short command that is the lazy provider, so MetricsOn is
+// true before any pipeline is built. It is false for a daemon whose metric
+// readers all failed, as when its only one is a Prometheus listener that
+// could not bind.
 func (t *Telemetry) MetricsOn() bool {
 	return t.metricsOn
 }
@@ -138,10 +141,17 @@ func Setup(ctx context.Context, cfg Config) (*Telemetry, error) {
 	if metricsOn {
 		if cfg.Daemon {
 			p, err := newMeterPipeline(ctx, res, rc)
-			if err != nil {
+			switch {
+			case err != nil:
 				errs = append(errs, fmt.Errorf("failed to set up metrics: %w", err))
 				metricsOn = false
-			} else {
+			case len(p.readers.readers) == 0:
+				// newReaders logged why each reader is missing.
+				if err := p.shutdown(ctx); err != nil {
+					errs = append(errs, fmt.Errorf("failed to set up metrics: %w", err))
+				}
+				metricsOn = false
+			default:
 				t.MeterProvider = p.provider
 				t.shutdowns = append(t.shutdowns, p.shutdown)
 			}
