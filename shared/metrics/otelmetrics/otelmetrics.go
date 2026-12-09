@@ -52,7 +52,7 @@ const (
 )
 
 // rpcDurationBuckets replace the otelgrpc buckets of rpc.server.call.duration,
-// which start at 5 ms.
+// so the histogram covers warm sub-millisecond calls and calls of up to 1 h.
 var rpcDurationBuckets = []float64{
 	0.00005, 0.0001, 0.00025, 0.0005, // sub-millisecond, warm Headers
 	0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
