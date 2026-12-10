@@ -12,7 +12,7 @@ The values assume the chart defaults (`ci.uid` and `ci.gid` 1000, `ci.hostCacheD
 - [ ] **`runAsUser: 1000` and `runAsGroup: 1000`**, the same pair as cacheman. With another uid the mount preflight fails with "permission denied". Without `runAsGroup` the group comes from the image's passwd entry, or 0.
 - [ ] **`HOME` set**, to a directory the build user can write.
 - [ ] **A passwd entry for uid 1000, or `USER=1000`.** Without either, every `abfs` command stops with "could not determine current user".
-- [ ] **`PATH` starting with `/var/lib/abfs/bin`.** It holds the static ABFS tools, the seven `-no-cgo` build hooks, and static `ps` and `fuser`. The build image needs no minimum glibc.
+- [ ] **`PATH` starting with `/var/lib/abfs/bin`.** It holds the static ABFS tools, the seven `-no-cgo` build hooks, static `ps` and `fuser`, and `git-lfs` for mounts with LFS enabled. The build image needs no minimum glibc.
 - [ ] **hostPath `/var/lib/abfs` mounted at `/var/lib/abfs`**, the same path as in cacheman.
 - [ ] **`ABFS_BASE_DIR=/var/lib/abfs/base`**, and the ABFS instance `ci` (`abfs -i ci ...`).
 - [ ] **A mount point owned by uid 1000 with owner `rwx`.** Otherwise `casfs-mounter` fails with "owned by a different user". `mkdir -p "$WORK/src"` in an `emptyDir` meets it.

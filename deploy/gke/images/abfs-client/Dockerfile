@@ -17,15 +17,43 @@
 # The client tool set for CI nodes, all static, so that it runs in any build
 # image whatever its libc: abfs (musl, the one tool with a cgo dependency), the
 # mounters and helpers, the seven -no-cgo build hooks that `abfs setup` copies
-# into each Soong top, and procps-ng ps and psmisc fuser for the mount
-# preflight and the unmount. The cacheman DaemonSet copies /opt/abfs/bin with
-# `cp -a`, which keeps the file capabilities set here. The image also runs
-# cacheman and the bootstrap Job.
+# into each Soong top, procps-ng ps and psmisc fuser for the mount preflight
+# and the unmount, and git-lfs for mounts with LFS enabled. The cacheman
+# DaemonSet copies /opt/abfs/bin with `cp -a`, which keeps the file
+# capabilities set here. The image also runs cacheman and the bootstrap Job.
 #
 # Build context: scripts/build-images.sh stages the ABFS tree in abfs/.
 
 ARG GO_IMAGE=golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001
 ARG BASE_IMAGE=debian:13.7-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+# The upstream git-lfs release, not the Debian package, which lags behind the
+# security fixes. The images are built for linux/amd64 only; another
+# architecture needs its own checksum here. The checksum is the one in the
+# release's signed sha256sums.asc.
+ARG GIT_LFS_VERSION=3.8.1
+ARG GIT_LFS_SHA256_AMD64=e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75
+# The MIT license of git-lfs, which the release tarball does not carry.
+ARG GIT_LFS_LICENSE_SHA256=4fae9062ab5cdd5fb15486b728534d8aded8b4ae9d84b6d66a956f5162c366b6
+
+FROM ${BASE_IMAGE} AS lfs
+ARG TARGETARCH
+ARG GIT_LFS_VERSION
+ARG GIT_LFS_SHA256_AMD64
+ARG GIT_LFS_LICENSE_SHA256
+RUN test "${TARGETARCH}" = amd64 || { echo "no git-lfs checksum for ${TARGETARCH}" >&2; exit 1; }
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /lfs
+RUN curl -fsSL -o git-lfs.tar.gz \
+      "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-linux-${TARGETARCH}-v${GIT_LFS_VERSION}.tar.gz" && \
+    echo "${GIT_LFS_SHA256_AMD64}  git-lfs.tar.gz" | sha256sum -c - && \
+    tar -xzf git-lfs.tar.gz --strip-components=1 "git-lfs-${GIT_LFS_VERSION}/git-lfs" && \
+    install -D -o root -g root -m 0755 git-lfs /out/git-lfs && \
+    curl -fsSL -o LICENSE.md \
+      "https://raw.githubusercontent.com/git-lfs/git-lfs/v${GIT_LFS_VERSION}/LICENSE.md" && \
+    echo "${GIT_LFS_LICENSE_SHA256}  LICENSE.md" | sha256sum -c - && \
+    install -D -m 0644 LICENSE.md /out-doc/LICENSE.md
 
 FROM ${GO_IMAGE} AS procs
 # ps must accept -C and -o uname:32, which BusyBox ps does not. Debian's
@@ -88,6 +116,7 @@ RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.
       abfs-wrap-no-cgo abfsbox-no-cgo ninjago-no-cgo abfs-cmd-map-no-cgo \
       abfs-bazel-daemon-no-cgo rbetap-no-cgo tap-no-cgo
 COPY --from=procs /out/ps /out/fuser /out/
+COPY --from=lfs /out/git-lfs /out/
 # Fail unless every file is static: no INTERP program header.
 RUN for f in /out/*; do \
       readelf -l "$f" >/dev/null || { echo "$f: not an ELF file" >&2; exit 1; }; \
@@ -105,6 +134,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /opt/abfs/bin/
 COPY --from=procs /out-src/ /usr/share/abfs/source/
+COPY --from=lfs /out-doc/LICENSE.md /usr/share/doc/git-lfs/LICENSE.md
 # The capabilities of the Makefile targets.
 RUN setcap CAP_SYS_ADMIN,CAP_SYS_MODULE+ep /opt/abfs/bin/casfs-mounter && \
     setcap CAP_SYS_RESOURCE+ep /opt/abfs/bin/casfuse-mounter && \
