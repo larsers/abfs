@@ -39,7 +39,7 @@ Create these with your usual tooling, in one region:
 | Server service account, with `--links-content` | `roles/iam.serviceAccountTokenCreator` | the server service account itself, to sign URLs |
 | Server service account, with `--gcp-client-metrics` | `roles/monitoring.metricWriter` | the project |
 | Whoever runs `abfs server gcp init` | `roles/spanner.databaseAdmin`, `roles/bigtable.admin`, `roles/storage.objectViewer` | the instances and the bucket |
-| Garbage collector service account | see [Permissions of the collector](GCP_GC.md#permissions-of-the-collector) | |
+| Garbage collector service account | see [Collector permissions](GCP_GC.md#collector-permissions) | |
 
 `abfs server gcp init` exports no client library metrics and needs no monitoring role.
 
