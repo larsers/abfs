@@ -104,7 +104,7 @@ Never add these Spanner tables to the Config Connector `ddl` list.
 
 ### Turn it on
 
-Steps of `doc/sysadmin/GCP_GC.md`, "Enable or disable garbage collection":
+Steps of `doc/sysadmin/GCP_GC.md`, "Enable garbage collection":
 
 1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates.
 2. Run `init --gc` as in [Conformance check](#conformance-check), with `GC=--gc`; its files differ (with `backend-existing` the first describe of `abfsgc` fails). Rerun it; it must print `conformant`.
@@ -113,7 +113,7 @@ Steps of `doc/sysadmin/GCP_GC.md`, "Enable or disable garbage collection":
 5. `helm upgrade` with `gcCollector.enabled=true` (mode `dry-run`).
 6. When the dry run reports are clean, `gcCollector.mode=condemn`, for at least 7 daily cycles under real use.
 7. Check the last condemn reports as `GCP_GC.md` step 8 lists.
-8. `gcCollector.mode=delete` with `gcCollector.deleteTypes`, widened from the top of the graph down after clean cycles of each step in the three stages that `GCP_GC.md` "Operator rules" lists by type name: the commit, build and other metadata types, then add the tree, eval and patch types, then `blob`.
+8. `gcCollector.mode=delete` with `gcCollector.deleteTypes`, widened from the top of the graph down after clean cycles of each step in the three stages that `GCP_GC.md` "Delete type stages" lists by type name: the commit, build and other metadata types, then add the tree, eval and patch types, then `blob`.
 
 With `backend-existing`, create the app profile once; `<cluster>` is the cluster in `backend.zone`:
 
