@@ -155,8 +155,8 @@ gcCollector:
   # true for `gc undo` and `gc backfill`; then wait for or delete the active Job.
   suspend: false
   # Delete mode only, as --delete-types; required there. Widen from the top of the graph
-  # down, each step after clean cycles, in the three stages of GCP_GC.md "Operator
-  # rules": the commit, build and other metadata types, then add the tree, eval and
+  # down, each step after clean cycles, in the three stages of GCP_GC.md "Delete
+  # type stages": the commit, build and other metadata types, then add the tree, eval and
   # patch types, then blob.
   deleteTypes: []
   # Memory request and limit. GOMEMLIMIT is 90 % of it. At least 1.4 x the report's
