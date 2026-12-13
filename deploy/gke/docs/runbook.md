@@ -273,7 +273,7 @@ For a freeze, a cluster maintenance exclusion of scope `no_upgrades` stops patch
 
 ### Cache reset
 
-Each CI node has one cache at `/var/lib/abfs/base/ci/cache` on its boot disk. Reset it by removing the directory and restarting the node's cacheman pod, never by emptying it. A stopped cacheman makes every mount on the node fail, so stop builds on the node first. A cacheman that starts while builds hold the node's disk preempts them (PriorityClass `<release>-ci-node`).
+Each CI node has one cache at `/var/lib/abfs/base/ci/cache` on its boot disk (`/var/lib/kubelet/abfs/base/ci/cache` on Local SSD with `ci.localSsd`; use that path below). Reset it by removing the directory and restarting the node's cacheman pod, never by emptying it. A stopped cacheman makes every mount on the node fail, so stop builds on the node first. A cacheman that starts while builds hold the node's disk preempts them (PriorityClass `<release>-ci-node`).
 
 A cacheman that finds the cache directory skips `abfs init`, so it must never start on a half-deleted cache. The reset pod renames the directory atomically, then deletes it (about a minute per 100 GB). Do not use `kubectl debug node/... -it`, which can return before the delete ends. Wait until the reset pod succeeds, then restart cacheman:
 
@@ -330,8 +330,13 @@ The bootstrap Job rewrites the two configs when they changed. `helm rollback abf
 - Pushers: a rolling update, one pod at a time; two releases run in the pool meanwhile. When the new release changes how pushers split the projects or read the pool config, stop the pool first: `helm upgrade` with `--set pusher.enabled=false`, then the upgrade with the new images and `pusher.enabled` true. The PVCs stay.
 - casfs loader: a rolling update. A loaded module stays loaded, and `casfs_max_mounts` is read-only after load, so a new casfs version (node image, or loader image with `daemonset`) or `ci.casfs.maxMounts` takes effect on new nodes only.
 - CI node disk: a change of `ci.cacheman.cacheDisk` reaches new CI nodes only. A change of `computeClasses.ci.bootDiskGb` or `computeClasses.imageStreaming` reaches new CI node pools only, not new nodes of existing pools. To move at once, cordon the nodes of the old CI pools, wait until their builds end, and delete the pools.
+- Local SSD on, in two steps ([Local SSD](ci-job.md#local-ssd)). A build pod whose path differs from its node's cacheman fails only after `ci.waitForCasfsTimeout`.
+  1. Move the cache to `/var/lib/kubelet/abfs` on the boot-disk nodes, where `/var/lib/kubelet` is on the boot disk. Pause CI dispatch, `helm upgrade` with `ci.hostCacheDir: /var/lib/kubelet/abfs`, switch the CI job templates to that path, resume dispatch, and recycle the CI nodes as for cacheman below.
+  2. `helm upgrade` with `ci.localSsd.enabled` and the `-lssd` types; the path stays. New CI nodes get Local SSD.
+
+  Turning Local SSD off keeps the path.
 - GKE node upgrades: surge upgrades for the server and pusher nodes, version upgrades held on existing CI pools, and node auto-repair at any time ([prerequisites](prerequisites.md#node-upgrades)). The CI system retries a build whose node is replaced.
-- cacheman: `updateStrategy: OnDelete`, because a stopped cacheman makes every mount on its node refuse reads and writes. Recycle the CI nodes: cordon a node, wait until its builds end, drain pending uploads (`abfs -i ci cacheman wait -t 600`; if the wait fails because the server is unreachable, fix the server and repeat before deleting the pod, whereas if cacheman is stopped or crash-looping, delete the pod directly, noting that any un-uploaded outputs on the node are lost) and delete its cacheman pod as in [Cache reset](#cache-reset) (without the reset pod), or cordon the old nodes and let the autoscaler remove them. Each new cacheman pod copies its tool set to `/var/lib/abfs/bin`.
+- cacheman: `updateStrategy: OnDelete`, because a stopped cacheman makes every mount on its node refuse reads and writes. Recycle the CI nodes: cordon a node, wait until its builds end, drain pending uploads (`abfs -i ci cacheman wait -t 600`; if the wait fails because the server is unreachable, fix the server and repeat before deleting the pod, whereas if cacheman is stopped or crash-looping, delete the pod directly, noting that any un-uploaded outputs on the node are lost) and delete its cacheman pod as in [Cache reset](#cache-reset) (without the reset pod), or cordon the old nodes and let the autoscaler remove them. Each new cacheman pod copies its tool set to `<ci.hostCacheDir>/bin`.
 
 `ci.cacheman.evictThreshold` was removed; the threshold is now 90 % of `ci.cacheman.cacheDisk`, so remove it from your values files. With `alerts.enabled`, `alerts.clusterName` is required.
 

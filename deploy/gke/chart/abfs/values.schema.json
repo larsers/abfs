@@ -285,7 +285,14 @@
             "resources": {"$ref": "#/definitions/resources"}
           }
         },
-        "localSsd": {"type": "object", "properties": {"enabled": {"type": "boolean"}}},
+        "localSsd": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "bootDiskGb": {"type": "integer", "minimum": 10}
+          }
+        },
         "capacityBuffer": {
           "type": "object",
           "additionalProperties": false,

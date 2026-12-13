@@ -15,6 +15,7 @@
 {{- if .Values.computeClasses.enabled }}
 {{- $cc := .Values.computeClasses }}
 {{- $tiers := include "abfs.zoneTiers" . | fromJsonArray }}
+{{- $ssdTypes := include "abfs.ci.localSsdTypes" . | fromJson }}
 {{- if not $cc.nodeServiceAccount }}
 {{- fail "computeClasses.nodeServiceAccount is required: the node service account of the KCC base" }}
 {{- end }}
@@ -33,6 +34,12 @@
 # with secure boot off for the module the loader builds. The shielded instance settings
 # apply to new CI node pools only. Upgrades of existing pools are held back, because a new
 # node image or kernel can change or drop the module.
+{{- if .Values.ci.localSsd.enabled }}
+# The C4D -lssd rules get Local SSD ephemeral storage: GKE mounts /var/lib/kubelet,
+# /var/lib/containerd and /var/log/pods on a RAID 0 of the shape's disks, which holds the
+# node cache in ci.hostCacheDir. Their boot disk is ci.localSsd.bootDiskGb; the other
+# types keep bootDiskGb and stay as a fallback.
+{{- end }}
 {{- if $cc.ci.spot }}
 # Spot nodes give pods 105 s at preemption (120 s less 15 s for critical pods), not 15 s,
 # so a build pod can unmount while cacheman's preStop hook keeps cacheman serving
@@ -61,7 +68,12 @@ spec:
       spot: {{ $spot }}
       storage:
         bootDiskType: hyperdisk-balanced
+        {{- if hasKey $ssdTypes $t }}
+        bootDiskSize: {{ $.Values.ci.localSsd.bootDiskGb }}
+        localSSDCount: {{ int (index $ssdTypes $t).disks }}
+        {{- else }}
         bootDiskSize: {{ $cc.ci.bootDiskGb }}
+        {{- end }}
       {{- if $spot }}
       nodeSystemConfig:
         kubeletConfig:

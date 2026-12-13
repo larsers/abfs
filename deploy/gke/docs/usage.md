@@ -8,7 +8,7 @@ This deployment serves CI builds of an Android platform tree on GKE. Read this p
 | --- | --- | --- | --- |
 | Store | `abfs-server` replicas behind the Gateway, with Spanner, Bigtable and a Cloud Storage bucket | source, uploaded build outputs, build cache entries, the pool and client configs | durable; survives every upgrade and a `helm uninstall` |
 | Git-pushers | `abfs-pusher` StatefulSet, one PersistentVolumeClaim each | clones of the pusher's projects and the refs it has pushed | durable with the PVC |
-| CI node | a node of the class `abfs-ci` | the casfs kernel module, one cacheman, the ABFS tools in `/var/lib/abfs/bin`, and the node cache on the boot disk | the node; the cache goes away with it |
+| CI node | a node of the class `abfs-ci` | the casfs kernel module, one cacheman, the ABFS tools in `bin/` under `ci.hostCacheDir`, and the node cache on the boot disk (or Local SSD) | the node; the cache goes away with it |
 | Build pod | your CI system, on a CI node | one mounted workspace and the build's `out/` directory | one job |
 
 The server replicas keep no state: refs live in Spanner, objects in Bigtable, large blobs in the bucket. A replica can stop at any time without loss.
@@ -139,7 +139,7 @@ Upgrade the server before the clients. A server refuses a client older than it s
 | Bigtable CPU and node count | Cloud Monitoring | whether Bigtable sits at its cap, the first limit of a growing farm |
 | Store size | Bigtable storage, the bucket size | growth without garbage collection |
 | Pusher pool | `alerts.enabled` rules, the pusher logs | projects that no running pusher serves, and pusher restarts, usually OOM kills |
-| CI node disk | `alerts.enabled` rule `AbfsNodeDiskHigh`, or the query in [node disk](ci-job.md#node-disk) | a boot disk that fills with build outputs and cache; kubelet evicts pods at 90 % |
+| CI node disk | `alerts.enabled` rule `AbfsNodeDiskHigh`, or the query in [node disk](ci-job.md#node-disk) | a boot disk (or Local SSD) that fills with build outputs and cache; kubelet evicts pods at 90 % (about 85 % on Local SSD) |
 | cacheman restarts | `alerts.enabled` rule `AbfsCachemanRestarted`, the cacheman logs | a restart drops pending uploads in memory and fails uncached reads and writes while cacheman is down, breaking builds if recovery takes more than a few seconds (for example on an OOM kill or crash loop); mounts reconnect once cacheman returns |
 | Stuck builds | `alerts.enabled` rule `AbfsBuildStalled`, `abfs.build.progress.stall` and `abfs.build.cache.active_checks` | a build that runs no step and makes no progress, and whether it waits in ninja or on cacheman |
 | cacheman memory | the VerticalPodAutoscaler `abfs-cacheman` ([configuration](configuration.md#right-sizing)) | the memory request that cacheman needs under your load |

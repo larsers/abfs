@@ -22,7 +22,7 @@
 {{- with include "abfs.gcKeepalive" . }}
 {{- $_ := set $local "gc-keepalive" . }}
 {{- end }}
-# One cacheman per CI node, cache on the boot disk, shared by every build pod on the node.
+# One cacheman per CI node, cache on {{ ternary "Local SSD or the boot disk" "the boot disk" $ci.localSsd.enabled }}, shared by every build pod on the node.
 # It runs as ci.uid:ci.gid, unprivileged and without hostPID: it listens on a unix socket
 # and starts no mount. Build pods use the same host path and the tools this pod copies to
 # <hostCacheDir>/bin, so a node's tools always match its cacheman. The cache lives in the

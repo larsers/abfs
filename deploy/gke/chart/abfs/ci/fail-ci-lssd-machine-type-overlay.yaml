@@ -13,8 +13,8 @@
 # limitations under the License.
 
 # Overlay on seed-values.yaml that must fail: a Local SSD machine type in
-# computeClasses.ci.machineTypes, which this chart does not support.
-# expect-error: attaches Local SSD
+# computeClasses.ci.machineTypes without ci.localSsd.enabled.
+# expect-error: attaches Local SSD, which needs ci.localSsd.enabled
 computeClasses:
   ci:
     machineTypes:

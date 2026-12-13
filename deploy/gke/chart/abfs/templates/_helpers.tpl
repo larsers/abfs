@@ -417,6 +417,30 @@ larger disks. Arg: boot disk size in GiB.
 {{- sub (sub $fs (div $fs 10)) $sys -}}
 {{- end -}}
 
+{{/*
+The C4D Local SSD types the chart supports, by type: the fixed count of 375 GiB disks
+and the allocatable ephemeral storage in GiB (values.yaml, ci.localSsd). The -64 figure
+is measured; the others are derived.
+*/}}
+{{- define "abfs.ci.localSsdTypes" -}}
+{{- $shapes := dict "32" (list 2 588) "48" (list 4 1227) "64" (list 6 1891) "96" (list 8 2522) "192" (list 16 5044) "384" (list 32 10088) -}}
+{{- $t := dict -}}
+{{- range $shape := list "standard" "highmem" -}}
+{{- range $cores, $v := $shapes -}}
+{{- $_ := set $t (printf "c4d-%s-%s-lssd" $shape $cores) (dict "disks" (index $v 0) "gib" (index $v 1)) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $t -}}
+{{- end -}}
+
+{{/*
+"true" when a machine type attaches Local SSD: an -lssd type, or Z3, Z4D and Z4M, whose
+names need not say so. Arg: machine type.
+*/}}
+{{- define "abfs.ci.isLocalSsdType" -}}
+{{- if regexMatch "lssd|^z3-|^z4d-|^z4m-" (toString .) -}}true{{- end -}}
+{{- end -}}
+
 {{/* cacheman's --evict-threshold in bytes: 90 % of ci.cacheman.cacheDisk. */}}
 {{- define "abfs.cachemanEvictThreshold" -}}
 {{- div (mul (include "abfs.bytes" .Values.ci.cacheman.cacheDisk | int64) 9) 10 -}}
@@ -453,9 +477,6 @@ the CI node disk.
 {{- fail (printf "server.extraArgs %q: set server.gc.enabled instead: it also sets gc-keepalive of the clients and counts the garbage collector in the server memory check" .) -}}
 {{- end -}}
 {{- end -}}
-{{- if .Values.ci.localSsd.enabled -}}
-{{- fail "ci.localSsd.enabled is not implemented in this chart version" -}}
-{{- end -}}
 {{- with .Values.server.linksContent -}}
 {{- if and .enabled (lt (int64 .thresholdBytes) 1) -}}
 {{- fail (printf "server.linksContent.thresholdBytes %v is below 1; with links on, the server would sign a URL for every object" .thresholdBytes) -}}
@@ -468,6 +489,9 @@ the CI node disk.
 {{- end -}}
 {{- if lt (int .replicas) 1 -}}
 {{- fail "ci.capacityBuffer.replicas must be at least 1 with ci.capacityBuffer.enabled" -}}
+{{- end -}}
+{{- if $.Values.ci.localSsd.enabled -}}
+{{- fail "ci.capacityBuffer does not work with ci.localSsd.enabled: GKE standby buffers do not support Local SSD (docs/sizing.md, \"Standby buffer\")" -}}
 {{- end -}}
 {{- if not $.Values.computeClasses.ci.machineTypes -}}
 {{- fail "ci.capacityBuffer needs computeClasses.ci.machineTypes: standby nodes over 208 GB of memory are not supported, and a machineFamily rule sets no upper memory bound; list machine types of at most 208 GB (docs/sizing.md, \"Standby buffer\")" -}}
@@ -487,18 +511,49 @@ the CI node disk.
 {{- fail (printf "ci.cacheman.cacheDisk %s is below 10Gi; cacheman's eviction threshold is 90 %% of it, and 0 would turn eviction off (docs/ci-job.md, \"Node disk\")" (toString .Values.ci.cacheman.cacheDisk)) -}}
 {{- end -}}
 {{- end -}}
+{{- $ssd := .Values.ci.localSsd -}}
+{{- if and $ssd.enabled (not (and .Values.ci.enabled .Values.computeClasses.enabled)) -}}
+{{- fail "ci.localSsd.enabled needs ci.enabled and computeClasses.enabled: the Local SSD types are rules of the class abfs-ci" -}}
+{{- end -}}
 {{- if and .Values.ci.enabled .Values.computeClasses.enabled -}}
-{{- range $mt := .Values.computeClasses.ci.machineTypes -}}
-{{- if contains "lssd" (toString $mt) -}}
-{{- fail (printf "computeClasses.ci.machineTypes entry %q attaches Local SSD, which this chart does not support; GKE backs kubelet ephemeral storage with Local SSD while the node cache stays on the boot disk" $mt) -}}
-{{- end -}}
-{{- end -}}
 {{- $cache := include "abfs.bytes" .Values.ci.cacheman.cacheDisk | int64 -}}
 {{- $build := include "abfs.bytes" .Values.ci.buildDisk | int64 -}}
+{{- $table := include "abfs.ci.localSsdTypes" . | fromJson -}}
+{{- $need := add $cache $build -}}
+{{- $bootTypes := not .Values.computeClasses.ci.machineTypes -}}
+{{- $ssdTypes := false -}}
+{{- range $mt := .Values.computeClasses.ci.machineTypes -}}
+{{- if include "abfs.ci.isLocalSsdType" $mt -}}
+{{- if not (hasKey $table $mt) -}}
+{{- fail (printf "computeClasses.ci.machineTypes entry %q attaches Local SSD; the chart supports only c4d-standard and c4d-highmem -lssd types with 32, 48, 64, 96, 192 or 384 vCPUs (values.yaml, ci.localSsd)" $mt) -}}
+{{- end -}}
+{{- if not $ssd.enabled -}}
+{{- fail (printf "computeClasses.ci.machineTypes entry %q attaches Local SSD, which needs ci.localSsd.enabled (docs/ci-job.md, \"Local SSD\")" $mt) -}}
+{{- end -}}
+{{- $ssdTypes = true -}}
+{{- $gib := int64 (index $table $mt).gib -}}
+{{- $alloc := mul $gib 1073741824 -}}
+{{- if gt $need $alloc -}}
+{{- fail (printf "ci.cacheman.cacheDisk %s plus ci.buildDisk %s (%d GiB) exceed the allocatable ephemeral storage of %s (about %d GiB); GKE would create no node for a build pod. Pick a larger -lssd type or lower the two requests (docs/ci-job.md, \"Local SSD\")" (toString $.Values.ci.cacheman.cacheDisk) (toString $.Values.ci.buildDisk) (div $need 1073741824) $mt $gib) -}}
+{{- end -}}
+{{- else -}}
+{{- $bootTypes = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $ssd.enabled -}}
+{{- if not $ssdTypes -}}
+{{- fail "ci.localSsd.enabled needs a C4D -lssd type in computeClasses.ci.machineTypes (values.yaml, ci.localSsd)" -}}
+{{- end -}}
+{{- if not (hasPrefix "/var/lib/kubelet/" .Values.ci.hostCacheDir) -}}
+{{- fail (printf "ci.hostCacheDir %s is not under /var/lib/kubelet/, which GKE mounts on Local SSD; use /var/lib/kubelet/abfs (docs/ci-job.md, \"Local SSD\")" .Values.ci.hostCacheDir) -}}
+{{- end -}}
+{{- end -}}
+{{- if $bootTypes -}}
 {{- $gb := .Values.computeClasses.ci.bootDiskGb -}}
 {{- $alloc := include "abfs.allocatableEphemeral" $gb | int64 -}}
 {{- if gt (add $cache $build) $alloc -}}
 {{- fail (printf "ci.cacheman.cacheDisk %s plus ci.buildDisk %s (%d GiB) exceed the allocatable ephemeral storage of a CI node with computeClasses.ci.bootDiskGb %d (about %d GiB); GKE would create no node for a build pod. Raise bootDiskGb or lower the two requests (docs/ci-job.md, \"Node disk\")" (toString .Values.ci.cacheman.cacheDisk) (toString .Values.ci.buildDisk) (div (add $cache $build) 1073741824) (int64 $gb) (div $alloc 1073741824)) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

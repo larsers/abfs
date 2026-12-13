@@ -31,7 +31,7 @@ Delete a failing node to stop new pods landing there.
 
 Mount, remount and unmount first ping cacheman on `<cache dir>/http.socket` (`/var/lib/abfs/base/ci/cache/http.socket` by default), and fail with `ERROR: could not detect a running cacheman: ` and a reason:
 
-- `<socket> does not exist, so cacheman is not running`: no cacheman started, or the build pod lacks the host path `/var/lib/abfs` at `/var/lib/abfs` with `ABFS_BASE_DIR=/var/lib/abfs/base`.
+- `<socket> does not exist, so cacheman is not running`: no cacheman started, or the build pod lacks the host path `/var/lib/abfs` at `/var/lib/abfs` with `ABFS_BASE_DIR=/var/lib/abfs/base` (`/var/lib/kubelet/abfs` with `ci.localSsd`), or it runs on an old node whose cacheman still uses the other path.
 - `nothing listens on <socket>, so cacheman stopped or crashed`: check cacheman's restarts and its log with `--previous`.
 - `permission denied on <socket>, so cacheman may run as another user`: set the build pod's `runAsUser` and `runAsGroup` explicitly to `ci.uid` and `ci.gid` (1000:1000 by default).
 - `cacheman did not answer on <socket> within 2m0s` or `the listen queue of <socket> stayed full for 2m0s`: cacheman is starting or hangs; check its log, CPU and memory.
@@ -148,10 +148,10 @@ Events show `Startup probe failed: dial tcp ...:50051: connect: connection refus
 
 ## "cannot find ...-no-cgo on PATH"
 
-`cannot find <hook>-no-cgo on PATH (<PATH>): install the client binaries ...`: with `sync.auto-setup: true`, every mount copies seven hooks from `/var/lib/abfs/bin` into the Soong tree: `abfs-wrap-no-cgo`, `abfsbox-no-cgo`, `ninjago-no-cgo`, `abfs-cmd-map-no-cgo`, `abfs-bazel-daemon-no-cgo`, `rbetap-no-cgo` and `tap-no-cgo`.
+`cannot find <hook>-no-cgo on PATH (<PATH>): install the client binaries ...`: with `sync.auto-setup: true`, every mount copies seven hooks from `bin/` under `ci.hostCacheDir` (`/var/lib/abfs/bin` by default) into the Soong tree: `abfs-wrap-no-cgo`, `abfsbox-no-cgo`, `ninjago-no-cgo`, `abfs-cmd-map-no-cgo`, `abfs-bazel-daemon-no-cgo`, `rbetap-no-cgo` and `tap-no-cgo`.
 
-- Put `/var/lib/abfs/bin` first on the build pod's `PATH`.
-- If `ls /var/lib/abfs/bin` in the build pod lacks them, the node's cacheman `install-tools` init container failed: `kubectl -n abfs-ci logs <cacheman pod> -c install-tools`.
+- Put that `bin/` first on the build pod's `PATH`.
+- If `ls` of it in the build pod lacks them, the node's cacheman `install-tools` init container failed: `kubectl -n abfs-ci logs <cacheman pod> -c install-tools`.
 
 ## Render fails on an empty digest
 
@@ -163,7 +163,7 @@ Events show `Startup probe failed: dial tcp ...:50051: connect: connection refus
 
 ## Render fails on the CI node disk
 
-- `ci.cacheman.cacheDisk ... plus ci.buildDisk ... exceed the allocatable ephemeral storage of a CI node`: raise `computeClasses.ci.bootDiskGb`, or lower `ci.cacheman.cacheDisk` or `ci.buildDisk` ([node disk](ci-job.md#node-disk)).
+- `ci.cacheman.cacheDisk ... plus ci.buildDisk ... exceed the allocatable ephemeral storage of a CI node`: raise `computeClasses.ci.bootDiskGb`, or lower `ci.cacheman.cacheDisk` or `ci.buildDisk` ([node disk](ci-job.md#node-disk)). The Local SSD failures name the value to change ([Local SSD](ci-job.md#local-ssd)).
 - `ci.cacheman.evictThreshold was removed`: remove it from the values; the threshold is now 90 % of `ci.cacheman.cacheDisk`. With `helm upgrade --reuse-values` it comes from the release ([runbook](runbook.md#upgrades)).
 - `ci.cacheman.cacheDisk ... is below 10Gi`: raise it to 10Gi or more.
 - `...requests.ephemeral-storage is set`: remove the `ephemeral-storage` request from `ci.cacheman.resources` or `ci.exampleJob.resources`; set the size in `ci.cacheman.cacheDisk` or `ci.buildDisk`.

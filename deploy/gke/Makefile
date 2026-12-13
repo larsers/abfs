@@ -282,7 +282,20 @@ template:
 	helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $(CI)/fail-evict-threshold-overlay.yaml \
 	  --set ci.cacheman.evictThreshold=null >/dev/null || \
 	  { echo "FAIL: --set ci.cacheman.evictThreshold=null does not clear the removed value" >&2; exit 1; }; \
-	echo "OK: --set ci.cacheman.evictThreshold=null clears the removed value"
+	echo "OK: --set ci.cacheman.evictThreshold=null clears the removed value"; \
+	ssd="--set ci.localSsd.enabled=true --set ci.hostCacheDir=/var/lib/kubelet/abfs --set ci.buildDisk=150Gi"; \
+	for s in standard highmem; do for nd in 32:2 48:4 64:6 96:8 192:16 384:32; do \
+	  t=c4d-$$s-$${nd%:*}-lssd; \
+	  c=$$(show computeclasses.yaml $$ssd --set "computeClasses.ci.machineTypes={$$t}"); \
+	  [[ $$(grep -A6 -xF "    - machineType: $$t" <<<"$$c" | grep -E '^        (bootDiskSize|localSSDCount):' | tr '\n' '|') == \
+	      "        bootDiskSize: 200|        localSSDCount: $${nd#*:}|" ]] || \
+	    { echo "FAIL: the CI ComputeClass rule of $$t lacks bootDiskSize 200 or localSSDCount $${nd#*:}" >&2; exit 1; }; \
+	done; done; \
+	if show computeclasses.yaml $$ssd --set "computeClasses.ci.machineTypes={c4d-standard-16-lssd}" >/dev/null 2>$(OUT)/template/fail.err || \
+	    ! grep -qF '"c4d-standard-16-lssd" attaches Local SSD; the chart supports only' $(OUT)/template/fail.err; then \
+	  echo "FAIL: c4d-standard-16-lssd, outside the Local SSD table, does not fail as such: $$(cat $(OUT)/template/fail.err)" >&2; exit 1; \
+	fi; \
+	echo "OK: every C4D -lssd rule of the table has a 200 GiB boot disk and the shape's localSSDCount, and a C4D -lssd type outside it fails"
 	@for o in $(CI_FAILS); do \
 	  if helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $$o >/dev/null 2>$(OUT)/template/fail.err; then \
 	    echo "FAIL: seed-values + $$o rendered, but must fail" >&2; exit 1; \

@@ -26,7 +26,7 @@ This folder deploys the open-source ABFS GCP server, the git-pushers and the CI 
 - An internal Gateway (`gke-l7-rilb`) gives the servers one regional address for pushers, cacheman and build pods.
 - The git-pushers fetch from Gerrit and push to the server. Each has one PersistentVolumeClaim.
 - A Helm hook Job writes the pusher pool config and the client config into the store.
-- On each CI node a DaemonSet loads the casfs module of the COS node image, and one cacheman serves every build pod from a cache on the boot disk.
+- On each CI node a DaemonSet loads the casfs module of the COS node image, and one cacheman serves every build pod from a cache on the boot disk, or on Local SSD with `ci.localSsd`.
 - Four ComputeClasses (`abfs-ci`, `abfs-server`, `abfs-pusher-seed`, `abfs-pusher-steady`) let GKE create the nodes.
 
 ## Prerequisites
