@@ -306,7 +306,8 @@ ci:
   cacheman:
     # Disk reserved for the node cache, as the ephemeral-storage request of cacheman.
     # Its eviction threshold is 90 % of it. The render fails when this plus buildDisk exceeds
-    # the allocatable ephemeral storage of computeClasses.ci.bootDiskGb.
+    # the allocatable ephemeral storage of computeClasses.ci.bootDiskGb, or of a Local SSD
+    # type (ci.localSsd).
     cacheDisk: 400Gi
     fsyncObjects: true
     # Directory of the static tool set in the abfs-client image.
@@ -346,9 +347,23 @@ ci:
         memory: 256Mi
       limits:
         memory: 2Gi
-  # Not implemented in this chart version.
+  # Local SSD for the node cache, on C4D -lssd types in computeClasses.ci.machineTypes
+  # (GKE 1.32.1-gke.1357000 or later). GKE builds a RAID 0 ext4 over the shape's disks and
+  # mounts /var/lib/kubelet on it, so set hostCacheDir under /var/lib/kubelet/ (the render
+  # fails otherwise; docs/ci-job.md, "Local SSD"). The disk is fixed by the shape; GiB of
+  # allocatable ephemeral storage the render checks cacheDisk plus buildDisk against:
+  #   c4d-{standard,highmem}-32-lssd   2 disks    588
+  #   c4d-{standard,highmem}-48-lssd   4 disks   1227
+  #   c4d-{standard,highmem}-64-lssd   6 disks   1891 (measured)
+  #   c4d-{standard,highmem}-96-lssd   8 disks   2522
+  #   c4d-{standard,highmem}-192-lssd 16 disks   5044
+  #   c4d-{standard,highmem}-384-lssd 32 disks  10088
+  # The others are derived from the -64 overhead (format loss, 10 % eviction reserve, GKE
+  # system reserve). Not with ci.capacityBuffer. Other machine types stay boot-disk rules.
   localSsd:
     enabled: false
+    # GiB. Boot disk of the -lssd rules: the OS, /var and the images' read-only layers.
+    bootDiskGb: 200
   # Standby CapacityBuffer, GKE 1.37.1-gke.3020000 or later: replicas suspended CI nodes,
   # each shaped for one build pod (ci.exampleJob.resources and ci.buildDisk), that GKE
   # resumes before it creates new nodes. Needs computeClasses.ci.machineTypes, shapes of at
@@ -400,8 +415,8 @@ computeClasses:
   ci:
     families: [n4, n4d, c4d, c4]
     # Exact machine types in place of families, in fallback order. Required with
-    # ci.capacityBuffer, which supports no node over 208 GB of memory. No Local SSD
-    # shapes (-lssd types): the render fails.
+    # ci.capacityBuffer, which supports no node over 208 GB of memory. Local SSD types
+    # (C4D -lssd only) need ci.localSsd.enabled; the render fails otherwise.
     machineTypes: []
     minCores: 32
     minMemoryGb: 120

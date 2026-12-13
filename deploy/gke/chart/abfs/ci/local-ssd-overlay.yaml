@@ -1,0 +1,36 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Overlay on seed-values.yaml: Local SSD on two C4D -lssd types, with a boot-disk type as
+# the fallback. The -lssd rules get the Local SSD boot disk, the other rule bootDiskGb;
+# cacheman and its host path use the cache under /var/lib/kubelet.
+# expect:   - machineType: c4d-standard-96-lssd
+# expect:   - machineType: c4d-highmem-64-lssd
+# expect:         bootDiskSize: 200
+# expect:   - machineType: n4-standard-32
+# expect:         bootDiskSize: 1100
+# expect:             path: /var/lib/kubelet/abfs
+# expect:               H="/var/lib/kubelet/abfs"
+# expect:             ephemeral-storage: 400Gi
+# expect: summary: The kubelet disk (boot disk or Local SSD) of a node is over 80 % full
+# expect:             > 0.80
+# expect:         localSSDCount: 6
+# expect:         localSSDCount: 8
+ci:
+  hostCacheDir: /var/lib/kubelet/abfs
+  localSsd:
+    enabled: true
+computeClasses:
+  ci:
+    machineTypes: [c4d-standard-96-lssd, c4d-highmem-64-lssd, n4-standard-32]

@@ -4,7 +4,7 @@ The chart sets up the CI nodes: the class `abfs-ci`, the casfs module, one cache
 
 ## Build pod contract
 
-The values assume the chart defaults (`ci.uid` and `ci.gid` 1000, `ci.hostCacheDir` `/var/lib/abfs`).
+The values assume the chart defaults (`ci.uid` and `ci.gid` 1000, `ci.hostCacheDir` `/var/lib/abfs`). With [Local SSD](#local-ssd), use `/var/lib/kubelet/abfs` in place of `/var/lib/abfs` throughout.
 
 - [ ] **Namespace `abfs-ci`**, with Pod Security level `privileged`.
 - [ ] **`nodeSelector: cloud.google.com/compute-class: abfs-ci`.** GKE adds the class toleration. Do not select a node label of your own: the autoscaler cannot scale up from zero for it.
@@ -309,4 +309,40 @@ kubernetes_io:node_ephemeral_storage_used_bytes{monitored_resource="k8s_node", c
   / kubernetes_io:node_ephemeral_storage_total_bytes{monitored_resource="k8s_node", cluster_name="abfs"}
 ```
 
-**To change the values.** 400 GiB per build is a planning figure; output size depends on the lunch target and on `dist`. Measure the disk growth of a full build of your largest target with the query above, and set `ci.buildDisk` to that plus a margin. The render fails when `ci.cacheman.cacheDisk` plus one `ci.buildDisk` do not fit the boot disk. That check covers one build: for more builds per node, check `cacheDisk` plus that many times `buildDisk` yourself. Node pool auto-creation never enlarges the boot disk, so a build pod whose request does not fit stays Pending. For more builds per node, raise `computeClasses.ci.bootDiskGb`; it applies to new CI node pools only ([runbook](runbook.md#upgrades)). A pool in `computeClasses.ci.nodepools` needs the same boot disk size, or cacheman does not fit and its build pods wait; the render check does not see it. Local SSD is not supported (`ci.localSsd`).
+**To change the values.** 400 GiB per build is a planning figure; output size depends on the lunch target and on `dist`. Measure the disk growth of a full build of your largest target with the query above, and set `ci.buildDisk` to that plus a margin. The render fails when `ci.cacheman.cacheDisk` plus one `ci.buildDisk` do not fit the boot disk. That check covers one build: for more builds per node, check `cacheDisk` plus that many times `buildDisk` yourself. Node pool auto-creation never enlarges the boot disk, so a build pod whose request does not fit stays Pending. For more builds per node, raise `computeClasses.ci.bootDiskGb`; it applies to new CI node pools only ([runbook](runbook.md#upgrades)). A pool in `computeClasses.ci.nodepools` needs the same boot disk size, or cacheman does not fit and its build pods wait; the render check does not see it.
+
+## Local SSD
+
+Optional, off by default. Local SSD shortens builds on nodes with an empty cache, where the boot disk's write latency per cached object sets the pace; `-lssd` types cost more per hour than the same shape without Local SSD. With `ci.localSsd.enabled`, C4D `-lssd` types in `computeClasses.ci.machineTypes` give CI nodes whose kubelet filesystem is a RAID 0 ext4 over the shape's Local SSDs (GKE 1.32.1-gke.1357000 or later). GKE mounts `/var/lib/kubelet`, `/var/lib/containerd` and `/var/log/pods` on it, so the cache moves there:
+
+```yaml
+ci:
+  hostCacheDir: /var/lib/kubelet/abfs
+  localSsd:
+    enabled: true
+    bootDiskGb: 200        # boot disk of the -lssd rules
+computeClasses:
+  ci:
+    machineTypes: [c4d-standard-64-lssd, n4-standard-32]   # boot-disk types stay as fallback
+```
+
+The disk is fixed by the shape. `ci.cacheman.cacheDisk` and `ci.buildDisk` stay ephemeral-storage requests. The render fails when `cacheDisk` plus one `buildDisk` exceed the type's allocatable; for more builds per node, check the sum yourself:
+
+| Type (standard or highmem) | Local SSDs | Allocatable GiB | Cache + 1 build (400Gi each) | Cache + 2 builds |
+| --- | --- | --- | --- | --- |
+| `c4d-*-32-lssd` | 2 | 588 | no | no |
+| `c4d-*-48-lssd` | 4 | 1,227 | yes | yes |
+| `c4d-*-64-lssd` | 6 | 1,891 | yes | yes |
+| `c4d-*-96-lssd` | 8 | 2,522 | yes | yes |
+| `c4d-*-192-lssd`, `-384-lssd` | 16, 32 | 5,044, 10,088 | yes | yes |
+
+The render also fails for a Local SSD type without `ci.localSsd.enabled`, any Local SSD type outside this table (other series, Z3, Z4D, Z4M), `enabled` without a C4D `-lssd` type, `ci.hostCacheDir` outside `/var/lib/kubelet/`, and `ci.capacityBuffer.enabled`.
+
+A guest reboot keeps the cache. A new, upgraded, repaired or deleted node and a Spot preemption lose it; the node starts with an empty cache. GKE adds the node label `cloud.google.com/gke-ephemeral-storage-local-ssd=true`; `AbfsNodeDiskHigh` and the query above then read the Local SSD. ext4 there reserves 5 % of the blocks for root, which kubelet does not see, so it evicts at about 85 % of the total; with `ci.localSsd.enabled` the alert fires at 80 %. To turn it on in a running install, follow the [runbook](runbook.md#upgrades).
+
+Check a new node:
+
+```
+kubectl get nodes -l cloud.google.com/compute-class=abfs-ci -L cloud.google.com/gke-ephemeral-storage-local-ssd,node.kubernetes.io/instance-type
+kubectl describe node <node> | grep ephemeral-storage
+```

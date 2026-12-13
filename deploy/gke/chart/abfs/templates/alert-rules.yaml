@@ -110,10 +110,19 @@ metadata:
 spec:
   groups:
     {{- if .Values.ci.enabled }}
+    {{- if .Values.ci.localSsd.enabled }}
+    # The build outputs and the node cache share the kubelet disk: the boot disk, or Local
+    # SSD on -lssd nodes, where ext4 reserves 5 % for root and kubelet sees only the rest,
+    # so the rule fires at 80 % of the total. kubelet starts image garbage collection at
+    # 85 % and evicts pods at 90 % of what it sees; the outputs of running builds cannot be
+    # evicted from the cache (docs/ci-job.md, "Local SSD"). The node metrics carry no label
+    # of the node's class, so the rule covers every node of the cluster.
+    {{- else }}
     # The build outputs and the node cache share the boot disk. kubelet starts image
     # garbage collection at 85 % and evicts pods at 90 %; the outputs of running builds
     # cannot be evicted from the cache (docs/ci-job.md, "Node disk"). The node metrics
     # carry no label of the node's class, so the rule covers every node of the cluster.
+    {{- end }}
     - name: abfs-node-disk
       interval: 60s
       rules:
@@ -121,12 +130,12 @@ spec:
           expr: >-
             kubernetes_io:node_ephemeral_storage_used_bytes{monitored_resource="k8s_node"{{ $cluster }}}
             / kubernetes_io:node_ephemeral_storage_total_bytes{monitored_resource="k8s_node"{{ $cluster }}}
-            > 0.85
+            > {{ ternary "0.80" "0.85" .Values.ci.localSsd.enabled }}
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: The boot disk of a node is over 85 % full; kubelet evicts pods at 90 %.
+            summary: {{ ternary "The kubelet disk (boot disk or Local SSD) of a node is over 80 % full; on Local SSD, ext4 keeps 5 % for root, so kubelet evicts pods sooner." "The boot disk of a node is over 85 % full; kubelet evicts pods at 90 %." .Values.ci.localSsd.enabled }}
     # A cacheman restart drops pending uploads in memory and fails uncached reads and
     # writes while cacheman is down, breaking builds if recovery takes more than a few
     # seconds (for example on an OOM kill or crash loop); mounts reconnect once cacheman
