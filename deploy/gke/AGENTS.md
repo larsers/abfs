@@ -29,6 +29,7 @@ The open-source ABFS (Android Build File System) on GKE Standard, for CI builds 
 - **Client tools and casfs must match.** With `ci.casfs.provider: image`, the COS image must ship casfs 0.1.24 or later; a wrong module cannot be unloaded, so the node must be replaced. Do not install client packages from other ABFS releases.
 - **Hold minor upgrades** with a `no_minor_upgrades` exclusion until the next minor version's COS image ships casfs 0.1.24 or later.
 - **The pusher count is fixed** for a pool: each pusher owns a share of the projects on its PVC. Never `kubectl scale` the StatefulSet.
+- **Local SSD is opt-in and moves the cache.** With `ci.localSsd.enabled` only C4D `-lssd` types are allowed, `ci.hostCacheDir` must be `/var/lib/kubelet/abfs`, and `ci.capacityBuffer` cannot be on. On a running install follow the two-step order in `docs/runbook.md`; CI job templates must use the same cache path as the nodes.
 - **No authentication, no TLS.** Do not expose the Gateway address beyond the CI nodes and admin hosts.
 - **Config Connector is installed by hand** at a pinned version, not as the GKE add-on. Never delete the `ConfigConnectorContext` while KCC objects exist.
 - Install and upgrade the chart without `--wait`. Wait for KCC objects with `kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m`.
@@ -53,6 +54,7 @@ Ask for each; say which defaults they may keep.
 - Gerrit: manifest URL, branches, files, `.netrc` or `.gitcookies`; or upstream AOSP only.
 - `pusher.count` (default 3; fixed after the first full seed).
 - The CI build image and its registry.
+- CI machine types, and whether the node cache uses Local SSD (C4D `-lssd` types only, `docs/ci-job.md`, "Local SSD").
 - Optional tests: level 2 (an image with `git` and `python3`), level 3 (release and lunch target, for example `android-15.0.0_r36` with `aosp_cf_x86_64_auto-bp1a-userdebug`).
 - Budget caps with stop times for the install, the acceptance test and the seed.
 - Alerts on or off (`alerts.enabled`, `alerts.clusterName`).
@@ -66,7 +68,7 @@ Ask for each; say which defaults they may keep.
 | What the cluster, network, identities and Config Connector need | `docs/prerequisites.md` |
 | Backend modes, garbage collection, seed and steady phase, upgrades, cache reset, teardown, security, building images | `docs/runbook.md` |
 | Chart values, defaults, names shared with the KCC tree | `docs/configuration.md` |
-| What a CI build pod needs, the example Job, Airflow, node disk | `docs/ci-job.md` |
+| What a CI build pod needs, the example Job, Airflow, node disk, Local SSD | `docs/ci-job.md` |
 | Sizing a large farm: ranges, proxies, backend, zones, standby buffer, telemetry cost | `docs/sizing.md` |
 | A known error message | `docs/troubleshooting.md` |
 | The ABFS server, client and pusher | `doc/sysadmin/` and `doc/android-dev/` in the ABFS source tree (`source/` in a bundle) |

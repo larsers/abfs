@@ -430,12 +430,17 @@ computeClasses:
     spot: false
     # How long an empty CI node stays. A node that stays keeps its object cache; its map
     # entries expire 6 to 8 hours after they were written, whatever the delay (docs/sizing.md).
-    consolidationDelayMinutes: 30
+    consolidationDelayMinutes: 60
     # Empty keeps the GKE default.
     consolidationThreshold: ""
     activeMigration: false
     # gcloud-created pools with provisioned boot disk IOPS, tried first.
     nodepools: []
+    # GKE 1.36.3-gke.1253000 or later: CI nodes GKE keeps even when empty and replaces when
+    # lost, on the first on-demand machine type of the primary zone. They are billed around
+    # the clock. Needs machineTypes; not with ci.capacityBuffer. 0 keeps no floor.
+    minimumCapacity:
+      targetNodeCount: 0
     # Preview, GKE 1.36.2-gke.2064000 or later: a CapacityQuota that caps the nodes of the
     # class, and with cpu also their vCPUs. The cluster autoscaler enforces it, and not
     # strictly. Without it the project's Compute Engine quota is the only bound.

@@ -501,6 +501,23 @@ the CI node disk.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if gt (int (dig "minimumCapacity" "targetNodeCount" 0 .Values.computeClasses.ci)) 0 -}}
+{{- if not (and .Values.ci.enabled .Values.computeClasses.enabled) -}}
+{{- fail "computeClasses.ci.minimumCapacity.targetNodeCount needs ci.enabled and computeClasses.enabled: the floor holds nodes of the class abfs-ci" -}}
+{{- end -}}
+{{- if not .Values.computeClasses.ci.machineTypes -}}
+{{- fail "computeClasses.ci.minimumCapacity.targetNodeCount needs computeClasses.ci.machineTypes: GKE accepts a minimum only on a machineType rule, not on a machineFamily rule (docs/sizing.md, \"Warm floor\")" -}}
+{{- end -}}
+{{- if .Values.ci.capacityBuffer.enabled -}}
+{{- fail "computeClasses.ci.minimumCapacity.targetNodeCount does not work with ci.capacityBuffer: GKE counts buffer nodes toward the minimum, and the two together churn nodes (docs/sizing.md, \"Warm floor\")" -}}
+{{- end -}}
+{{- with .Values.computeClasses.ci.capacityQuota -}}
+{{- $floor := int (dig "minimumCapacity" "targetNodeCount" 0 $.Values.computeClasses.ci) -}}
+{{- if and .enabled (gt $floor (int .nodes)) -}}
+{{- fail (printf "computeClasses.ci.minimumCapacity.targetNodeCount %d is above computeClasses.ci.capacityQuota.nodes %d; the quota would stop GKE from creating the floor (docs/sizing.md, \"Warm floor\")" $floor (int .nodes)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- /* A null value, as --set ci.cacheman.evictThreshold=null leaves it, counts as removed. */ -}}
 {{- if and (hasKey .Values.ci.cacheman "evictThreshold") (not (kindIs "invalid" .Values.ci.cacheman.evictThreshold)) -}}
 {{- fail "ci.cacheman.evictThreshold was removed: the eviction threshold of cacheman is 90 % of ci.cacheman.cacheDisk, the disk reserved for the node cache (docs/ci-job.md, \"Node disk\")" -}}

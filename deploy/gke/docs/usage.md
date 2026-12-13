@@ -57,7 +57,7 @@ After that the deployment is in steady state.
 
 - **Source follows Gerrit.** Each pusher checks the manifest (`check-interval`) and fetches its projects (`push-interval`) every minute. A merged change reaches the store a minute or more after the merge; `abfs ready --wait` covers the delay.
 - **Builds mostly hit.** The hit ratio is printed at the end of each ninja phase (`cache: hits: ..., misses: ..., ratio: ...`). A low ratio on a build that should be warm points to a build that is not deterministic, a new mount path, or a lunch target that nobody built yet.
-- **CI nodes follow the load.** GKE creates CI nodes for pending build pods and removes nodes under-used for 30 minutes ([Build capacity](#build-capacity)). A removed node loses its node cache, so a farm quiet at night starts each day with empty node caches against a warm store.
+- **CI nodes follow the load.** GKE creates CI nodes for pending build pods and removes nodes under-used for 60 minutes ([Build capacity](#build-capacity)). A removed node loses its node cache, so a farm quiet at night starts each day with empty node caches against a warm store.
 - **The store grows.** Garbage collection is off by default (`server.gc.enabled`), so nothing is deleted. Watch the Bigtable and bucket sizes and plan storage for this.
 
 ### Changes in steady state
@@ -89,7 +89,7 @@ The CI system decides how many builds run. Each build pod requests CPU, memory a
 
 Builds on one node share its node cache, so larger nodes with several builds fetch less but need more casfs kernel memory and a larger boot disk. Smaller nodes follow the load more finely. The `optimize-utilization` profile places new builds on busy nodes first.
 
-Nodes go away only when no build runs on them (build pods carry `safe-to-evict: "false"`), after 30 minutes (`computeClasses.ci.consolidationDelayMinutes`). A longer delay keeps more warm nodes at the price of idle nodes; a kept node keeps its object cache, but its map entries expire 6 to 8 hours after they were written ([sizing](sizing.md#consolidation-delay)). To keep a fixed number of nodes warm, add a node pool of your own with a minimum size under `computeClasses.ci.nodepools`; the class tries it first.
+Nodes go away only when no build runs on them (build pods carry `safe-to-evict: "false"`), after 60 minutes (`computeClasses.ci.consolidationDelayMinutes`). A longer delay keeps more warm nodes at the price of idle nodes; a kept node keeps its object cache, but its map entries expire 6 to 8 hours after they were written ([sizing](sizing.md#consolidation-delay)). To keep a fixed number of nodes warm, set `computeClasses.ci.minimumCapacity.targetNodeCount` ([Warm floor](sizing.md#warm-floor)), or add a node pool of your own with a minimum size under `computeClasses.ci.nodepools`.
 
 Use Spot nodes (`computeClasses.ci.spot`) only when the CI system retries a build whose node was preempted.
 

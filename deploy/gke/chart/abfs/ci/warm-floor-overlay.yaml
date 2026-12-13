@@ -1,0 +1,27 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Overlay on seed-values.yaml: a warm floor of 3 nodes with Spot and a fallback zone. The
+# floor goes on the first on-demand machine type of the primary zone only; make template
+# also checks that no other rule carries it.
+# expect:       minimumCapacity:
+# expect:         targetNodeCount: 3
+computeClasses:
+  zones:
+    fallback: [europe-west4-a]
+  ci:
+    spot: true
+    machineTypes: [n4-standard-32, c4d-standard-32]
+    minimumCapacity:
+      targetNodeCount: 3
