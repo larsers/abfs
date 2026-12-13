@@ -240,6 +240,19 @@ template:
 	t=$$(sg <<<"$$(show computeclasses.yaml)"); \
 	[[ $$t == 'false;' ]] || { echo "FAIL: without Spot a CI class rule sets shutdownGracePeriodSeconds: $$t" >&2; exit 1; }; \
 	echo "OK: the Spot rules of the CI class, and only they, give pods 120 s at node shutdown"; \
+	mc() { awk '/^  name: abfs-ci$$/ { c = 1 } /^---$$/ { c = 0 } c && /^    - / { if (n != "") print r " " n; r = $$3; n = "" } \
+	  c && /^      spot:/ { r = r " " $$2 } c && /^        targetNodeCount:/ { n = $$2 } c && /^        zones:/ { r = r " " $$2 } \
+	  END { if (n != "") print r " " n }' | tr '\n' ';'; } ; \
+	t=$$(mc <<<"$$(show computeclasses.yaml -f $(CI)/warm-floor-overlay.yaml)"); \
+	[[ $$t == 'n4-standard-32 false ["europe-west4-b"] 3;' ]] || \
+	  { echo "FAIL: the warm floor is not on the first on-demand rule of the primary zone alone: $$t" >&2; exit 1; }; \
+	t=$$(mc <<<"$$(show computeclasses.yaml -f $(CI)/local-ssd-overlay.yaml --set computeClasses.ci.minimumCapacity.targetNodeCount=2)"); \
+	[[ $$t == 'c4d-standard-96-lssd false ["europe-west4-b"] 2;' ]] || \
+	  { echo "FAIL: with Local SSD the warm floor is not on the first -lssd rule of the primary zone alone: $$t" >&2; exit 1; }; \
+	if show computeclasses.yaml -f $(CI)/capacity-buffer-overlay.yaml | grep -qF 'minimumCapacity:'; then \
+	  echo "FAIL: a CI class rule carries minimumCapacity with targetNodeCount 0" >&2; exit 1; \
+	fi; \
+	echo "OK: the warm floor goes on the first on-demand machine type of the primary zone only, Local SSD types included, and targetNodeCount 0 renders none"; \
 	for t in cacheman-daemonset.yaml casfs-loader-daemonset.yaml; do \
 	  if show $$t | grep -qF 'buffer.gke.io/standby-capacity-node-suspended'; then \
 	    echo "FAIL: templates/$$t tolerates suspended standby nodes without ci.capacityBuffer" >&2; exit 1; \

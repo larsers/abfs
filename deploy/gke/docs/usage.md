@@ -89,7 +89,7 @@ The CI system decides how many builds run. Each build pod requests CPU, memory a
 
 Builds on one node share its node cache, so larger nodes with several builds fetch less but need more casfs kernel memory and a larger boot disk. Smaller nodes follow the load more finely. The `optimize-utilization` profile places new builds on busy nodes first.
 
-Nodes go away only when no build runs on them (build pods carry `safe-to-evict: "false"`), after 30 minutes (`computeClasses.ci.consolidationDelayMinutes`). A longer delay keeps more warm nodes at the price of idle nodes; a kept node keeps its object cache, but its map entries expire 6 to 8 hours after they were written ([sizing](sizing.md#consolidation-delay)). To keep a fixed number of nodes warm, add a node pool of your own with a minimum size under `computeClasses.ci.nodepools`; the class tries it first.
+Nodes go away only when no build runs on them (build pods carry `safe-to-evict: "false"`), after 30 minutes (`computeClasses.ci.consolidationDelayMinutes`). A longer delay keeps more warm nodes at the price of idle nodes; a kept node keeps its object cache, but its map entries expire 6 to 8 hours after they were written ([sizing](sizing.md#consolidation-delay)). To keep a fixed number of nodes warm, set `computeClasses.ci.minimumCapacity.targetNodeCount` ([Warm floor](sizing.md#warm-floor)), or add a node pool of your own with a minimum size under `computeClasses.ci.nodepools`.
 
 Use Spot nodes (`computeClasses.ci.spot`) only when the CI system retries a build whose node was preempted.
 

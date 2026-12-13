@@ -225,6 +225,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.ci.consolidationThreshold` | `""` | Empty keeps the GKE default |
 | `computeClasses.ci.activeMigration` | `false` | Moving a fallback node to the preferred family costs its warm cache |
 | `computeClasses.ci.nodepools` | `[]` | Hand-made pools tried first, for example the [IOPS fallback pool](prerequisites.md#iops-fallback-node-pool-for-ci). Boot disks of at least `bootDiskGb`; the render check does not see them. |
+| `computeClasses.ci.minimumCapacity.targetNodeCount` | `0` | CI nodes GKE keeps even when empty, on the first on-demand machine type of the primary zone ([Warm floor](sizing.md#warm-floor)). Needs `machineTypes`; fails with `ci.capacityBuffer`. |
 | `computeClasses.ci.capacityQuota.enabled` | `false` | **Preview**, GKE 1.36.2-gke.2064000 or later: a `CapacityQuota` `<release>-ci` (`abfs-ci`) that caps the nodes labelled `cloud.google.com/compute-class: abfs-ci`, hand-made pools included ([CI node cap](#ci-node-cap)) |
 | `computeClasses.ci.capacityQuota.nodes` | `0` | Most CI nodes; required with `enabled` |
 | `computeClasses.ci.capacityQuota.cpu` | `""` | Most vCPUs over all CI nodes; empty sets no CPU limit |

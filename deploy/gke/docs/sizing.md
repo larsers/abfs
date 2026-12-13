@@ -95,6 +95,16 @@ Spanner: setting `spannerProcessingUnits` (default 100; 100 to 1,000 in steps of
 - A suspended Spot node resumes as Spot. A resume needs capacity for its machine type in its zone, so a zone stockout can stop it.
 - `initTime` (default 5m) is the time a new buffer node has to start the casfs loader and cacheman before GKE suspends it; raise it when the loader builds casfs (`ci.casfs.provider: daemonset`) and takes longer. `refresh` (default 24h, at most 120h) replaces old suspended nodes.
 
+## Warm floor
+
+`computeClasses.ci.minimumCapacity.targetNodeCount` keeps that many CI nodes even when no build runs, so builds find nodes with a warm cache. GKE replaces a floor node that is lost, and the new node starts cold.
+
+- GKE 1.36.3-gke.1253000 or later.
+- The floor goes on the first on-demand machine type of the primary zone, also with `computeClasses.ci.spot`. GKE does not fall back to other rules for it.
+- Cost: N on-demand nodes around the clock. Set N to the number of nodes the builds that always run fill: those builds divided by the builds per node, rounded up.
+- Needs `computeClasses.ci.machineTypes`. It does not work with the standby buffer, and must not exceed `computeClasses.ci.capacityQuota.nodes`.
+- A node pool of your own with a minimum size, under `computeClasses.ci.nodepools`, still works as an alternative.
+
 ## Consolidation delay
 
 `computeClasses.ci.consolidationDelayMinutes` is how long an empty CI node stays. A node that stays keeps its object cache. Its map entries still expire 6 to 8 hours after they were written, whatever the delay. Set the delay to the longest normal gap between builds on a node when the idle node cost is acceptable.

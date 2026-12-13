@@ -348,6 +348,12 @@
             "consolidationThreshold": {"type": ["integer", "string"], "pattern": "^$|^[0-9]+$"},
             "activeMigration": {"type": "boolean"},
             "nodepools": {"type": "array", "items": {"type": "string"}},
+            "minimumCapacity": {
+              "type": "object",
+              "properties": {
+                "targetNodeCount": {"type": "integer", "minimum": 0}
+              }
+            },
             "capacityQuota": {
               "type": "object",
               "properties": {

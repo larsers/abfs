@@ -34,6 +34,10 @@
 # with secure boot off for the module the loader builds. The shielded instance settings
 # apply to new CI node pools only. Upgrades of existing pools are held back, because a new
 # node image or kernel can change or drop the module.
+{{- with $cc.ci.minimumCapacity }}{{ if gt (int .targetNodeCount) 0 }}
+# Warm floor: GKE keeps targetNodeCount nodes of the first on-demand rule of the primary
+# zone, even when empty, and replaces lost ones (docs/sizing.md, "Warm floor").
+{{- end }}{{ end }}
 {{- if .Values.ci.localSsd.enabled }}
 # The C4D -lssd rules get Local SSD ephemeral storage: GKE mounts /var/lib/kubelet,
 # /var/lib/containerd and /var/log/pods on a RAID 0 of the shape's disks, which holds the
@@ -60,12 +64,17 @@ spec:
     {{- $spots := list }}
     {{- if $cc.ci.spot }}{{ $spots = append $spots true }}{{ end }}
     {{- $spots = append $spots false }}
-    {{- range $loc := $tiers }}
+    {{- $floor := int (dig "minimumCapacity" "targetNodeCount" 0 $cc.ci) }}
+    {{- range $i, $loc := $tiers }}
     {{- range $spot := $spots }}
     {{- if $cc.ci.machineTypes }}
-    {{- range $t := $cc.ci.machineTypes }}
+    {{- range $j, $t := $cc.ci.machineTypes }}
     - machineType: {{ $t }}
       spot: {{ $spot }}
+      {{- if and (gt $floor 0) (eq $i 0) (eq $j 0) (not $spot) }}
+      minimumCapacity:
+        targetNodeCount: {{ $floor }}
+      {{- end }}
       storage:
         bootDiskType: hyperdisk-balanced
         {{- if hasKey $ssdTypes $t }}
