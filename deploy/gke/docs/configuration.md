@@ -221,7 +221,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `120` | Node floor; 120 GB keeps highcpu shapes out |
 | `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
 | `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. The Spot rules set `kubeletConfig.shutdownGracePeriodSeconds: 120` (GKE 1.36.0-gke.3204000 or later), so pods get 105 s at preemption: build pods unmount, and cacheman's preStop hook keeps cacheman serving them for up to 90 s ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). New CI node pools only. |
-| `computeClasses.ci.consolidationDelayMinutes` | `30` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
+| `computeClasses.ci.consolidationDelayMinutes` | `60` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
 | `computeClasses.ci.consolidationThreshold` | `""` | Empty keeps the GKE default |
 | `computeClasses.ci.activeMigration` | `false` | Moving a fallback node to the preferred family costs its warm cache |
 | `computeClasses.ci.nodepools` | `[]` | Hand-made pools tried first, for example the [IOPS fallback pool](prerequisites.md#iops-fallback-node-pool-for-ci). Boot disks of at least `bootDiskGb`; the render check does not see them. |
@@ -267,7 +267,7 @@ Rule order of the CI class: the `nodepools` rule, then the primary zone (Spot ru
 | Server memory | set by the cache flags, not by VPA | smaller cache flags, measured first |
 | Pushers | seed phase: class `abfs-pusher-seed`, fixed requests | steady phase: class `abfs-pusher-steady`, `steadyResources`, VPA on memory (`Initial` by default) |
 | cacheman memory | VPA `abfs-cacheman` in mode `Off` gives a recommendation; set `ci.cacheman.resources` from it | same |
-| CI nodes | node auto-creation for pending build pods (32 vCPU floor), four families; bounded by Compute Engine quota or a `CapacityQuota` | consolidation after 30 minutes under the threshold; build pods carry `safe-to-evict: "false"` |
+| CI nodes | node auto-creation for pending build pods (32 vCPU floor), four families; bounded by Compute Engine quota or a `CapacityQuota` | consolidation after 60 minutes under the threshold; build pods carry `safe-to-evict: "false"` |
 | Bigtable (`backend-new`) | autoscaling on `bigtableCpuTarget` (60 %) up to `bigtableMaxNodes` (3 by default, the cost cap) | down to `bigtableMinNodes` (1) |
 | Spanner | fixed `spannerProcessingUnits` (100) | 100 is the smallest regional size |
 | Gateway | managed | managed |

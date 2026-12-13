@@ -107,7 +107,7 @@ Spanner: setting `spannerProcessingUnits` (default 100; 100 to 1,000 in steps of
 
 ## Consolidation delay
 
-`computeClasses.ci.consolidationDelayMinutes` is how long an empty CI node stays. A node that stays keeps its object cache. Its map entries still expire 6 to 8 hours after they were written, whatever the delay. Set the delay to the longest normal gap between builds on a node when the idle node cost is acceptable.
+`computeClasses.ci.consolidationDelayMinutes` is how long an empty CI node stays. A node that stays keeps its object cache. Its map entries still expire 6 to 8 hours after they were written, whatever the delay. Set the delay to the longest normal gap between builds on a node when the idle node cost is acceptable. The default is 60 minutes. A delay shorter than the usual gap between builds makes most builds start on an empty node cache.
 
 ## System pool and kube-dns
 

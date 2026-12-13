@@ -430,7 +430,7 @@ computeClasses:
     spot: false
     # How long an empty CI node stays. A node that stays keeps its object cache; its map
     # entries expire 6 to 8 hours after they were written, whatever the delay (docs/sizing.md).
-    consolidationDelayMinutes: 30
+    consolidationDelayMinutes: 60
     # Empty keeps the GKE default.
     consolidationThreshold: ""
     activeMigration: false

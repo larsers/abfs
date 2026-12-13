@@ -692,7 +692,7 @@ Level 1 always runs. Offer levels 2 and 3 to the human with this table; run one 
 | 2. [Quick end-to-end test](#quick-end-to-end-test) | egress, pushers, store, mount and file read, with two small projects | about 15 minutes | the CI node for longer, maybe a server node; a few MiB that stay | optional, before the first full seed |
 | 3. [AAOS acceptance test](#16-aaos-acceptance-test) | full AAOS seed, cold build, warm rebuild from the store | hours | seed and build nodes, Cloud NAT, up to about 1 TiB that stays, billed monthly | optional, only after the human approves |
 
-**Creates (level 1):** a CI node of at least 32 vCPU and 120 GB with a 1,100 GiB boot disk, removed about 30 minutes after its last pod ends.
+**Creates (level 1):** a CI node of at least 32 vCPU and 120 GB with a 1,100 GiB boot disk, removed about 60 minutes after its last pod ends.
 
 ### helm test
 
