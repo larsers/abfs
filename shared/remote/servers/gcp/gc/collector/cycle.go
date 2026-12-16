@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package collector runs the garbage collection of the GCP server: the cycles
-// of gc run, the backfill of the gc rows, the undo of deletes and the walk.
 package collector
 
 import (
@@ -33,8 +31,6 @@ import (
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
-
-type Hash = entities.Hash
 
 // Result holds the report and the mark of a dry run.
 type Result struct {

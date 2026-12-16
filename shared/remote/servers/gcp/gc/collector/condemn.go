@@ -124,18 +124,6 @@ func condemnBlockers(r *Report, o *CondemnOpts) []string {
 	return reasons
 }
 
-func replicaCountProblems(rep *ReplicaReport, o *CondemnOpts) []string {
-	switch {
-	case o.ExpectedReplicas > 0 && rep.Hosts != int64(o.ExpectedReplicas):
-		return []string{fmt.Sprintf("%d server hosts write a GC heartbeat, but %d are expected", rep.Hosts, o.ExpectedReplicas)}
-	case o.ExpectedReplicas == 0 && rep.Hosts < int64(o.MinReplicas):
-		return []string{fmt.Sprintf("%d server hosts write a GC heartbeat, but at least %d are expected", rep.Hosts, o.MinReplicas)}
-	case o.ExpectedReplicas == 0 && o.MaxReplicas > 0 && rep.Hosts > int64(o.MaxReplicas):
-		return []string{fmt.Sprintf("%d server hosts write a GC heartbeat, but at most %d are expected", rep.Hosts, o.MaxReplicas)}
-	}
-	return nil
-}
-
 // condemner runs the condemn step of a cycle.
 type condemner struct {
 	opts   *CondemnOpts

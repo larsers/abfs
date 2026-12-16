@@ -32,8 +32,6 @@ import (
 const (
 	objectsSizeColumn = gc.ObjectsMetaFamily + ":size"
 	maxMissingKept    = 10
-	// clockSkewMargin covers the skew between server and collector clocks.
-	clockSkewMargin = time.Minute
 )
 
 // ConsistencyReport is the result of the check that every object has a gc row.
@@ -54,14 +52,6 @@ type ConsistencyReport struct {
 
 type objectBytes struct {
 	reachable, unreachable int64
-}
-
-// sizedNode.marker is 0 for none, else a marker number from 1. It fills the
-// padding, so a node stays 16 bytes.
-type sizedNode struct {
-	id     uint32
-	marker uint32
-	size   int64
 }
 
 type markerTable struct {

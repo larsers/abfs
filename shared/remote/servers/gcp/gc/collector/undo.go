@@ -38,10 +38,7 @@ import (
 )
 
 const (
-	DefaultUndoWorkers = 16
-	// undoMetadata raises the metageneration of a bucket chunk, so that a
-	// chunk step that read the object before cannot delete it.
-	undoMetadata          = "abfs-undo"
+	DefaultUndoWorkers    = 16
 	maxNotRestoredSamples = 20
 	// chunkUndoColumn gets a new cell so that the chunk step keeps the chunk
 	// row; readers of a chunk read only data:content.
