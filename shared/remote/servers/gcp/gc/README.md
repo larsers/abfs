@@ -2,6 +2,8 @@
 
 These notes give the exact rules of the garbage collector of the GCP server, the formats it writes, and what the servers and cacheman do for it. The operator guide, with setup, commands, refusals, and undo steps, is [doc/sysadmin/GCP_GC.md](../../../../../doc/sysadmin/GCP_GC.md). Read it first.
 
+This package holds what a server with `--gc` runs: the edges, touches, rescues and heartbeat. The collector, which only the `gc` commands run, is package [collector](collector). The server does not import it.
+
 ## Cycle
 
 A cycle of `gc run` in every mode:

@@ -36,7 +36,7 @@ const (
 	touchWorkers       = 4
 	// touchEnqueueWait slows the caller to the rate the workers write.
 	touchEnqueueWait = 500 * time.Millisecond
-	// The table maps, as casdb.AddMapResult writes it.
+	// MapsTableName and MapsFamily are the table maps, as casdb.AddMapResult writes it.
 	MapsTableName   = "maps"
 	MapsFamily      = "cf"
 	TouchBufferSize = 100 * 1000

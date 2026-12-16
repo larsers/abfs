@@ -23,6 +23,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// WriteAttempts bounds the attempts of one write. The wait between them doubles
+// from FirstRetryWait up to MaxRetryWait.
 const (
 	WriteAttempts  = 6
 	FirstRetryWait = 100 * time.Millisecond
