@@ -16,6 +16,7 @@ package gcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc/peer"
 
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 )
 
@@ -32,6 +34,7 @@ type FilterServer struct {
 }
 
 var _ remote.RemoteCloser = (*FilterServer)(nil)
+var _ reapi.SHA256Index = (*FilterServer)(nil)
 
 func NewFilterServer(server remote.RemoteCloser, clientFilter *regexp.Regexp) *FilterServer {
 	return &FilterServer{
@@ -191,4 +194,28 @@ func (s *FilterServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entiti
 		return nil, err
 	}
 	return s.server.SHA256(ctx, keys)
+}
+
+// LookupSHA256 implements reapi.SHA256Index.
+func (s *FilterServer) LookupSHA256(ctx context.Context, hashes []entities.SHA256) ([]reapi.IndexedBlob, error) {
+	if err := s.validate(ctx); err != nil {
+		return nil, err
+	}
+	index, ok := s.server.(reapi.SHA256Index)
+	if !ok {
+		return nil, errors.New("not implemented")
+	}
+	return index.LookupSHA256(ctx, hashes)
+}
+
+// StoreSHA256 implements reapi.SHA256Index.
+func (s *FilterServer) StoreSHA256(ctx context.Context, hash entities.SHA256, blob reapi.IndexedBlob) error {
+	if err := s.validate(ctx); err != nil {
+		return err
+	}
+	index, ok := s.server.(reapi.SHA256Index)
+	if !ok {
+		return errors.New("not implemented")
+	}
+	return index.StoreSHA256(ctx, hash, blob)
 }

@@ -22,10 +22,14 @@ import (
 	"testing"
 	"time"
 
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/google/abfs/shared/cmd/root"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 )
@@ -66,12 +70,18 @@ func nonLoopbackIP(t *testing.T) net.IP {
 // backend it serves.
 func serveInMemory(t *testing.T, args ...string) *closeCountingServer {
 	t.Helper()
+	backend := &closeCountingServer{RemoteCloser: inmemory.New()}
+	serve(t, backend, args...)
+	return backend
+}
+
+func serve(t *testing.T, backend remote.RemoteCloser, args ...string) {
+	t.Helper()
 	c := NewCmd(root.NewRootCommand())
 	fl := pflag.NewFlagSet("server", pflag.ContinueOnError)
 	c.RegisterFlags(fl)
 	require.NoError(t, fl.Parse(append([]string{"--port", "0", "--no-logging"}, args...)))
 
-	backend := &closeCountingServer{RemoteCloser: inmemory.New()}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- c.Serve(ctx, backend) }()
@@ -83,7 +93,6 @@ func serveInMemory(t *testing.T, args ...string) *closeCountingServer {
 			t.Error("Serve did not return")
 		}
 	})
-	return backend
 }
 
 func TestServe_HTTPListensOnLocalhostByDefault(t *testing.T) {
@@ -114,4 +123,38 @@ func TestServe_LeavesBackendOpen(t *testing.T) {
 	})
 	// The creator of the backend closes it after Serve returns.
 	require.Zero(t, backend.closes.Load())
+}
+
+type indexServer struct {
+	remote.RemoteCloser
+	reapi.SHA256Index
+}
+
+// The wrappers for access checks and logging do not hide the index of the
+// backend.
+func TestServe_REAPIDigestFunctions(t *testing.T) {
+	const gitSHA1, sha256 = re.DigestFunction_GITSHA1, re.DigestFunction_SHA256
+	for _, tt := range []struct {
+		name    string
+		backend remote.RemoteCloser
+		want    []re.DigestFunction_Value
+	}{
+		{"without index", inmemory.New(), []re.DigestFunction_Value{gitSHA1}},
+		{"with index", indexServer{RemoteCloser: inmemory.New()}, []re.DigestFunction_Value{sha256, gitSHA1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			serve(t, tt.backend, "--reapi-enabled", "--acl-enabled", "--no-logging=false", "--port", port)
+			conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			caps, err := re.NewCapabilitiesClient(conn).GetCapabilities(ctx, &re.GetCapabilitiesRequest{}, grpc.WaitForReady(true))
+			require.NoError(t, err)
+			require.Equal(t, tt.want, caps.CacheCapabilities.DigestFunctions)
+		})
+	}
 }

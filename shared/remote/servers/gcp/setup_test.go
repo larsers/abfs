@@ -16,6 +16,7 @@ package gcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -33,6 +34,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 )
@@ -61,7 +64,7 @@ func TestSetup_CreatesMissingResourcesAndCanRunAgain(t *testing.T) {
 	adm, err := bigtable.NewAdminClient(ctx, emulatorProject, emulatorBigtable)
 	require.NoError(err)
 	defer adm.Close()
-	for _, table := range bigtableTables {
+	for _, table := range serverTables(false) {
 		info, err := adm.TableInfo(ctx, table.name)
 		require.NoError(err)
 		require.ElementsMatch(table.families, info.Families, table.name)
@@ -185,6 +188,44 @@ func TestSetup_AddsGCResourcesToExistingDeployment(t *testing.T) {
 	})
 	require.NoError(err)
 	require.NoError(s.Close())
+}
+
+// Only a server that uses the SHA-256 index needs its table, which init adds to
+// a database of an earlier version.
+func TestNew_SHA256Table(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	newEmulatorBigtableWith(t, bigtableTables)
+	o := setupOpts(t, newEmulatorDatabase(t))
+	opts := &NewServerOpts{
+		ProjectID: o.ProjectID, InstanceID: o.InstanceID, DatabaseID: o.DatabaseID,
+		BtInstance: o.BtInstance, BucketName: o.BucketName, MaxCachedHeaders: 1024, MaxCachedContents: 1024,
+	}
+	s, err := New(ctx, opts)
+	require.NoError(err)
+	require.NoError(s.Close())
+
+	opts.SHA256Index = true
+	_, err = New(ctx, opts)
+	require.ErrorContains(err, "Bigtable table sha256")
+	require.ErrorContains(err, "abfs server gcp init")
+
+	require.NoError(Setup(ctx, o))
+	hash := entities.SHA256(sha256.Sum256([]byte("content")))
+	want := []reapi.IndexedBlob{{Hash: objects.HashBlobBytes([]byte("content")), Size: 7}}
+	for i := range 2 {
+		s, err = New(ctx, opts)
+		require.NoError(err)
+		index := NewFilterServer(s, nil)
+		if i == 0 {
+			require.NoError(index.StoreSHA256(ctx, hash, want[0]))
+		}
+		got, err := index.LookupSHA256(ctx, []entities.SHA256{hash})
+		require.NoError(err)
+		require.Equal(want, got)
+		require.NoError(s.Close())
+		require.NoError(Setup(ctx, o))
+	}
 }
 
 func TestSetup_MissingBucket(t *testing.T) {

@@ -17,6 +17,7 @@ package reapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -49,22 +50,90 @@ import (
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 )
 
-const gitSHA1 = re.DigestFunction_GITSHA1
+const (
+	gitSHA1 = re.DigestFunction_GITSHA1
+	sha2    = re.DigestFunction_SHA256
+)
 
-type testEnv struct {
-	abfs  remote.RemoteProvider
-	reapi *Server
-	cas   re.ContentAddressableStorageClient
-	ac    re.ActionCacheClient
-	bs    bytestream.ByteStreamClient
-	caps  re.CapabilitiesClient
+type memoryIndex struct {
+	mu      sync.Mutex
+	blobs   map[entities.SHA256]IndexedBlob
+	lookups int
+	err     error
 }
 
-func newTestEnv(t *testing.T, server remote.RemoteProvider, opts ...grpc.ServerOption) *testEnv {
+func (x *memoryIndex) LookupSHA256(ctx context.Context, hashes []entities.SHA256) ([]IndexedBlob, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.lookups++
+	blobs := make([]IndexedBlob, len(hashes))
+	for i, h := range hashes {
+		blobs[i] = x.blobs[h]
+	}
+	return blobs, x.err
+}
+
+func (x *memoryIndex) StoreSHA256(ctx context.Context, hash entities.SHA256, blob IndexedBlob) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.err != nil {
+		return x.err
+	}
+	x.blobs[hash] = blob
+	return nil
+}
+
+func (x *memoryIndex) lookupCount() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.lookups
+}
+
+func (x *memoryIndex) setErr(err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.err = err
+}
+
+func (x *memoryIndex) size() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.blobs)
+}
+
+type testEnv struct {
+	// function is the digest function of the client.
+	function re.DigestFunction_Value
+	index    *memoryIndex
+	abfs     remote.RemoteProvider
+	reapi    *Server
+	cas      re.ContentAddressableStorageClient
+	ac       re.ActionCacheClient
+	bs       bytestream.ByteStreamClient
+	caps     re.CapabilitiesClient
+}
+
+// newTestEnv serves server to a client that uses function. Only a SHA-256 client gets a server with an index. The test
+// fails if it leaves a temporary file.
+func newTestEnv(t *testing.T, function re.DigestFunction_Value, server remote.RemoteProvider, opts ...grpc.ServerOption) *testEnv {
 	t.Helper()
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+	t.Cleanup(func() {
+		files, err := os.ReadDir(tempDir)
+		require.NoError(t, err)
+		require.Empty(t, files)
+	})
+
 	lis := bufconn.Listen(1 << 20)
 	g := grpc.NewServer(opts...)
-	s := New(server)
+	var memory *memoryIndex
+	var index SHA256Index
+	if function == sha2 {
+		memory = &memoryIndex{blobs: make(map[entities.SHA256]IndexedBlob)}
+		index = memory
+	}
+	s := New(server, index)
 	s.Register(g)
 	go func() { _ = g.Serve(lis) }()
 	t.Cleanup(g.Stop)
@@ -74,35 +143,63 @@ func newTestEnv(t *testing.T, server remote.RemoteProvider, opts ...grpc.ServerO
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	return &testEnv{
-		abfs:  server,
-		reapi: s,
-		cas:   re.NewContentAddressableStorageClient(conn),
-		ac:    re.NewActionCacheClient(conn),
-		bs:    bytestream.NewByteStreamClient(conn),
-		caps:  re.NewCapabilitiesClient(conn),
+		function: function,
+		index:    memory,
+		abfs:     server,
+		reapi:    s,
+		cas:      re.NewContentAddressableStorageClient(conn),
+		ac:       re.NewActionCacheClient(conn),
+		bs:       bytestream.NewByteStreamClient(conn),
+		caps:     re.NewCapabilitiesClient(conn),
 	}
 }
 
-// forEachServer runs test on every server implementation.
+func forEachFunction(t *testing.T, test func(t *testing.T, function re.DigestFunction_Value)) {
+	for _, function := range []re.DigestFunction_Value{gitSHA1, sha2} {
+		t.Run(function.String(), func(t *testing.T) { test(t, function) })
+	}
+}
+
+// forEachServer runs test on every server implementation with every digest function.
 func forEachServer(t *testing.T, test func(t *testing.T, e *testEnv)) {
-	t.Run("inmemory", func(t *testing.T) { test(t, newTestEnv(t, inmemory.New())) })
-	t.Run("filebased", func(t *testing.T) {
-		server, err := filebased.New(t.TempDir())
-		require.NoError(t, err)
-		test(t, newTestEnv(t, server))
+	forEachFunction(t, func(t *testing.T, function re.DigestFunction_Value) {
+		t.Run("inmemory", func(t *testing.T) { test(t, newTestEnv(t, function, inmemory.New())) })
+		t.Run("filebased", func(t *testing.T) {
+			server, err := filebased.New(t.TempDir())
+			require.NoError(t, err)
+			test(t, newTestEnv(t, function, server))
+		})
 	})
 }
 
-func digestOf(content []byte) *re.Digest {
+func gitDigest(content []byte) *re.Digest {
 	return &re.Digest{Hash: objects.HashBlobBytes(content).String(), SizeBytes: int64(len(content))}
 }
 
+func sha256Digest(content []byte) *re.Digest {
+	return &re.Digest{Hash: entities.SHA256(sha256.Sum256(content)).String(), SizeBytes: int64(len(content))}
+}
+
+func (e *testEnv) digestOf(content []byte) *re.Digest {
+	if e.function == sha2 {
+		return sha256Digest(content)
+	}
+	return gitDigest(content)
+}
+
+func blobPath(d *re.Digest) string {
+	if len(d.Hash) == entities.SHA256HexSize {
+		return fmt.Sprintf("blobs/%s/%d", d.Hash, d.SizeBytes)
+	}
+	return fmt.Sprintf("blobs/gitsha1/%s/%d", d.Hash, d.SizeBytes)
+}
+
 func writeName(d *re.Digest) string {
-	return fmt.Sprintf("inst/uploads/8a8d7a5c/blobs/gitsha1/%s/%d", d.Hash, d.SizeBytes)
+	return "inst/uploads/8a8d7a5c/" + blobPath(d)
 }
 
 func readName(d *re.Digest) string {
-	return fmt.Sprintf("inst/blobs/gitsha1/%s/%d", d.Hash, d.SizeBytes)
+	return "inst/" + blobPath(d)
 }
 
 func (e *testEnv) send(reqs ...*bytestream.WriteRequest) (*bytestream.WriteResponse, error) {
@@ -120,7 +217,7 @@ func (e *testEnv) send(reqs ...*bytestream.WriteRequest) (*bytestream.WriteRespo
 
 func (e *testEnv) upload(t *testing.T, content []byte, chunk int) *re.Digest {
 	t.Helper()
-	d := digestOf(content)
+	d := e.digestOf(content)
 	var reqs []*bytestream.WriteRequest
 	for offset := 0; offset < len(content); offset += chunk {
 		reqs = append(reqs, &bytestream.WriteRequest{WriteOffset: int64(offset), Data: content[offset:min(offset+chunk, len(content))]})
@@ -153,25 +250,25 @@ func (e *testEnv) read(name string, offset, limit int64) ([]byte, error) {
 
 func (e *testEnv) missing(t *testing.T, digests ...*re.Digest) []*re.Digest {
 	t.Helper()
-	resp, err := e.cas.FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{BlobDigests: digests, DigestFunction: gitSHA1})
+	resp, err := e.cas.FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{BlobDigests: digests, DigestFunction: e.function})
 	require.NoError(t, err)
 	return resp.MissingBlobDigests
 }
 
 func (e *testEnv) update(action *re.Digest, result *re.ActionResult) error {
-	_, err := e.ac.UpdateActionResult(context.Background(), &re.UpdateActionResultRequest{InstanceName: "inst", ActionDigest: action, ActionResult: result, DigestFunction: gitSHA1})
+	_, err := e.ac.UpdateActionResult(context.Background(), &re.UpdateActionResultRequest{InstanceName: "inst", ActionDigest: action, ActionResult: result, DigestFunction: e.function})
 	return err
 }
 
 func (e *testEnv) get(instance string, action *re.Digest) (*re.ActionResult, error) {
-	return e.ac.GetActionResult(context.Background(), &re.GetActionResultRequest{InstanceName: instance, ActionDigest: action, DigestFunction: gitSHA1})
+	return e.ac.GetActionResult(context.Background(), &re.GetActionResultRequest{InstanceName: instance, ActionDigest: action, DigestFunction: e.function})
 }
 
 // storeRaw adds an object to the results of action without the checks of an update.
 func (e *testEnv) storeRaw(t *testing.T, action *re.Digest, hash entities.Hash, reader remote.ContentReadCloser) {
 	t.Helper()
 	ctx := context.Background()
-	key, err := actionKey("inst", gitSHA1, action)
+	key, _, err := e.reapi.actionKey("inst", e.function, action)
 	require.NoError(t, err)
 	require.NoError(t, e.abfs.PutObject(ctx, key.Hash, remote.NewReaderFromBytes(key.Encoded)))
 	require.NoError(t, e.abfs.PutObject(ctx, hash, reader))
@@ -180,7 +277,7 @@ func (e *testEnv) storeRaw(t *testing.T, action *re.Digest, hash entities.Hash, 
 
 func (e *testEnv) storeResult(t *testing.T, action *re.Digest, received time.Time, message []byte) entities.Hash {
 	t.Helper()
-	key, err := actionKey("inst", gitSHA1, action)
+	key, _, err := e.reapi.actionKey("inst", e.function, action)
 	require.NoError(t, err)
 	result := &binding.REAPIActionResult{ActionKey: key.Hash, Received: received, Result: message}
 	require.NoError(t, result.Encode())
@@ -190,7 +287,7 @@ func (e *testEnv) storeResult(t *testing.T, action *re.Digest, received time.Tim
 
 func (e *testEnv) resultCount(t *testing.T, action *re.Digest) int {
 	t.Helper()
-	key, err := actionKey("inst", gitSHA1, action)
+	key, _, err := e.reapi.actionKey("inst", e.function, action)
 	require.NoError(t, err)
 	results, err := e.abfs.MapResults(context.Background(), key.Hash)
 	require.NoError(t, err)
@@ -218,33 +315,37 @@ func requireCode(t *testing.T, code codes.Code, err error) {
 }
 
 func TestGetCapabilities(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
-	caps, err := e.caps.GetCapabilities(context.Background(), &re.GetCapabilitiesRequest{})
-	require.NoError(t, err)
-	require.Equal(t, []re.DigestFunction_Value{gitSHA1}, caps.CacheCapabilities.DigestFunctions)
-	require.True(t, caps.CacheCapabilities.ActionCacheUpdateCapabilities.UpdateEnabled)
-	require.False(t, caps.GetExecutionCapabilities().GetExecEnabled())
+	for _, tt := range []struct {
+		client re.DigestFunction_Value
+		want   []re.DigestFunction_Value
+	}{
+		{gitSHA1, []re.DigestFunction_Value{gitSHA1}},
+		{sha2, []re.DigestFunction_Value{sha2, gitSHA1}},
+	} {
+		e := newTestEnv(t, tt.client, inmemory.New())
+		caps, err := e.caps.GetCapabilities(context.Background(), &re.GetCapabilitiesRequest{})
+		require.NoError(t, err)
+		require.Equal(t, tt.want, caps.CacheCapabilities.DigestFunctions)
+		require.True(t, caps.CacheCapabilities.ActionCacheUpdateCapabilities.UpdateEnabled)
+		require.False(t, caps.GetExecutionCapabilities().GetExecEnabled())
+	}
 }
 
 func TestFindMissingBlobs(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		ctx := context.Background()
 		present := e.upload(t, []byte("present"), 100)
-		tree := &re.Digest{Hash: entities.EmptyDirHash.String(), SizeBytes: 0}
-		require.NoError(t, e.abfs.PutObject(ctx, entities.EmptyDirHash, remote.NewReaderFromBytes(entities.EmptyDirContent)))
-		absent := digestOf([]byte("absent"))
+		absent := e.digestOf([]byte("absent"))
 		wrongSize := &re.Digest{Hash: present.Hash, SizeBytes: present.SizeBytes + 1}
 
-		missing := e.missing(t, present, absent, digestOf(nil), wrongSize, tree)
-		require.Len(t, missing, 3)
-		for i, want := range []*re.Digest{absent, wrongSize, tree} {
+		missing := e.missing(t, present, absent, e.digestOf(nil), wrongSize)
+		require.Len(t, missing, 2)
+		for i, want := range []*re.Digest{absent, wrongSize} {
 			require.True(t, proto.Equal(want, missing[i]), "%v", missing[i])
 		}
 		require.Empty(t, e.missing(t))
 
-		_, err := e.cas.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{BlobDigests: []*re.Digest{present}})
-		requireCode(t, codes.InvalidArgument, err)
-		_, err = e.cas.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{BlobDigests: []*re.Digest{{Hash: "xyz"}}, DigestFunction: gitSHA1})
+		_, err := e.cas.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{BlobDigests: []*re.Digest{{Hash: "xyz"}}, DigestFunction: e.function})
 		requireCode(t, codes.InvalidArgument, err)
 	})
 }
@@ -260,7 +361,7 @@ func TestWriteAndRead(t *testing.T) {
 			require.True(t, bytes.Equal(content[:size], got), "size %d", size)
 		}
 
-		d := digestOf(content)
+		d := e.digestOf(content)
 		for _, tt := range []struct{ offset, limit, want int64 }{
 			{0, 10, 10}, {5, 10, 10}, {300_000, 0, d.SizeBytes - 300_000}, {d.SizeBytes - 3, 100, 3}, {d.SizeBytes, 0, 0},
 		} {
@@ -270,7 +371,7 @@ func TestWriteAndRead(t *testing.T) {
 		}
 
 		// An ABFS client reads the same object.
-		raw, err := remote.FetchBlob(context.Background(), remote.NewCompressingProvider(e.abfs), entities.NewHash(d.Hash))
+		raw, err := remote.FetchBlob(context.Background(), remote.NewCompressingProvider(e.abfs), objects.HashBlobBytes(content))
 		require.NoError(t, err)
 		_, blob, err := entities.DecodeObject(raw)
 		require.NoError(t, err)
@@ -281,8 +382,13 @@ func TestWriteAndRead(t *testing.T) {
 func TestRead_BlobOfABFSClient(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		content := []byte("source file")
-		d := digestOf(content)
-		require.NoError(t, e.abfs.PutObject(context.Background(), entities.NewHash(d.Hash), remote.NewBlobReaderFromBytes(content)))
+		d := e.digestOf(content)
+		require.NoError(t, e.abfs.PutObject(context.Background(), objects.HashBlobBytes(content), remote.NewBlobReaderFromBytes(content)))
+		if e.function == sha2 {
+			// The server learns the SHA-256 hash of a blob only from an upload.
+			require.Len(t, e.missing(t, d), 1)
+			e.upload(t, content, 100)
+		}
 		require.Empty(t, e.missing(t, d))
 		got, err := e.read(readName(d), 0, 0)
 		require.NoError(t, err)
@@ -299,12 +405,12 @@ func TestRead_Rejects(t *testing.T) {
 			offset, limit int64
 			code          codes.Code
 		}{
-			{"absent", readName(digestOf([]byte("absent"))), 0, 0, codes.NotFound},
+			{"absent", readName(e.digestOf([]byte("absent"))), 0, 0, codes.NotFound},
 			{"wrong size", readName(&re.Digest{Hash: d.Hash, SizeBytes: 3}), 0, 0, codes.NotFound},
 			{"offset after the end", readName(d), 8, 0, codes.OutOfRange},
 			{"negative offset", readName(d), -1, 0, codes.OutOfRange},
 			{"negative limit", readName(d), 0, -1, codes.InvalidArgument},
-			{"plain SHA-1", strings.Replace(readName(d), "gitsha1/", "", 1), 0, 0, codes.InvalidArgument},
+			{"plain SHA-1", strings.Replace(readName(gitDigest([]byte("content"))), "gitsha1/", "", 1), 0, 0, codes.InvalidArgument},
 			{"compressed", "inst/compressed-blobs/zstd/gitsha1/" + d.Hash + "/7", 0, 0, codes.Unimplemented},
 			{"extra segment", readName(d) + "/x", 0, 0, codes.InvalidArgument},
 			{"no blobs", "inst", 0, 0, codes.InvalidArgument},
@@ -316,8 +422,9 @@ func TestRead_Rejects(t *testing.T) {
 }
 
 func TestRead_Tree(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
+	e := newTestEnv(t, gitSHA1, inmemory.New())
 	// A server has the empty tree from the start.
+	require.Len(t, e.missing(t, &re.Digest{Hash: entities.EmptyDirHash.String()}), 1)
 	_, err := e.read(readName(&re.Digest{Hash: entities.EmptyDirHash.String()}), 0, 0)
 	requireCode(t, codes.NotFound, err)
 }
@@ -325,7 +432,7 @@ func TestRead_Tree(t *testing.T) {
 func TestWrite_Rejects(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		content := []byte("some content")
-		d := digestOf(content)
+		d := e.digestOf(content)
 		name := writeName(d)
 		for _, tt := range []struct {
 			name string
@@ -339,7 +446,7 @@ func TestWrite_Rejects(t *testing.T) {
 			{"gap", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: name, Data: content[:5]}, {WriteOffset: 6, Data: content[6:], FinishWrite: true}}},
 			{"resumed", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: name, WriteOffset: 5, Data: content[5:], FinishWrite: true}}},
 			{"other name", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: name, Data: content[:5]}, {ResourceName: name + "/x", WriteOffset: 5, Data: content[5:], FinishWrite: true}}},
-			{"plain SHA-1", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: strings.Replace(name, "gitsha1/", "", 1), Data: content, FinishWrite: true}}},
+			{"plain SHA-1", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: strings.Replace(writeName(gitDigest(content)), "gitsha1/", "", 1), Data: content, FinishWrite: true}}},
 			{"compressed", codes.Unimplemented, []*bytestream.WriteRequest{{ResourceName: strings.Replace(name, "/blobs/", "/compressed-blobs/zstd/", 1), Data: content, FinishWrite: true}}},
 			{"read name", codes.InvalidArgument, []*bytestream.WriteRequest{{ResourceName: readName(d), Data: content, FinishWrite: true}}},
 			{"no request", codes.InvalidArgument, nil},
@@ -377,24 +484,26 @@ func TestWrite_ExistingBlob(t *testing.T) {
 }
 
 func TestWrite_Canceled(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
-	content := bytes.Repeat([]byte("canceled"), 400_000)
-	d := digestOf(content)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stream, err := e.bs.Write(ctx)
-	require.NoError(t, err)
-	require.NoError(t, stream.Send(&bytestream.WriteRequest{ResourceName: writeName(d), Data: content[:1_000_000]}))
-	requireEventually(t, func() bool { return !e.uploadsIdle(maxUploadMemory) })
+	forEachFunction(t, func(t *testing.T, function re.DigestFunction_Value) {
+		e := newTestEnv(t, function, inmemory.New())
+		content := bytes.Repeat([]byte("canceled"), 400_000)
+		d := e.digestOf(content)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream, err := e.bs.Write(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&bytestream.WriteRequest{ResourceName: writeName(d), Data: content[:1_000_000]}))
+		requireEventually(t, func() bool { return !e.uploadsIdle(maxUploadMemory) })
 
-	cancel()
-	_, err = stream.CloseAndRecv()
-	requireCode(t, codes.Canceled, err)
-	requireEventually(t, func() bool { return e.uploadsIdle(maxUploadMemory) })
-	require.Len(t, e.missing(t, d), 1)
+		cancel()
+		_, err = stream.CloseAndRecv()
+		requireCode(t, codes.Canceled, err)
+		requireEventually(t, func() bool { return e.uploadsIdle(maxUploadMemory) })
+		require.Len(t, e.missing(t, d), 1)
 
-	e.upload(t, content, 1_000_000)
-	require.Empty(t, e.missing(t, d))
+		e.upload(t, content, 1_000_000)
+		require.Empty(t, e.missing(t, d))
+	})
 }
 
 func TestWrite_CanceledInQueue(t *testing.T) {
@@ -407,13 +516,13 @@ func TestWrite_CanceledInQueue(t *testing.T) {
 		{"large", smallUploadSize + 1, largeUploadCost},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			e := newTestEnv(t, inmemory.New())
+			e := newTestEnv(t, gitSHA1, inmemory.New())
 			e.reapi.uploads = semaphore.NewWeighted(tt.cost + 1)
 			// One byte is left over, which is free unless an upload waits.
 			require.True(t, e.reapi.uploads.TryAcquire(tt.cost))
 
 			content := bytes.Repeat([]byte("x"), tt.size)
-			d := digestOf(content)
+			d := e.digestOf(content)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			stream, err := e.bs.Write(ctx)
@@ -449,32 +558,35 @@ func (s *failingPutServer) PutObject(ctx context.Context, key entities.Hash, rea
 }
 
 func TestWrite_BackendFails(t *testing.T) {
-	server := &failingPutServer{RemoteProvider: inmemory.New()}
-	e := newTestEnv(t, server)
-	content := bytes.Repeat([]byte("backend"), 1_000_000)
-	d := digestOf(content)
+	forEachFunction(t, func(t *testing.T, function re.DigestFunction_Value) {
+		server := &failingPutServer{RemoteProvider: inmemory.New()}
+		e := newTestEnv(t, function, server)
+		content := bytes.Repeat([]byte("backend"), 1_000_000)
+		d := e.digestOf(content)
 
-	server.failing.Store(true)
-	var reqs []*bytestream.WriteRequest
-	for offset := 0; offset < len(content); offset += 100_000 {
-		reqs = append(reqs, &bytestream.WriteRequest{ResourceName: writeName(d), WriteOffset: int64(offset), Data: content[offset : offset+100_000]})
-	}
-	for range 20 {
-		_, err := e.send(reqs...)
-		requireCode(t, codes.Unavailable, err)
-	}
-	requireEventually(t, func() bool { return e.uploadsIdle(maxUploadMemory) })
-	require.Len(t, e.missing(t, d), 1)
+		server.failing.Store(true)
+		var reqs []*bytestream.WriteRequest
+		for offset := 0; offset < len(content); offset += 100_000 {
+			reqs = append(reqs, &bytestream.WriteRequest{ResourceName: writeName(d), WriteOffset: int64(offset), Data: content[offset : offset+100_000]})
+		}
+		reqs[len(reqs)-1].FinishWrite = true
+		for range 20 {
+			_, err := e.send(reqs...)
+			requireCode(t, codes.Unavailable, err)
+		}
+		requireEventually(t, func() bool { return e.uploadsIdle(maxUploadMemory) })
+		require.Len(t, e.missing(t, d), 1)
 
-	server.failing.Store(false)
-	e.upload(t, content, 100_000)
-	require.Empty(t, e.missing(t, d))
+		server.failing.Store(false)
+		e.upload(t, content, 100_000)
+		require.Empty(t, e.missing(t, d))
+	})
 }
 
 func TestWrite_Concurrent(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		content := bytes.Repeat([]byte("concurrent"), 200_000)
-		d := digestOf(content)
+		d := e.digestOf(content)
 		var wg sync.WaitGroup
 		errs := make([]error, 16)
 		for i := range errs {
@@ -496,13 +608,13 @@ func TestWrite_Concurrent(t *testing.T) {
 
 func TestActionResult(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
-		action := digestOf([]byte("action"))
+		action := e.digestOf([]byte("action"))
 		_, err := e.get("inst", action)
 		requireCode(t, codes.NotFound, err)
 
 		out := e.upload(t, []byte("output"), 100)
 		want := &re.ActionResult{
-			OutputFiles:  []*re.OutputFile{{Path: "a", Digest: out, IsExecutable: true}, {Path: "empty", Digest: digestOf(nil)}},
+			OutputFiles:  []*re.OutputFile{{Path: "a", Digest: out, IsExecutable: true}, {Path: "empty", Digest: e.digestOf(nil)}},
 			StdoutDigest: out,
 		}
 		require.NoError(t, e.update(action, want))
@@ -512,16 +624,14 @@ func TestActionResult(t *testing.T) {
 
 		_, err = e.get("other", action)
 		requireCode(t, codes.NotFound, err)
-		_, err = e.ac.GetActionResult(context.Background(), &re.GetActionResultRequest{InstanceName: "inst", ActionDigest: action})
-		requireCode(t, codes.InvalidArgument, err)
 	})
 }
 
 func TestActionResult_NewestWins(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		ctx := context.Background()
-		action := digestOf([]byte("action"))
-		key, err := actionKey("inst", gitSHA1, action)
+		action := e.digestOf([]byte("action"))
+		key, _, err := e.reapi.actionKey("inst", e.function, action)
 		require.NoError(t, err)
 		for i := range 8 {
 			want := &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "a", Digest: e.upload(t, fmt.Appendf(nil, "output %d", i), 100)}}}
@@ -536,7 +646,8 @@ func TestActionResult_NewestWins(t *testing.T) {
 		}
 
 		// A result from a server whose clock is ahead does not hide a later one.
-		out := entities.NewHash(e.upload(t, []byte("ahead"), 100).Hash)
+		e.upload(t, []byte("ahead"), 100)
+		out := objects.HashBlobBytes([]byte("ahead"))
 		ahead := &binding.REAPIActionResult{ActionKey: key.Hash, Received: time.Now().Add(time.Hour), Blobs: []entities.Hash{out}}
 		require.NoError(t, ahead.Encode())
 		require.NoError(t, e.abfs.PutObject(ctx, ahead.Hash, remote.NewReaderFromBytes(ahead.Encoded)))
@@ -550,11 +661,11 @@ func TestActionResult_NewestWins(t *testing.T) {
 }
 
 func TestActionResult_Tie(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
+	e := newTestEnv(t, gitSHA1, inmemory.New())
 	received := time.Now().UTC()
 	// With one action the right result could win by its place in the map.
 	for i := range 8 {
-		action := digestOf(fmt.Appendf(nil, "action %d", i))
+		action := e.digestOf(fmt.Appendf(nil, "action %d", i))
 		var want *re.ActionResult
 		var highest string
 		for j := range 3 {
@@ -572,8 +683,8 @@ func TestActionResult_Tie(t *testing.T) {
 }
 
 func TestActionResult_Unreadable(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
-	action := digestOf([]byte("action"))
+	e := newTestEnv(t, gitSHA1, inmemory.New())
+	action := e.digestOf([]byte("action"))
 	blob := []byte("not a result")
 	e.storeRaw(t, action, objects.HashBlobBytes(blob), remote.NewBlobReaderFromBytes(blob))
 	e.storeResult(t, action, time.Now().Add(time.Hour), []byte{0xff})
@@ -599,8 +710,8 @@ func (s failingGetServer) GetObject(ctx context.Context, key entities.Hash) (rem
 }
 
 func TestActionResult_FetchFails(t *testing.T) {
-	e := newTestEnv(t, failingGetServer{inmemory.New()})
-	action := digestOf([]byte("action"))
+	e := newTestEnv(t, gitSHA1, failingGetServer{inmemory.New()})
+	action := e.digestOf([]byte("action"))
 	require.NoError(t, e.update(action, &re.ActionResult{StdoutRaw: []byte("x")}))
 	_, err := e.get("inst", action)
 	requireCode(t, codes.Unavailable, err)
@@ -609,8 +720,8 @@ func TestActionResult_FetchFails(t *testing.T) {
 }
 
 func TestUpdateActionResult_OnlyMetadataDiffers(t *testing.T) {
-	e := newTestEnv(t, inmemory.New())
-	action := digestOf([]byte("action"))
+	e := newTestEnv(t, gitSHA1, inmemory.New())
+	action := e.digestOf([]byte("action"))
 	newResult := func(stdout, worker string) *re.ActionResult {
 		return &re.ActionResult{StdoutRaw: []byte(stdout), ExecutionMetadata: &re.ExecutedActionMetadata{Worker: worker}}
 	}
@@ -634,41 +745,58 @@ func TestUpdateActionResult_OnlyMetadataDiffers(t *testing.T) {
 func TestActionResult_OutputDirectory(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		ctx := context.Background()
-		action := digestOf([]byte("action"))
-		file, nested := digestOf([]byte("file")), digestOf([]byte("nested"))
+		action := e.digestOf([]byte("action"))
+		file, nested := e.digestOf([]byte("file")), e.digestOf([]byte("nested"))
 		child := &re.Directory{Files: []*re.FileNode{{Name: "n", Digest: nested}}}
 		childBytes, err := proto.Marshal(child)
 		require.NoError(t, err)
 		treeBytes, err := proto.Marshal(&re.Tree{
-			Root:     &re.Directory{Files: []*re.FileNode{{Name: "f", Digest: file}}, Directories: []*re.DirectoryNode{{Name: "d", Digest: digestOf(childBytes)}}},
+			Root:     &re.Directory{Files: []*re.FileNode{{Name: "f", Digest: file}}, Directories: []*re.DirectoryNode{{Name: "d", Digest: e.digestOf(childBytes)}}},
 			Children: []*re.Directory{child},
 		})
 		require.NoError(t, err)
-		result := &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "dir", TreeDigest: digestOf(treeBytes)}}}
+		result := &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "dir", TreeDigest: e.digestOf(treeBytes)}}}
 
 		requireCode(t, codes.FailedPrecondition, e.update(action, result))
-		tree := e.upload(t, treeBytes, 100)
+		e.upload(t, treeBytes, 100)
 		e.upload(t, []byte("file"), 100)
 		requireCode(t, codes.FailedPrecondition, e.update(action, result))
 		_, err = e.get("inst", action)
 		requireCode(t, codes.NotFound, err)
 		e.upload(t, []byte("nested"), 100)
-		require.NoError(t, e.update(action, result))
+		if e.function == sha2 {
+			before := e.index.lookupCount()
+			require.NoError(t, e.update(action, result))
+			require.Equal(t, 2, e.index.lookupCount()-before, "one lookup for the trees and one for all blobs")
+		} else {
+			require.NoError(t, e.update(action, result))
+		}
 
-		key, err := actionKey("inst", gitSHA1, action)
+		key, _, err := e.reapi.actionKey("inst", e.function, action)
 		require.NoError(t, err)
 		results, err := e.abfs.MapResults(ctx, key.Hash)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		stored, err := remote.FetchObject[binding.REAPIActionResult](ctx, remote.NewCompressingProvider(e.abfs), results[0])
 		require.NoError(t, err)
-		require.ElementsMatch(t, []entities.Hash{key.Hash, entities.NewHash(tree.Hash), entities.NewHash(file.Hash), entities.NewHash(nested.Hash)}, stored.Links())
+		require.ElementsMatch(t, []entities.Hash{key.Hash, objects.HashBlobBytes(treeBytes), objects.HashBlobBytes([]byte("file")), objects.HashBlobBytes([]byte("nested"))}, stored.Links())
+
+		// The server keeps the tree of a directory that also comes as a Directory message, and stores no new result for it.
+		withRoot := proto.CloneOf(result)
+		withRoot.OutputDirectories[0].RootDirectoryDigest = e.digestOf([]byte("root directory"))
+		for range 2 {
+			require.NoError(t, e.update(action, withRoot))
+		}
+		require.Equal(t, 1, e.resultCount(t, action))
+		got, err := e.get("inst", action)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(result, got), "%v", got)
 	})
 }
 
 func TestUpdateActionResult_Rejects(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
-		action := digestOf([]byte("action"))
+		action := e.digestOf([]byte("action"))
 		out := e.upload(t, []byte("output"), 100)
 		for _, tt := range []struct {
 			name   string
@@ -677,11 +805,11 @@ func TestUpdateActionResult_Rejects(t *testing.T) {
 		}{
 			{"no result", codes.InvalidArgument, nil},
 			{"failed action", codes.InvalidArgument, &re.ActionResult{ExitCode: 1}},
-			{"missing output", codes.FailedPrecondition, &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "a", Digest: digestOf([]byte("absent"))}}}},
+			{"missing output", codes.FailedPrecondition, &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "a", Digest: e.digestOf([]byte("absent"))}}}},
 			{"wrong size", codes.FailedPrecondition, &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "a", Digest: &re.Digest{Hash: out.Hash, SizeBytes: 1}}}}},
-			{"missing stderr", codes.FailedPrecondition, &re.ActionResult{StderrDigest: digestOf([]byte("absent"))}},
+			{"missing stderr", codes.FailedPrecondition, &re.ActionResult{StderrDigest: e.digestOf([]byte("absent"))}},
 			{"no digest", codes.InvalidArgument, &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "a"}}}},
-			{"root directory", codes.InvalidArgument, &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "d", TreeDigest: out, RootDirectoryDigest: out}}}},
+			{"root directory", codes.InvalidArgument, &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "d", RootDirectoryDigest: out}}}},
 			{"no tree", codes.InvalidArgument, &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "d", TreeDigest: out}}}},
 		} {
 			err := e.update(action, tt.result)
@@ -701,8 +829,8 @@ func (s readOnlyServer) AddMapResult(ctx context.Context, from, to entities.Hash
 }
 
 func TestUpdateActionResult_PermissionDenied(t *testing.T) {
-	e := newTestEnv(t, readOnlyServer{inmemory.New()})
-	action := digestOf([]byte("action"))
+	e := newTestEnv(t, gitSHA1, readOnlyServer{inmemory.New()})
+	action := e.digestOf([]byte("action"))
 	requireCode(t, codes.PermissionDenied, e.update(action, &re.ActionResult{StdoutRaw: []byte("x")}))
 	_, err := e.get("inst", action)
 	requireCode(t, codes.NotFound, err)
@@ -719,12 +847,12 @@ func TestUpdateActionResult_ACLs(t *testing.T) {
 	server := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
 
 	newUserEnv := func(email string) *testEnv {
-		return newTestEnv(t, server, grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		return newTestEnv(t, gitSHA1, server, grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			return handler(remote.NewContextWithUser(ctx, remote.User{Email: email}), req)
 		}))
 	}
 	reader, writer := newUserEnv("reader@example.com"), newUserEnv("writer@example.com")
-	action := digestOf([]byte("action"))
+	action := gitDigest([]byte("action"))
 	want := &re.ActionResult{StdoutRaw: []byte("x")}
 
 	requireCode(t, codes.PermissionDenied, reader.update(action, want))

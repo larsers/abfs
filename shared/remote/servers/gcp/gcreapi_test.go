@@ -16,12 +16,17 @@ package gcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigtable"
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/google/abfs/binding"
@@ -91,7 +96,7 @@ func TestREAPI_StoresResultWithGC(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
 	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
-	r := reapi.New(s)
+	r := reapi.New(s, nil)
 	action := digestOf("action")
 	want, treeContent := outputDirectory(t, "file", "nested")
 	tree, file, nested := putBlob(t, s, treeContent), putBlob(t, s, "file"), putBlob(t, s, "nested")
@@ -128,7 +133,7 @@ func TestREAPI_FindMissingBlobsTouches(t *testing.T) {
 	// A new touch period, so that every object is touched again.
 	now += 3600
 
-	resp, err := reapi.New(s).FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{
+	resp, err := reapi.New(s, nil).FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{
 		BlobDigests:    []*re.Digest{digestOf("present"), digestOf("absent"), digestOf("condemned")},
 		DigestFunction: gitSHA1,
 	})
@@ -152,7 +157,7 @@ func TestREAPI_TouchesOnlyTheReturnedMapRow(t *testing.T) {
 	s.gcHooks.toucher.Close()
 	fake := &fakeToucher{}
 	s.gcHooks.toucher = fake
-	r := reapi.New(s)
+	r := reapi.New(s, nil)
 	action := digestOf("action")
 	key := reapiKey(t, action).Hash
 	stored := func() []entities.Hash {
@@ -226,7 +231,7 @@ func TestDeleteGC_REAPIResult(t *testing.T) {
 	require.Len(rows, 5)
 	require.Equal(result.String(), rows[4], "the result came back before what it links")
 	f.requirePresent(all...)
-	require.True(proto.Equal(want, getResult(t, reapi.New(f.s), action)))
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil), action)))
 	res = f.run(nil)
 	require.Equal(&collector.MapCounts{Rows: 1, Live: 1}, res.Report.Maps[collector.MapREAPI])
 	requireReachable(t, res, true, all...)
@@ -250,7 +255,7 @@ func TestDeleteGC_ReplacedREAPIResultExpires(t *testing.T) {
 
 	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
 	t.Cleanup(f.s.stopGCHooks)
-	require.True(proto.Equal(want, getResult(t, reapi.New(f.s), action)))
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil), action)))
 	// Closing it writes the touches.
 	f.s.gcHooks.toucher.Close()
 
@@ -275,4 +280,68 @@ func TestDeleteGC_ReplacedREAPIResultExpires(t *testing.T) {
 	require.Equal(int64(2), res.Report.Delete.Step.Deleted)
 	f.requireGone(replaced, replacedOut)
 	f.requirePresent(key, newest, newestOut)
+}
+
+// uploadStream is the server side of a ByteStream upload with one message.
+type uploadStream struct {
+	bytestream.ByteStream_WriteServer
+	req  *bytestream.WriteRequest
+	resp *bytestream.WriteResponse
+}
+
+func (s *uploadStream) Context() context.Context { return context.Background() }
+
+func (s *uploadStream) Recv() (*bytestream.WriteRequest, error) {
+	if s.req == nil {
+		return nil, io.EOF
+	}
+	req := s.req
+	s.req = nil
+	return req, nil
+}
+
+func (s *uploadStream) SendAndClose(resp *bytestream.WriteResponse) error {
+	s.resp = resp
+	return nil
+}
+
+// The index row of a blob outlives the blob. It must not make the blob look
+// present, and a new upload must work.
+func TestDeleteGC_SHA256Blob(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	r := reapi.New(f.s, f.s)
+	content := "indexed blob"
+	sum := sha256.Sum256([]byte(content))
+	digest := &re.Digest{Hash: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content))}
+	upload := func() {
+		stream := &uploadStream{req: &bytestream.WriteRequest{
+			ResourceName: fmt.Sprintf("uploads/u/blobs/%s/%d", digest.Hash, digest.SizeBytes), Data: []byte(content), FinishWrite: true,
+		}}
+		require.NoError(r.Write(stream))
+		require.Equal(digest.SizeBytes, stream.resp.CommittedSize)
+	}
+	missing := func() int {
+		resp, err := r.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{BlobDigests: []*re.Digest{digest}})
+		require.NoError(err)
+		return len(resp.MissingBlobDigests)
+	}
+
+	blob := f.blob(content, f.old)
+	require.Equal(1, missing(), "a blob without an index row")
+	require.NoError(f.s.StoreSHA256(ctx, sum, reapi.IndexedBlob{Hash: blob, Size: digest.SizeBytes}))
+	_, err := f.condemn(nil)
+	require.NoError(err)
+	f.age()
+	f.deletes(nil)
+	f.requireGone(blob)
+
+	rows, err := f.s.LookupSHA256(ctx, []entities.SHA256{sum})
+	require.NoError(err)
+	require.Equal(blob, rows[0].Hash, "the index row stays")
+	require.Equal(1, missing())
+	upload()
+	f.requirePresent(blob)
+	require.Zero(missing())
 }

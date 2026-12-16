@@ -35,24 +35,22 @@ import (
 // maxTreeSize limits the messages that describe an output directory, which the server reads into memory.
 const maxTreeSize = 64 << 20
 
-func actionKey(instance string, function re.DigestFunction_Value, action *re.Digest) (*binding.REAPIActionKey, error) {
-	if err := checkDigestFunction(function); err != nil {
-		return nil, err
-	}
-	d, err := parseDigest(action)
+// actionKey returns the key of an action and its digest function, which the digests in its result share.
+func (s *Server) actionKey(instance string, function re.DigestFunction_Value, action *re.Digest) (*binding.REAPIActionKey, re.DigestFunction_Value, error) {
+	d, err := s.parseDigest(function, action)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	key := &binding.REAPIActionKey{
 		InstanceName:   instance,
-		DigestFunction: function.String(),
-		ActionHash:     d.hash.String(),
+		DigestFunction: d.function.String(),
+		ActionHash:     d.hash,
 		ActionSize:     d.size,
 	}
 	if err := key.Encode(); err != nil {
-		return nil, fmt.Errorf("failed to encode the key of action %s: %w", d.hash, err)
+		return nil, 0, fmt.Errorf("failed to encode the key of action %s: %w", d.hash, err)
 	}
-	return key, nil
+	return key, d.function, nil
 }
 
 // newestResult returns the result of key that the server received last, as stored and parsed, or nil. The order of map
@@ -104,7 +102,7 @@ func decodeResult(hash entities.Hash, content []byte) (*binding.REAPIActionResul
 
 // GetActionResult implements ActionCacheServer.
 func (s *Server) GetActionResult(ctx context.Context, req *re.GetActionResultRequest) (*re.ActionResult, error) {
-	key, err := actionKey(req.InstanceName, req.DigestFunction, req.ActionDigest)
+	key, _, err := s.actionKey(req.InstanceName, req.DigestFunction, req.ActionDigest)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +121,7 @@ func (s *Server) GetActionResult(ctx context.Context, req *re.GetActionResultReq
 
 // UpdateActionResult implements ActionCacheServer.
 func (s *Server) UpdateActionResult(ctx context.Context, req *re.UpdateActionResultRequest) (*re.ActionResult, error) {
-	key, err := actionKey(req.InstanceName, req.DigestFunction, req.ActionDigest)
+	key, function, err := s.actionKey(req.InstanceName, req.DigestFunction, req.ActionDigest)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +131,14 @@ func (s *Server) UpdateActionResult(ctx context.Context, req *re.UpdateActionRes
 	if req.ActionResult.ExitCode != 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "action %s failed with exit code %d, only successful results are stored", key.ActionHash, req.ActionResult.ExitCode)
 	}
-	blobs, err := s.resultBlobs(ctx, req.ActionResult)
+	// Some clients send an output directory also as a Directory message. The tree has the same content, and a result that
+	// only differs in it must equal the stored one.
+	for _, dir := range req.ActionResult.OutputDirectories {
+		if dir.TreeDigest != nil {
+			dir.RootDirectoryDigest = nil
+		}
+	}
+	blobs, err := s.resultBlobs(ctx, function, req.ActionResult)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -185,40 +190,48 @@ func equalResults(a, b *re.ActionResult) bool {
 	return proto.Equal(a, b)
 }
 
-// resultBlobs returns all blobs that result needs and fails if the server does not have one of them.
-func (s *Server) resultBlobs(ctx context.Context, result *re.ActionResult) ([]entities.Hash, error) {
+// resultBlobs returns the names in ABFS of all blobs that result needs and fails if the server does not have one of them.
+func (s *Server) resultBlobs(ctx context.Context, function re.DigestFunction_Value, result *re.ActionResult) ([]entities.Hash, error) {
 	var digests []blobDigest
-	seen := make(map[entities.Hash]bool)
-	add := func(what string, d *re.Digest) error {
-		blob, err := parseDigest(d)
+	seen := make(map[blobDigest]bool)
+	add := func(what string, d *re.Digest) (blobDigest, error) {
+		blob, err := s.parseDigest(function, d)
 		if err != nil {
-			return fmt.Errorf("invalid digest of %s: %w", what, err)
+			return blobDigest{}, fmt.Errorf("invalid digest of %s: %w", what, err)
 		}
-		if !blob.isEmpty() && !seen[blob.hash] {
-			seen[blob.hash] = true
+		if !blob.isEmpty() && !seen[blob] {
+			seen[blob] = true
 			digests = append(digests, blob)
 		}
-		return nil
+		return blob, nil
 	}
 	for _, f := range result.OutputFiles {
-		if err := add(f.Path, f.Digest); err != nil {
+		if _, err := add(f.Path, f.Digest); err != nil {
 			return nil, err
 		}
 	}
-	for _, dir := range result.OutputDirectories {
-		if dir.RootDirectoryDigest != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "root_directory_digest of %s is not supported, use tree_digest", dir.Path)
+	trees := make([]blobDigest, len(result.OutputDirectories))
+	for i, dir := range result.OutputDirectories {
+		if dir.TreeDigest == nil && dir.RootDirectoryDigest != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "root_directory_digest of %s is not supported without tree_digest", dir.Path)
 		}
-		if err := add(dir.Path, dir.TreeDigest); err != nil {
+		var err error
+		if trees[i], err = add(dir.Path, dir.TreeDigest); err != nil {
 			return nil, err
 		}
-		tree, err := s.fetchTree(ctx, dir)
+	}
+	treeNames, err := s.resolve(ctx, trees)
+	if err != nil {
+		return nil, err
+	}
+	for i, dir := range result.OutputDirectories {
+		tree, err := s.fetchTree(ctx, dir.Path, treeNames[i], trees[i])
 		if err != nil {
 			return nil, err
 		}
 		for _, d := range append([]*re.Directory{tree.Root}, tree.Children...) {
 			for _, f := range d.GetFiles() {
-				if err := add(dir.Path+"/.../"+f.Name, f.Digest); err != nil {
+				if _, err := add(dir.Path+"/.../"+f.Name, f.Digest); err != nil {
 					return nil, err
 				}
 			}
@@ -228,51 +241,43 @@ func (s *Server) resultBlobs(ctx context.Context, result *re.ActionResult) ([]en
 		if d == nil {
 			continue
 		}
-		if err := add(what, d); err != nil {
+		if _, err := add(what, d); err != nil {
 			return nil, err
 		}
 	}
 
-	missing, err := s.missingBlobs(ctx, digests)
+	blobs, missing, err := s.findBlobs(ctx, digests)
 	if err != nil {
 		return nil, err
 	}
 	if len(missing) > 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "%d blobs of the action result are missing, the first is %s", len(missing), digests[missing[0]].hash)
 	}
-	blobs := make([]entities.Hash, len(digests))
-	for i, d := range digests {
-		blobs[i] = d.hash
-	}
 	return blobs, nil
 }
 
-func (s *Server) fetchTree(ctx context.Context, dir *re.OutputDirectory) (_ *re.Tree, retErr error) {
+func (s *Server) fetchTree(ctx context.Context, path string, name entities.Hash, d blobDigest) (_ *re.Tree, retErr error) {
 	tree := &re.Tree{}
-	d, err := parseDigest(dir.TreeDigest)
-	if err != nil {
-		return nil, err
-	}
 	if d.isEmpty() {
 		return tree, nil
 	}
 	if d.size > maxTreeSize {
-		return nil, status.Errorf(codes.InvalidArgument, "tree of %s has %d bytes, the limit is %d", dir.Path, d.size, maxTreeSize)
+		return nil, status.Errorf(codes.InvalidArgument, "tree of %s has %d bytes, the limit is %d", path, d.size, maxTreeSize)
 	}
-	reader, err := s.openBlob(ctx, d)
+	reader, err := s.openBlob(ctx, name, d)
 	if entities.IsNotExist(err) {
-		return nil, status.Errorf(codes.FailedPrecondition, "tree %s of %s is missing", d.hash, dir.Path)
+		return nil, status.Errorf(codes.FailedPrecondition, "tree %s of %s is missing", d.hash, path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the tree of %s: %w", dir.Path, err)
+		return nil, fmt.Errorf("failed to read the tree of %s: %w", path, err)
 	}
 	defer entities.CloseErrCheck(reader, &retErr)
 	content, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the tree of %s: %w", dir.Path, err)
+		return nil, fmt.Errorf("failed to read the tree of %s: %w", path, err)
 	}
 	if err := proto.Unmarshal(content, tree); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "failed to parse the tree of %s: %v", dir.Path, err)
+		return nil, status.Errorf(codes.InvalidArgument, "failed to parse the tree of %s: %v", path, err)
 	}
 	return tree, nil
 }

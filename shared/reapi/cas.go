@@ -16,10 +16,12 @@ package reapi
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -42,49 +44,54 @@ var readBufferPool = sync.Pool{
 	},
 }
 
-// missingBlobs returns the indexes of the digests that the server does not have as a blob of that size.
-func (s *Server) missingBlobs(ctx context.Context, digests []blobDigest) ([]int, error) {
+// findBlobs returns the names of the blobs in ABFS and the indexes of the digests that the server does not have as a blob
+// of that size.
+func (s *Server) findBlobs(ctx context.Context, digests []blobDigest) (names []entities.Hash, missing []int, err error) {
+	names, err = s.resolve(ctx, digests)
+	if err != nil {
+		return nil, nil, err
+	}
 	keys := make([]entities.Hash, 0, len(digests))
 	indexes := make([]int, 0, len(digests))
 	for i, d := range digests {
-		// The empty blob exists in REAPI even if nobody stored it.
-		if !d.isEmpty() {
-			keys = append(keys, d.hash)
+		switch {
+		case d.isEmpty(): // The empty blob exists in REAPI even if nobody stored it.
+		case names[i].IsZero():
+			missing = append(missing, i)
+		default:
+			keys = append(keys, names[i])
 			indexes = append(indexes, i)
 		}
 	}
 	if len(keys) == 0 {
-		return nil, nil
+		return names, missing, nil
 	}
 	headers, err := s.server.Headers(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(headers) != len(keys) {
-		return nil, fmt.Errorf("expected %d headers, got %d", len(keys), len(headers))
+		return nil, nil, fmt.Errorf("expected %d headers, got %d", len(keys), len(headers))
 	}
-	var missing []int
 	for i, h := range headers {
 		if !h.IsBlob() || h.Size != digests[indexes[i]].size {
 			missing = append(missing, indexes[i])
 		}
 	}
-	return missing, nil
+	slices.Sort(missing)
+	return names, missing, nil
 }
 
 // FindMissingBlobs implements ContentAddressableStorageServer.
 func (s *Server) FindMissingBlobs(ctx context.Context, req *re.FindMissingBlobsRequest) (*re.FindMissingBlobsResponse, error) {
-	if err := checkDigestFunction(req.DigestFunction); err != nil {
-		return nil, err
-	}
 	digests := make([]blobDigest, len(req.BlobDigests))
 	for i, d := range req.BlobDigests {
 		var err error
-		if digests[i], err = parseDigest(d); err != nil {
+		if digests[i], err = s.parseDigest(req.DigestFunction, d); err != nil {
 			return nil, err
 		}
 	}
-	missing, err := s.missingBlobs(ctx, digests)
+	_, missing, err := s.findBlobs(ctx, digests)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -95,9 +102,12 @@ func (s *Server) FindMissingBlobs(ctx context.Context, req *re.FindMissingBlobsR
 	return resp, nil
 }
 
-// openBlob returns a reader for the content of the blob, without the object header.
-func (s *Server) openBlob(ctx context.Context, d blobDigest) (io.ReadCloser, error) {
-	reader, err := s.server.GetObject(ctx, d.hash)
+// openBlob returns a reader for the content of the blob, without the object header. name is what resolve returned for d.
+func (s *Server) openBlob(ctx context.Context, name entities.Hash, d blobDigest) (io.ReadCloser, error) {
+	if name.IsZero() {
+		return nil, entities.NotExistErrf("no blob %s of %d bytes", d.hash, d.size)
+	}
+	reader, err := s.server.GetObject(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +125,7 @@ func (s *Server) openBlob(ctx context.Context, d blobDigest) (io.ReadCloser, err
 
 // Read implements ByteStreamServer.
 func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_ReadServer) (retErr error) {
-	d, err := parseReadResource(req.ResourceName)
+	d, err := s.parseReadResource(req.ResourceName)
 	if err != nil {
 		return err
 	}
@@ -128,7 +138,11 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 	if d.isEmpty() {
 		return nil
 	}
-	reader, err := s.openBlob(stream.Context(), d)
+	names, err := s.resolve(stream.Context(), []blobDigest{d})
+	if err != nil {
+		return toStatus(err)
+	}
+	reader, err := s.openBlob(stream.Context(), names[0], d)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -166,7 +180,7 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	if err != nil {
 		return err
 	}
-	d, err := parseWriteResource(first.ResourceName)
+	d, err := s.parseWriteResource(first.ResourceName)
 	if err != nil {
 		return err
 	}
@@ -181,7 +195,11 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 
 	upload := newUploadReader(stream, first, d)
 	if !d.isEmpty() {
-		err = s.server.PutObject(ctx, d.hash, remote.NewBlobReader(io.NopCloser(upload), d.size))
+		if d.isSHA256() {
+			err = s.putSHA256Blob(ctx, d, upload)
+		} else {
+			err = s.server.PutObject(ctx, entities.NewHash(d.hash), remote.NewBlobReader(io.NopCloser(upload), d.size))
+		}
 		// The reader knows why a bad upload failed; the store only sees a failed read.
 		if uploadErr := upload.failure(); uploadErr != nil {
 			return uploadErr
@@ -214,9 +232,7 @@ type uploadReader struct {
 }
 
 func newUploadReader(stream bytestream.ByteStream_WriteServer, first *bytestream.WriteRequest, d blobDigest) *uploadReader {
-	r := &uploadReader{stream: stream, name: first.ResourceName, digest: d, hasher: objects.NewHasher()}
-	// Writes to a hash never fail.
-	_ = objects.WriteHeader(r.hasher, string(entities.ObjectTypeBlob), d.size)
+	r := &uploadReader{stream: stream, name: first.ResourceName, digest: d, hasher: d.newHasher()}
 	if err := r.accept(first); err != nil {
 		r.fail(err)
 	}
@@ -258,7 +274,7 @@ func (r *uploadReader) accept(req *bytestream.WriteRequest) error {
 	if r.received != r.digest.size {
 		return status.Errorf(codes.InvalidArgument, "upload of %s has %d bytes, expected %d", r.digest.hash, r.received, r.digest.size)
 	}
-	if got := entities.Hash(r.hasher.Sum(nil)); got != r.digest.hash {
+	if got := hex.EncodeToString(r.hasher.Sum(nil)); got != r.digest.hash {
 		return status.Errorf(codes.InvalidArgument, "upload has the hash %s, expected %s", got, r.digest.hash)
 	}
 	return nil

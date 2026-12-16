@@ -263,6 +263,8 @@ type NewServerOpts struct {
 	// GCReadOnly, with GC, writes no rescues, touches or heartbeat, so that the
 	// reads of the collector's own commands do not count as a use.
 	GCReadOnly bool
+	// SHA256Index makes New check that the table of the SHA-256 index exists.
+	SHA256Index bool
 }
 
 func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
@@ -320,7 +322,7 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 		_ = cas.Close()
 		return nil, err
 	}
-	if err := s.checkResources(ctx, opts.BucketName); err != nil {
+	if err := s.checkResources(ctx, opts); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("resources missing, run 'abfs server gcp init' to create them: %w", err)
 	}

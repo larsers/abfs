@@ -39,6 +39,9 @@ var bigtableTables = []struct {
 	{"chunks", []string{"data"}},
 }
 
+// sha256Table is separate because only a server that uses the index needs it.
+var sha256Table = tableFamilies{casdb.SHA256Table, []string{casdb.SHA256Family}}
+
 type SetupOpts struct {
 	ProjectID  string
 	InstanceID string
@@ -123,14 +126,18 @@ func checkBucketWith(ctx context.Context, client *storage.Client, bucketName str
 
 // checkResources checks that the Spanner tables, the Bigtable tables and the
 // bucket the server needs exist and can be read.
-func (s *GCPServer) checkResources(ctx context.Context, bucketName string) error {
+func (s *GCPServer) checkResources(ctx context.Context, opts *NewServerOpts) error {
 	if err := s.casdb.CheckSchema(ctx); err != nil {
 		return err
 	}
-	for _, table := range bigtableTables {
+	tables := slices.Clone(bigtableTables)
+	if opts.SHA256Index {
+		tables = append(tables, sha256Table)
+	}
+	for _, table := range tables {
 		if _, err := s.casdb.BTClient().Open(table.name).ReadRow(ctx, "abfs-setup-check"); err != nil {
 			return fmt.Errorf("cannot read Bigtable table %s: %w", table.name, err)
 		}
 	}
-	return checkBucketWith(ctx, s.storage, bucketName)
+	return checkBucketWith(ctx, s.storage, opts.BucketName)
 }

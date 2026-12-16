@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package reapi serves the cache part of the Remote Execution API from an ABFS server. Blobs are addressed by Git SHA-1,
-// so they are the same objects that ABFS clients read and write.
+// Package reapi serves the cache part of the Remote Execution API from an ABFS server. Blobs are the
+// same objects that ABFS clients read and write. Clients address them by Git SHA-1, the hash that ABFS uses, or by SHA-256
+// if the server has an index for it.
 package reapi
 
 import (
@@ -50,14 +51,16 @@ type Server struct {
 	re.UnimplementedActionCacheServer
 	bytestream.UnimplementedByteStreamServer
 	server  remote.RemoteProvider
+	index   SHA256Index
 	uploads *semaphore.Weighted
 }
 
 // New creates a Server on top of server, which should be the provider that the ABFS service uses, so that the same
-// access checks apply.
-func New(server remote.RemoteProvider) *Server {
+// access checks apply. Without an index, which can be nil, the server supports only Git SHA-1.
+func New(server remote.RemoteProvider, index SHA256Index) *Server {
 	return &Server{
 		server:  remote.NewCompressingProvider(server),
+		index:   index,
 		uploads: semaphore.NewWeighted(maxUploadMemory),
 	}
 }
@@ -81,7 +84,7 @@ func (s *Server) Register(g *grpc.Server) {
 func (s *Server) GetCapabilities(ctx context.Context, req *re.GetCapabilitiesRequest) (*re.ServerCapabilities, error) {
 	return &re.ServerCapabilities{
 		CacheCapabilities: &re.CacheCapabilities{
-			DigestFunctions:               []re.DigestFunction_Value{re.DigestFunction_GITSHA1},
+			DigestFunctions:               s.digestFunctions(),
 			ActionCacheUpdateCapabilities: &re.ActionCacheUpdateCapabilities{UpdateEnabled: true},
 			SymlinkAbsolutePathStrategy:   re.SymlinkAbsolutePathStrategy_ALLOWED,
 		},

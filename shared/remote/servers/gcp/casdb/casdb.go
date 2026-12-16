@@ -57,6 +57,7 @@ type CASDB struct {
 	btClient     *bigtable.Client
 	mapsTable    *bigtable.Table
 	objectsTable *bigtable.Table
+	sha256Table  *bigtable.Table
 	headersSem   chan struct{}
 	gc           bool
 }
@@ -130,6 +131,7 @@ func New(ctx context.Context, spannerDB, projectID, btInstance string, o Options
 		btClient:     btClient,
 		mapsTable:    mapsTable,
 		objectsTable: objectsTable,
+		sha256Table:  btClient.Open(SHA256Table),
 		headersSem:   make(chan struct{}, semSize),
 	}
 	return cas, nil

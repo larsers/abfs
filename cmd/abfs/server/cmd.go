@@ -204,7 +204,8 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 
 	if c.reapiEnabled {
 		// The composed server applies the same access checks and logging as for ABFS clients.
-		reapi.New(composedServer).Register(s)
+		index, _ := abfsServer.(reapi.SHA256Index)
+		reapi.New(composedServer, index).Register(s)
 		log.Printf("Serving the Remote Execution API cache")
 	}
 
