@@ -36,7 +36,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/remote/servers/gcp"
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 const (
@@ -110,7 +110,7 @@ func (s *gcServer) open(ctx context.Context) (*gcp.GCPServer, *gcp.GCClients, er
 type gcpGCBackfillCmd struct {
 	*root.RootCmd
 	server gcServer
-	opts   gc.BackfillOpts
+	opts   collector.BackfillOpts
 }
 
 func (c *gcpGCBackfillCmd) Spec() cmd.CmdSpec {
@@ -129,7 +129,7 @@ resources of 'abfs server gcp init --gc'.`,
 func (c *gcpGCBackfillCmd) RegisterFlags(fl *pflag.FlagSet) {
 	c.server.registerFlags(fl, appProfileUsage)
 	fl.StringVar(&c.opts.Start, "start", "", "The first object key to scan, a lowercase hexadecimal hash or prefix (default: the start of the table)")
-	fl.IntVar(&c.opts.Shards, "shards", gc.DefaultBackfillShards, "The number of key ranges scanned in parallel")
+	fl.IntVar(&c.opts.Shards, "shards", collector.DefaultBackfillShards, "The number of key ranges scanned in parallel")
 	fl.Float64Var(&c.opts.Rate, "rate", defaultBackfillRate, "The maximum number of object rows scanned per second (0 means no limit)")
 	fl.BoolVar(&c.opts.DryRun, "dry-run", false, "Count the gc rows to write and write none")
 }
@@ -145,14 +145,14 @@ func (c *gcpGCBackfillCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 	defer closeServer(server)
-	stats, err := gc.Backfill(ctx, clients.Bigtable, server, &c.opts)
+	stats, err := collector.Backfill(ctx, clients.Bigtable, server, &c.opts)
 	if stats != nil {
 		printBackfillStats(stats, c.opts.DryRun)
 	}
 	return err
 }
 
-func printBackfillStats(stats *gc.BackfillStats, dryRun bool) {
+func printBackfillStats(stats *collector.BackfillStats, dryRun bool) {
 	fmt.Printf("Scanned %d objects, %d with current gc rows, %d malformed hashes skipped.\n", stats.Scanned, stats.Current, stats.Malformed)
 	written := "WRITTEN"
 	if dryRun {
@@ -177,7 +177,7 @@ func printBackfillStats(stats *gc.BackfillStats, dryRun bool) {
 type gcpGCRunCmd struct {
 	*root.RootCmd
 	server   gcServer
-	opts     gc.DeleteOpts
+	opts     collector.DeleteOpts
 	dryRun   bool
 	condemn  bool
 	delete   bool
@@ -238,7 +238,7 @@ finished. Of several, the lowest. A dry run exits 0, 1 or 2.`,
 }
 
 func (c *gcpGCRunCmd) RegisterFlags(fl *pflag.FlagSet) {
-	c.opts = gc.DefaultDeleteOpts()
+	c.opts = collector.DefaultDeleteOpts()
 	c.server.registerFlags(fl, appProfileUsage)
 	fl.BoolVar(&c.dryRun, "dry-run", false, "Report what a collection would remove and change nothing")
 	fl.BoolVar(&c.condemn, "condemn", false, "Mark the unreachable objects as condemned and delete nothing")
@@ -248,14 +248,14 @@ func (c *gcpGCRunCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.IntVar(&c.opts.MaxReplicas, "max-replicas", 0, "With --min-replicas, the largest number of distinct server hosts with --gc (0 means no limit)")
 	fl.StringSliceVar(&c.opts.Types, "delete-types", nil, "In delete mode, the object types, separated by commas, that the cycle may delete (default: every type)")
 	fl.BoolVar(&c.opts.AcceptMountsWithoutKeepAlive, "accept-mounts-without-keepalive", false, "In delete mode, delete blobs, trees and eval objects while live mounts run without gc-keepalive, whose caches may hold the only copy of content they wrote; the check then only warns")
-	fl.DurationVar(&c.deadline, "deadline", 0, fmt.Sprintf("In delete mode, the time from the start of the command by which the run must end, such as the activeDeadlineSeconds of its Kubernetes Job. The chunk and delete steps stop %s before it, plus the time to write the list and the markers, and the next cycle continues them (0 means no limit)", gc.DeadlineReserve))
+	fl.DurationVar(&c.deadline, "deadline", 0, fmt.Sprintf("In delete mode, the time from the start of the command by which the run must end, such as the activeDeadlineSeconds of its Kubernetes Job. The chunk and delete steps stop %s before it, plus the time to write the list and the markers, and the next cycle continues them (0 means no limit)", collector.DeadlineReserve))
 	fl.DurationVar(&c.opts.StartDelay, "delete-start-delay", 0, "In delete mode, a pause before the delete step, for tests")
 	fl.StringVar(&c.report, "report", "", "Write the JSON report to this file instead of stdout")
-	fl.DurationVar(&c.opts.Grace, "grace", gc.DefaultGrace, "Keep objects written or touched within this time before the snapshot, and what they reach")
-	fl.DurationVar(&c.opts.MountIdle, "mount-idle", gc.DefaultMountIdle, "Count a mount as live, keeping its ref and the commits it was pinned to, while it wrote its mount ref within this time and has no unmount ref; delete mode removes older mount refs. At least 1h, four times the interval at which clients rewrite their mount ref")
-	fl.DurationVar(&c.opts.Retention, "retention", gc.DefaultRetention, "Keep what build, build-start and unmount refs reach for this time after they were written, and eval map results written or used within it; delete mode removes older refs and eval map rows. A mount ref with an unmount ref keeps only its mount details, until it goes with that unmount ref or 14 days after its last write, whichever comes first")
-	fl.DurationVar(&c.opts.SnapshotRetention, "snapshot-retention", gc.DefaultSnapshotRetention, "Keep what the ref of a workspace snapshot reaches, with the commits its mount was pinned to, for this time after the ref was written; delete mode removes older ones")
-	fl.DurationVar(&c.opts.LongestPush, "longest-push", gc.DefaultLongestPush, "The longest push or build upload, for the check of --grace")
+	fl.DurationVar(&c.opts.Grace, "grace", collector.DefaultGrace, "Keep objects written or touched within this time before the snapshot, and what they reach")
+	fl.DurationVar(&c.opts.MountIdle, "mount-idle", collector.DefaultMountIdle, "Count a mount as live, keeping its ref and the commits it was pinned to, while it wrote its mount ref within this time and has no unmount ref; delete mode removes older mount refs. At least 1h, four times the interval at which clients rewrite their mount ref")
+	fl.DurationVar(&c.opts.Retention, "retention", collector.DefaultRetention, "Keep what build, build-start and unmount refs reach for this time after they were written, and eval map results written or used within it; delete mode removes older refs and eval map rows. A mount ref with an unmount ref keeps only its mount details, until it goes with that unmount ref or 14 days after its last write, whichever comes first")
+	fl.DurationVar(&c.opts.SnapshotRetention, "snapshot-retention", collector.DefaultSnapshotRetention, "Keep what the ref of a workspace snapshot reaches, with the commits its mount was pinned to, for this time after the ref was written; delete mode removes older ones")
+	fl.DurationVar(&c.opts.LongestPush, "longest-push", collector.DefaultLongestPush, "The longest push or build upload, for the check of --grace")
 	markHidden(fl, "delete-start-delay", "mount-idle", "snapshot-retention", "longest-push")
 	fl.StringSliceVar(&c.explain, "explain", nil, "Object keys, separated by commas, whose gc row, reachability, first root, times and condemn marker the report explains")
 }
@@ -285,8 +285,8 @@ func (c *gcpGCRunCmd) checkOpts(fl *pflag.FlagSet) error {
 			return fmt.Errorf("only delete mode takes %s", strings.Join(set, ", "))
 		}
 	}
-	if c.deadline < 0 || (c.deadline > 0 && c.deadline <= gc.DeadlineReserve) {
-		return fmt.Errorf("invalid deadline %s: it must be longer than the reserve of %s", c.deadline, gc.DeadlineReserve)
+	if c.deadline < 0 || (c.deadline > 0 && c.deadline <= collector.DeadlineReserve) {
+		return fmt.Errorf("invalid deadline %s: it must be longer than the reserve of %s", c.deadline, collector.DeadlineReserve)
 	}
 	var err error
 	switch {
@@ -311,7 +311,7 @@ func (c *gcpGCRunCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	return m.endCycle(c.mode(), r, err)
 }
 
-func (m *cycleMetrics) endCycle(mode string, r *gc.Report, err error) error {
+func (m *cycleMetrics) endCycle(mode string, r *collector.Report, err error) error {
 	result, code := cycleExit(r, err)
 	m.record(mode, result, r, time.Now())
 	if code == 0 || code == 1 {
@@ -323,11 +323,11 @@ func (m *cycleMetrics) endCycle(mode string, r *gc.Report, err error) error {
 func (c *gcpGCRunCmd) mode() string {
 	switch {
 	case c.delete:
-		return gc.PhaseDelete
+		return collector.PhaseDelete
 	case c.condemn:
-		return gc.PhaseCondemn
+		return collector.PhaseCondemn
 	case c.dryRun:
-		return gc.PhaseDryRun
+		return collector.PhaseDryRun
 	}
 	return ""
 }
@@ -336,22 +336,22 @@ func (c *gcpGCRunCmd) mode() string {
 // that failed exits 1. Of several outcomes, Report.Outcome returns the one
 // with the lowest code.
 var outcomeExitCodes = map[string]int{
-	gc.OutcomeOK:              0,
-	gc.OutcomeCondemnRefused:  3,
-	gc.OutcomeDeleteRefused:   4,
-	gc.OutcomeDeleteStopped:   5,
-	gc.OutcomeChunksSkipped:   6,
-	gc.OutcomeDeleteOutOfTime: 7,
+	collector.OutcomeOK:              0,
+	collector.OutcomeCondemnRefused:  3,
+	collector.OutcomeDeleteRefused:   4,
+	collector.OutcomeDeleteStopped:   5,
+	collector.OutcomeChunksSkipped:   6,
+	collector.OutcomeDeleteOutOfTime: 7,
 }
 
 // A cycle without a report failed, whatever its outcome.
-func cycleExit(r *gc.Report, err error) (string, int) {
-	var refused *gc.ErrCondemnRefused
+func cycleExit(r *collector.Report, err error) (string, int) {
+	var refused *collector.ErrCondemnRefused
 	switch {
 	case r == nil:
 		return "error", 1
 	case errors.As(err, &refused):
-		return gc.OutcomeCondemnRefused, outcomeExitCodes[gc.OutcomeCondemnRefused]
+		return collector.OutcomeCondemnRefused, outcomeExitCodes[collector.OutcomeCondemnRefused]
 	case err != nil:
 		return "error", 1
 	}
@@ -359,19 +359,19 @@ func cycleExit(r *gc.Report, err error) (string, int) {
 	return outcome, outcomeExitCodes[outcome]
 }
 
-func outcomeMessage(r *gc.Report, err error) string {
+func outcomeMessage(r *collector.Report, err error) string {
 	if err != nil {
 		return err.Error()
 	}
 	outcome := r.Outcome()
 	switch outcome {
-	case gc.OutcomeCondemnRefused:
+	case collector.OutcomeCondemnRefused:
 		return fmt.Sprintf("the GC cycle %d refused to condemn: %s", r.Cycle, strings.Join(r.Condemn.Refused, "; "))
-	case gc.OutcomeDeleteRefused:
+	case collector.OutcomeDeleteRefused:
 		return fmt.Sprintf("the GC cycle %d refused to delete and only condemned: %s", r.Cycle, strings.Join(r.Delete.Refused, "; "))
-	case gc.OutcomeDeleteStopped:
+	case collector.OutcomeDeleteStopped:
 		return fmt.Sprintf("the GC cycle %d stopped its delete step: %s", r.Cycle, r.Delete.Step.Error)
-	case gc.OutcomeChunksSkipped:
+	case collector.OutcomeChunksSkipped:
 		c := r.Delete.Chunks
 		switch {
 		case c.ListFailed:
@@ -381,7 +381,7 @@ func outcomeMessage(r *gc.Report, err error) string {
 		default:
 			return fmt.Sprintf("the GC cycle %d left %d delete records without the chunks-done flag a day past the undo window: %d unreadable records, %d errors, %d bucket deletes refused, %d chunks of an unknown depot", r.Cycle, c.Unflagged, c.RecordErrors, c.Errors, c.DeleteRefused, c.UnknownDepot)
 		}
-	case gc.OutcomeDeleteOutOfTime:
+	case collector.OutcomeDeleteOutOfTime:
 		return fmt.Sprintf("the GC cycle %d ran out of its time budget of %.0f s before its chunk and delete steps finished; it condemned, and the next cycle continues them", r.Cycle, r.Delete.Budget.Seconds)
 	}
 	return fmt.Sprintf("the GC cycle %d ended with outcome %s", r.Cycle, outcome)
@@ -404,9 +404,9 @@ func newCycleMetrics(p metrics.Provider) *cycleMetrics {
 }
 
 // record sets zero counts for the steps the mode does not run; r may be nil.
-func (m *cycleMetrics) record(mode, result string, r *gc.Report, end time.Time) {
+func (m *cycleMetrics) record(mode, result string, r *collector.Report, end time.Time) {
 	m.end.Set(float64(end.Unix()), mode, result)
-	if r == nil || mode == gc.PhaseDryRun {
+	if r == nil || mode == collector.PhaseDryRun {
 		return
 	}
 	var condemned int64
@@ -414,7 +414,7 @@ func (m *cycleMetrics) record(mode, result string, r *gc.Report, end time.Time) 
 		condemned = r.Condemn.Condemned
 	}
 	m.keys.Set(float64(condemned), mode, "condemned")
-	if mode != gc.PhaseDelete {
+	if mode != collector.PhaseDelete {
 		return
 	}
 	var deleted, rows, objects int64
@@ -432,7 +432,7 @@ func (m *cycleMetrics) record(mode, result string, r *gc.Report, end time.Time) 
 }
 
 // run returns nil when the cycle stopped before its report was written.
-func (c *gcpGCRunCmd) run(ctx context.Context, fl *pflag.FlagSet) (*gc.Report, error) {
+func (c *gcpGCRunCmd) run(ctx context.Context, fl *pflag.FlagSet) (*collector.Report, error) {
 	start := time.Now()
 	if err := c.checkOpts(fl); err != nil {
 		return nil, err
@@ -454,15 +454,15 @@ func (c *gcpGCRunCmd) run(ctx context.Context, fl *pflag.FlagSet) (*gc.Report, e
 	defer closeServer(server)
 	o := &c.server.opts
 	bucket := clients.Storage.Bucket(o.BucketName)
-	var res *gc.Result
+	var res *collector.Result
 	switch {
 	case c.delete:
-		checks := gc.NewInstanceChecks(o.ProjectID, o.BtInstance, clients.Bigtable)
-		res, err = gc.Delete(ctx, clients.Spanner, clients.Bigtable, bucket, server, checks, &c.opts)
+		checks := collector.NewInstanceChecks(o.ProjectID, o.BtInstance, clients.Bigtable)
+		res, err = collector.Delete(ctx, clients.Spanner, clients.Bigtable, bucket, server, checks, &c.opts)
 	case c.condemn:
-		res, err = gc.Condemn(ctx, clients.Spanner, clients.Bigtable, bucket, server, &c.opts.CondemnOpts)
+		res, err = collector.Condemn(ctx, clients.Spanner, clients.Bigtable, bucket, server, &c.opts.CondemnOpts)
 	default:
-		res, err = gc.DryRun(ctx, clients.Spanner, clients.Bigtable, server, &c.opts.DryRunOpts)
+		res, err = collector.DryRun(ctx, clients.Spanner, clients.Bigtable, server, &c.opts.DryRunOpts)
 	}
 	if res == nil {
 		return nil, err
@@ -477,7 +477,7 @@ func (c *gcpGCRunCmd) run(ctx context.Context, fl *pflag.FlagSet) (*gc.Report, e
 type gcpGCUndoCmd struct {
 	*root.RootCmd
 	server gcServer
-	opts   gc.UndoOpts
+	opts   collector.UndoOpts
 }
 
 func (c *gcpGCUndoCmd) Spec() cmd.CmdSpec {
@@ -499,7 +499,7 @@ that lost the lease has stopped writing. Fails when something was not restored.`
 }
 
 func (c *gcpGCUndoCmd) RegisterFlags(fl *pflag.FlagSet) {
-	c.opts = gc.DefaultUndoOpts()
+	c.opts = collector.DefaultUndoOpts()
 	c.server.registerFlags(fl, appProfileUsage)
 	fl.Int64Var(&c.opts.Cycle, "cycle", 0, "The first delete cycle whose deletes are undone (required)")
 	fl.Int64Var(&c.opts.Through, "through", 0, "The last delete cycle whose deletes are undone (default: --cycle)")
@@ -526,7 +526,7 @@ func (c *gcpGCUndoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 	defer closeServer(server)
-	rep, err := gc.Undo(ctx, clients.Spanner, clients.Bigtable, clients.Storage.Bucket(c.server.opts.BucketName), &c.opts)
+	rep, err := collector.Undo(ctx, clients.Spanner, clients.Bigtable, clients.Storage.Bucket(c.server.opts.BucketName), &c.opts)
 	if rep != nil {
 		printUndo(rep)
 	}
@@ -539,7 +539,7 @@ func (c *gcpGCUndoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	return nil
 }
 
-func printUndo(rep *gc.UndoReport) {
+func printUndo(rep *collector.UndoReport) {
 	fmt.Printf("Read %d delete records of cycles %d to %d after a wait of %.0f s.\n", rep.Records, rep.FirstCycle, rep.LastCycle, rep.FenceWaitSeconds)
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "\tRESTORED\tPRESENT\tMISSING CHUNKS\tNO GC ROW\tINVALID\tBLOCKED")
@@ -563,7 +563,7 @@ func printUndo(rep *gc.UndoReport) {
 type gcpGCWalkCmd struct {
 	*root.RootCmd
 	server  gcServer
-	opts    gc.WalkOpts
+	opts    collector.WalkOpts
 	details []string
 	keys    []string
 }
@@ -625,7 +625,7 @@ func (c *gcpGCWalkCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 	defer closeServer(server)
-	res, err := gc.Walk(ctx, server, &c.opts)
+	res, err := collector.Walk(ctx, server, &c.opts)
 	if err != nil {
 		return err
 	}
@@ -633,7 +633,7 @@ func (c *gcpGCWalkCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	return res.Err()
 }
 
-func printWalk(res *gc.WalkResult) {
+func printWalk(res *collector.WalkResult) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "KEY\tCLOSURE\tTYPE\tPATH\tCOMMIT\tMOUNT DETAILS")
 	for _, k := range res.Keys {
@@ -661,8 +661,8 @@ func printWalk(res *gc.WalkResult) {
 	}
 }
 
-func checkAppProfile(ctx context.Context, o *gcp.NewServerOpts) *gc.ProfileReport {
-	rep := gc.ReadAppProfile(ctx, o.ProjectID, o.BtInstance, o.BtAppProfile)
+func checkAppProfile(ctx context.Context, o *gcp.NewServerOpts) *collector.ProfileReport {
+	rep := collector.ReadAppProfile(ctx, o.ProjectID, o.BtInstance, o.BtAppProfile)
 	for _, p := range rep.Problems {
 		log.Printf("Warning: Bigtable app profile %s: %s", rep.ID, p)
 	}
@@ -672,7 +672,7 @@ func checkAppProfile(ctx context.Context, o *gcp.NewServerOpts) *gc.ProfileRepor
 	return rep
 }
 
-func writeReport(file string, report *gc.Report) error {
+func writeReport(file string, report *collector.Report) error {
 	// One line is one log entry where the logs of a container are collected.
 	data, err := json.Marshal(report)
 	if err != nil {

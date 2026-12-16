@@ -35,8 +35,8 @@ func CheckTables(ctx context.Context, bt *bigtable.Client, readOnly bool) error 
 	}
 	mut := bigtable.NewMutation()
 	mut.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
-	if err := bt.Open(objectsTable).Apply(ctx, setupCheckRow, mut); err != nil {
-		return fmt.Errorf("cannot use column family %s of Bigtable table %s: %w", ObjectsFamily, objectsTable, err)
+	if err := bt.Open(ObjectsTable).Apply(ctx, setupCheckRow, mut); err != nil {
+		return fmt.Errorf("cannot use column family %s of Bigtable table %s: %w", ObjectsFamily, ObjectsTable, err)
 	}
 	return nil
 }
@@ -47,5 +47,5 @@ func ProbeConditionalWrite(ctx context.Context, bt *bigtable.Client) error {
 	del := bigtable.NewMutation()
 	del.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
 	mut := bigtable.NewCondMutation(predicate, del, nil)
-	return bt.Open(objectsTable).Apply(ctx, setupCheckRow, mut)
+	return bt.Open(ObjectsTable).Apply(ctx, setupCheckRow, mut)
 }

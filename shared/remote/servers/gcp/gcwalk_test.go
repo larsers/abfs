@@ -25,7 +25,7 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 type treeEntry struct {
@@ -78,14 +78,14 @@ func TestGCWalk_FindsKeysByContent(t *testing.T) {
 	require.NoError(f.s.enableGCHooks(context.Background(), &NewServerOpts{GCReadOnly: true, GCTouchInterval: time.Hour}))
 	t.Cleanup(f.s.stopGCHooks)
 
-	got, err := gc.Walk(ctx, f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{lib, written, src, commit, pinned, lib}, Workers: 2})
+	got, err := collector.Walk(ctx, f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{lib, written, src, commit, pinned, lib}, Workers: 2})
 	require.NoError(err)
-	require.Equal([]gc.WalkKey{
-		{Key: lib, Reached: true, Type: gc.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/src/lib.c"},
+	require.Equal([]collector.WalkKey{
+		{Key: lib, Reached: true, Type: collector.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/src/lib.c"},
 		{Key: written},
-		{Key: src, Reached: true, Type: gc.WalkTree, MountDetails: details, Commit: commit, Path: "p0/src"},
-		{Key: commit, Reached: true, Type: gc.WalkCommit, MountDetails: details, Commit: commit, Path: "p0"},
-		{Key: pinned, Reached: true, Type: gc.WalkPinnedManifest, MountDetails: details},
+		{Key: src, Reached: true, Type: collector.WalkTree, MountDetails: details, Commit: commit, Path: "p0/src"},
+		{Key: commit, Reached: true, Type: collector.WalkCommit, MountDetails: details, Commit: commit, Path: "p0"},
+		{Key: pinned, Reached: true, Type: collector.WalkPinnedManifest, MountDetails: details},
 	}, got.Keys)
 	require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
 	require.NoError(got.Err())
@@ -111,7 +111,7 @@ func TestGCWalk_CountsWhatItCannotFollow(t *testing.T) {
 	deleteObjectRow(t, f.s, sub)
 	f.s.forget(sub)
 
-	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details, unpinned}, Keys: []entities.Hash{lost}, Workers: 1})
+	got, err := collector.Walk(context.Background(), f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details, unpinned}, Keys: []entities.Hash{lost}, Workers: 1})
 	require.NoError(err)
 	require.False(got.Keys[0].Reached)
 	require.Equal(int64(3), got.Incomplete, got.IncompleteSamples)
@@ -139,12 +139,12 @@ func TestGCWalk_FollowsTheAnnotatedTree(t *testing.T) {
 	pinned := f.blob(manifest, f.old)
 	details := f.object(&binding.MountDetails{Version: binding.CurrentMountDetailsVersion, MetaRefPrefix: "user/u", PinnedManifestHash: pinned}, f.old)
 
-	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{committed, edited, wsTree}, Workers: 1})
+	got, err := collector.Walk(context.Background(), f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{committed, edited, wsTree}, Workers: 1})
 	require.NoError(err)
-	require.Equal([]gc.WalkKey{
-		{Key: committed, Reached: true, Type: gc.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/f"},
-		{Key: edited, Reached: true, Type: gc.WalkDirHash + gc.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/sub/f"},
-		{Key: wsTree, Reached: true, Type: gc.WalkDirHash + gc.WalkTree, MountDetails: details, Commit: commit, Path: "p0"},
+	require.Equal([]collector.WalkKey{
+		{Key: committed, Reached: true, Type: collector.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/f"},
+		{Key: edited, Reached: true, Type: collector.WalkDirHash + collector.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/sub/f"},
+		{Key: wsTree, Reached: true, Type: collector.WalkDirHash + collector.WalkTree, MountDetails: details, Commit: commit, Path: "p0"},
 	}, got.Keys)
 	require.Equal(int64(2), got.Revisions)
 	require.Equal(int64(1), got.Incomplete, got.IncompleteSamples)
@@ -162,13 +162,13 @@ func TestGCWalk_FollowsAnnotatedTags(t *testing.T) {
 	outer := f.tag(tag, "tag", "v1-signed")
 	details, _ := f.mountDetails([]string{outer.String()})
 
-	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{file, commit, tag}, Workers: 1})
+	got, err := collector.Walk(context.Background(), f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{file, commit, tag}, Workers: 1})
 	require.NoError(err)
 	require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
-	require.Equal([]gc.WalkKey{
-		{Key: file, Reached: true, Type: gc.WalkBlob, MountDetails: details, Commit: outer, Path: "p0/f"},
-		{Key: commit, Reached: true, Type: gc.WalkCommit, MountDetails: details, Commit: outer, Path: "p0"},
-		{Key: tag, Reached: true, Type: gc.WalkTag, MountDetails: details, Commit: outer, Path: "p0"},
+	require.Equal([]collector.WalkKey{
+		{Key: file, Reached: true, Type: collector.WalkBlob, MountDetails: details, Commit: outer, Path: "p0/f"},
+		{Key: commit, Reached: true, Type: collector.WalkCommit, MountDetails: details, Commit: outer, Path: "p0"},
+		{Key: tag, Reached: true, Type: collector.WalkTag, MountDetails: details, Commit: outer, Path: "p0"},
 	}, got.Keys)
 }
 
@@ -197,17 +197,17 @@ func TestGCWalk_TagChainLimits(t *testing.T) {
 		typ      string
 		sample   string
 	}{
-		{name: "10 nested tags", revision: chain(10), key: file, typ: gc.WalkBlob},
+		{name: "10 nested tags", revision: chain(10), key: file, typ: collector.WalkBlob},
 		{name: "11 nested tags", revision: chain(11), key: commit, sample: "more than 10 nested tags"},
-		{name: "tag of a tree", revision: treeTag, key: tree, typ: gc.WalkTagTarget, sample: "tag-target " + tree.String() + " at p0 of revision " + treeTag.String() + ": unexpected object *gitobjects.Tree"},
-		{name: "tree pinned", revision: tree, key: tree, typ: gc.WalkRevision, sample: "revision " + tree.String() + " at p0 of revision " + tree.String() + ": unexpected object *gitobjects.Tree"},
-		{name: "missing revision", revision: missing, key: missing, typ: gc.WalkRevision, sample: "revision " + missing.String()},
+		{name: "tag of a tree", revision: treeTag, key: tree, typ: collector.WalkTagTarget, sample: "tag-target " + tree.String() + " at p0 of revision " + treeTag.String() + ": unexpected object *gitobjects.Tree"},
+		{name: "tree pinned", revision: tree, key: tree, typ: collector.WalkRevision, sample: "revision " + tree.String() + " at p0 of revision " + tree.String() + ": unexpected object *gitobjects.Tree"},
+		{name: "missing revision", revision: missing, key: missing, typ: collector.WalkRevision, sample: "revision " + missing.String()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require := require.New(t)
 			details, _ := f.mountDetails([]string{tt.revision.String()})
-			got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{tt.key}, Workers: 1})
+			got, err := collector.Walk(context.Background(), f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{tt.key}, Workers: 1})
 			require.NoError(err)
 			if tt.sample == "" {
 				require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
@@ -215,14 +215,14 @@ func TestGCWalk_TagChainLimits(t *testing.T) {
 				require.Equal(int64(1), got.Incomplete, got.IncompleteSamples)
 				require.Contains(got.IncompleteSamples[0], tt.sample)
 			}
-			want := gc.WalkKey{Key: tt.key}
+			want := collector.WalkKey{Key: tt.key}
 			if tt.typ != "" {
-				want = gc.WalkKey{Key: tt.key, Reached: true, Type: tt.typ, MountDetails: details, Commit: tt.revision, Path: "p0"}
-				if tt.typ == gc.WalkBlob {
+				want = collector.WalkKey{Key: tt.key, Reached: true, Type: tt.typ, MountDetails: details, Commit: tt.revision, Path: "p0"}
+				if tt.typ == collector.WalkBlob {
 					want.Path = "p0/f"
 				}
 			}
-			require.Equal([]gc.WalkKey{want}, got.Keys)
+			require.Equal([]collector.WalkKey{want}, got.Keys)
 		})
 	}
 }

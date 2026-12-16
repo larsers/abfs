@@ -33,7 +33,7 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // collectorSpanner returns a Spanner client of the fixture's database whose
@@ -51,9 +51,9 @@ func (f *deleteFixture) collectorSpanner(opts ...grpc.DialOption) *spanner.Clien
 }
 
 // deleteOn runs a delete cycle whose collector uses the Spanner client sp.
-func (f *deleteFixture) deleteOn(sp *spanner.Client) *gc.Result {
+func (f *deleteFixture) deleteOn(sp *spanner.Client) *collector.Result {
 	f.t.Helper()
-	res, err := gc.Delete(context.Background(), sp, f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), f.s, f.checks, f.deleteOpts())
+	res, err := collector.Delete(context.Background(), sp, f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), f.s, f.checks, f.deleteOpts())
 	require.NoError(f.t, err)
 	return res
 }
@@ -140,10 +140,10 @@ func TestDeleteGC_RemovesExpiredRefs(t *testing.T) {
 	refs := r.Delete.Refs
 	require.Equal("abfsgc/refs/default/"+strconv.FormatInt(r.Cycle, 10), refs.Record)
 	require.Equal([]string{refs.Record}, recordsAtRemoval)
-	require.Equal(map[gc.RefClass]*gc.RefRemovalCounts{gc.RefBuild: {Recorded: 2, Removed: 1, Changed: 1}}, refs.Classes)
+	require.Equal(map[collector.RefClass]*collector.RefRemovalCounts{collector.RefBuild: {Recorded: 2, Removed: 1, Changed: 1}}, refs.Classes)
 	require.Equal([]string{"refs/abfs/build/user/u/b2"}, f.metaRefs("refs/abfs/build/"))
 
-	require.Equal(int64(2), r.Refs[gc.RefBuild].Expired)
+	require.Equal(int64(2), r.Refs[collector.RefBuild].Expired)
 	requireReachable(t, res, false, removed, ninjaLog, kept)
 	for _, k := range []entities.Hash{removed, ninjaLog, kept} {
 		require.Equal([][]byte{marker(byte(r.Cycle))}, f.markerCells(k), k)
@@ -173,7 +173,7 @@ func TestDeleteGC_RemovesExpiredSnapshotRefs(t *testing.T) {
 	expired := snapshotOf("expired", f.old)
 
 	res := f.delete(nil)
-	require.Equal(map[gc.RefClass]*gc.RefRemovalCounts{gc.RefSnapshot: {Recorded: 1, Removed: 1}}, res.Report.Delete.Refs.Classes)
+	require.Equal(map[collector.RefClass]*collector.RefRemovalCounts{collector.RefSnapshot: {Recorded: 1, Removed: 1}}, res.Report.Delete.Refs.Classes)
 	require.Equal([]string{"refs/abfs/snapshot/user/u/" + kept[0].String()}, f.metaRefs("refs/abfs/snapshot/"))
 	requireReachable(t, res, true, kept...)
 	requireReachable(t, res, false, expired...)
@@ -217,7 +217,7 @@ func TestDeleteGC_FailedRefRemovalRefusesDeletes(t *testing.T) {
 
 	f.age()
 	res = f.deletes(nil)
-	require.Equal(int64(1), res.Report.Delete.Refs.Classes[gc.RefBuild].Removed)
+	require.Equal(int64(1), res.Report.Delete.Refs.Classes[collector.RefBuild].Removed)
 	require.Empty(f.metaRefs("refs/abfs/build/"))
 	f.requireGone(target, other)
 }
@@ -232,10 +232,10 @@ func TestDeleteGC_RemovesRefsOnlyInDeleteCycles(t *testing.T) {
 	f.ref(entities.ABFSMetaProject, "refs/abfs/mount/user/u/m1", f.blob("old mount details", f.old), f.old)
 	expired := []string{"refs/abfs/mount/user/u/m1"}
 
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Shards = 3
 	res := f.run(&o)
-	require.Equal(int64(1), res.Report.Refs[gc.RefMount].Expired)
+	require.Equal(int64(1), res.Report.Refs[collector.RefMount].Expired)
 	require.Equal(expired, f.metaRefs("refs/abfs/mount/"))
 	_, err := f.condemn(nil)
 	require.NoError(err)
@@ -244,14 +244,14 @@ func TestDeleteGC_RemovesRefsOnlyInDeleteCycles(t *testing.T) {
 	_, err = f.s.casdb.SpannerClient().Apply(ctx, []*spanner.Mutation{spanner.Delete("AbfsGcServers", spanner.AllKeys())})
 	require.NoError(err)
 	_, err = f.deleteWith(f.s.casdb.BTClient(), nil)
-	var refused *gc.ErrCondemnRefused
+	var refused *collector.ErrCondemnRefused
 	require.ErrorAs(err, &refused)
 	require.Equal(expired, f.metaRefs("refs/abfs/mount/"))
 	require.Empty(f.refRecords())
 
 	f.server("srv-0-aa", false)
 	res = f.delete(nil)
-	require.Equal(int64(1), res.Report.Delete.Refs.Classes[gc.RefMount].Removed)
+	require.Equal(int64(1), res.Report.Delete.Refs.Classes[collector.RefMount].Removed)
 	require.Empty(f.metaRefs("refs/abfs/mount/"))
 	require.Len(f.refRecords(), 1)
 }

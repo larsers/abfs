@@ -37,8 +37,8 @@ const (
 	// touchEnqueueWait slows the caller to the rate the workers write.
 	touchEnqueueWait = 500 * time.Millisecond
 	// The table maps, as casdb.AddMapResult writes it.
-	mapsTableName   = "maps"
-	mapsFamily      = "cf"
+	MapsTableName   = "maps"
+	MapsFamily      = "cf"
 	TouchBufferSize = 100 * 1000
 	// TouchDrainBound bounds the time from a use to the write of its touch,
 	// or to its count as failed.
@@ -107,9 +107,9 @@ func NewToucher(client *bigtable.Client, size int) *Toucher {
 func newToucher(client *bigtable.Client, size int) *Toucher {
 	return &Toucher{
 		gcTable:     client.Open(TableName),
-		mapsTable:   client.Open(mapsTableName),
+		mapsTable:   client.Open(MapsTableName),
 		queue:       make(chan touch, size),
-		retryWait:   firstRetryWait,
+		retryWait:   FirstRetryWait,
 		enqueueWait: touchEnqueueWait,
 		waitLimit:   size - size/5,
 		room:        make(chan struct{}, 1),
@@ -364,9 +364,9 @@ func (t *Toucher) flush(ctx context.Context, batch []touch) {
 	objectTouch := bigtable.NewMutation()
 	objectTouch.Set(TouchFamily, TouchColumn, bigtable.ServerTime, nil)
 	mapTouch := bigtable.NewMutation()
-	mapTouch.Set(mapsFamily, "", bigtable.ServerTime, []byte("1"))
+	mapTouch.Set(MapsFamily, "", bigtable.ServerTime, []byte("1"))
 	t.write(ctx, t.gcTable, TableName, objectRows, objectLate, objectTouch, &t.objects)
-	t.write(ctx, t.mapsTable, mapsTableName, mapRows, mapLate, mapTouch, &t.mapRows)
+	t.write(ctx, t.mapsTable, MapsTableName, mapRows, mapLate, mapTouch, &t.mapRows)
 	for _, tc := range writing {
 		t.slot(&t.writing, tc).Add(-1)
 	}
@@ -395,7 +395,7 @@ func (t *Toucher) write(ctx context.Context, table *bigtable.Table, name string,
 		switch {
 		case err != nil:
 			lastErr = err
-			if retryable(ctx, err) {
+			if Retryable(ctx, err) {
 				retry, retryLate = rows, late
 			} else {
 				for i := range rows {
@@ -409,7 +409,7 @@ func (t *Toucher) write(ctx context.Context, table *bigtable.Table, name string,
 				switch {
 				case e == nil:
 					c.written.Add(1)
-				case retryable(ctx, e):
+				case Retryable(ctx, e):
 					retry, retryLate = append(retry, rows[i]), append(retryLate, late[i])
 					lastErr = e
 				default:
@@ -419,7 +419,7 @@ func (t *Toucher) write(ctx context.Context, table *bigtable.Table, name string,
 			}
 		}
 		rows, late = retry, retryLate
-		if len(rows) > 0 && attempt == writeAttempts {
+		if len(rows) > 0 && attempt == WriteAttempts {
 			for i := range rows {
 				fail(i)
 			}
@@ -434,7 +434,7 @@ func (t *Toucher) write(ctx context.Context, table *bigtable.Table, name string,
 				}
 				rows = nil
 			}
-			wait = min(2*wait, maxRetryWait)
+			wait = min(2*wait, MaxRetryWait)
 		}
 	}
 	if failures > 0 {

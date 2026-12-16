@@ -34,8 +34,8 @@ const (
 	EdgesFamily       = "e"
 	TouchFamily       = "t"
 	ObjectsFamily     = "abfsgc"
-	objectsTable      = "objects"
-	objectsMetaFamily = "meta"
+	ObjectsTable      = "objects"
+	ObjectsMetaFamily = "meta"
 	LinksColumn       = "links"
 	TypeColumn        = "type"
 	VersionColumn     = "ver"
@@ -55,7 +55,7 @@ func NewEdgeWriter(client *bigtable.Client) *EdgeWriter {
 		apply: func(ctx context.Context, row string, m *bigtable.Mutation) error {
 			return table.Apply(ctx, row, m)
 		},
-		retryWait: firstRetryWait,
+		retryWait: FirstRetryWait,
 	}
 }
 

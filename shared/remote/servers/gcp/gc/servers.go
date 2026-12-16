@@ -99,12 +99,12 @@ func appendLosses(cols []string, vals []any, lost, mapRowsLost bool) ([]string, 
 
 // ReadServers returns the rows of AbfsGcServers.
 func ReadServers(ctx context.Context, client *spanner.Client) ([]Server, error) {
-	servers, _, err := readServers(ctx, client)
+	servers, _, err := ReadServersAt(ctx, client)
 	return servers, err
 }
 
-// readServers also returns the Spanner time of the read.
-func readServers(ctx context.Context, client *spanner.Client) ([]Server, time.Time, error) {
+// ReadServersAt also returns the Spanner time of the read.
+func ReadServersAt(ctx context.Context, client *spanner.Client) ([]Server, time.Time, error) {
 	var servers []Server
 	ro := client.Single()
 	defer ro.Close()
@@ -132,8 +132,9 @@ func readServers(ctx context.Context, client *spanner.Client) ([]Server, time.Ti
 	return servers, read, nil
 }
 
-// pruneServers also deletes the rows of crashed processes.
-func pruneServers(ctx context.Context, client *spanner.Client, before time.Time) (int64, error) {
+// PruneServers deletes the rows whose last heartbeat and stop are older than
+// before, also those of crashed processes, which recorded no stop.
+func PruneServers(ctx context.Context, client *spanner.Client, before time.Time) (int64, error) {
 	var n int64
 	_, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		var err error

@@ -123,7 +123,7 @@ func TestEdgeWriter_RetriesTransientErrors(t *testing.T) {
 		{"always unavailable", []error{
 			status.Error(codes.Unavailable, "1"), status.Error(codes.Unavailable, "2"), status.Error(codes.Unavailable, "3"),
 			status.Error(codes.Unavailable, "4"), status.Error(codes.Unavailable, "5"), status.Error(codes.Unavailable, "6"),
-		}, writeAttempts, true},
+		}, WriteAttempts, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

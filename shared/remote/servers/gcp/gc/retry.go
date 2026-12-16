@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	writeAttempts  = 6
-	firstRetryWait = 100 * time.Millisecond
-	maxRetryWait   = 2 * time.Second
+	WriteAttempts  = 6
+	FirstRetryWait = 100 * time.Millisecond
+	MaxRetryWait   = 2 * time.Second
 )
 
 // Attempt returns the context of one attempt of a write, or an error when no
@@ -45,7 +45,7 @@ func attemptDeadline(d time.Duration) Attempt {
 
 // Retry calls f with the retries of the collector writes.
 func Retry(ctx context.Context, f func() error) error {
-	return RetryWith(ctx, firstRetryWait, attemptDeadline(0), func(context.Context) error { return f() })
+	return RetryWith(ctx, FirstRetryWait, attemptDeadline(0), func(context.Context) error { return f() })
 }
 
 // RetryWith calls f again after a transient error, each time with the context
@@ -58,7 +58,7 @@ func RetryWith(ctx context.Context, wait time.Duration, attempt Attempt, f func(
 		}
 		err = f(actx)
 		cancel()
-		if err == nil || n == writeAttempts || !retryable(ctx, err) {
+		if err == nil || n == WriteAttempts || !Retryable(ctx, err) {
 			return err
 		}
 		select {
@@ -66,12 +66,12 @@ func RetryWith(ctx context.Context, wait time.Duration, attempt Attempt, f func(
 		case <-ctx.Done():
 			return err
 		}
-		wait = min(2*wait, maxRetryWait)
+		wait = min(2*wait, MaxRetryWait)
 	}
 }
 
-// retryable reports whether err is transient; an attempt deadline is while ctx lives.
-func retryable(ctx context.Context, err error) bool {
+// Retryable reports whether err is transient; an attempt deadline is while ctx lives.
+func Retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
 	}

@@ -20,19 +20,21 @@ import (
 	"cloud.google.com/go/bigtable"
 )
 
-func markerValue(cycle int64) []byte {
+// MarkerValue returns the condemn marker of cycle.
+func MarkerValue(cycle int64) []byte {
 	return binary.BigEndian.AppendUint64(nil, uint64(cycle))
 }
 
-// markerCycle returns the cycle of a condemn marker, or -1 for an invalid one.
-func markerCycle(marker []byte) int64 {
+// MarkerCycle returns the cycle of a condemn marker, or -1 for an invalid one.
+func MarkerCycle(marker []byte) int64 {
 	if len(marker) != 8 {
 		return -1
 	}
 	return int64(binary.BigEndian.Uint64(marker))
 }
 
-func markerPredicate(marker []byte) bigtable.Filter {
+// MarkerPredicate matches an objects row whose newest condemn marker is marker.
+func MarkerPredicate(marker []byte) bigtable.Filter {
 	end := append(append([]byte{}, marker...), 0)
 	return bigtable.ChainFilters(
 		bigtable.FamilyFilter(ObjectsFamily),

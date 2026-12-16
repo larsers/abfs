@@ -217,7 +217,7 @@ func TestEdges_DeepTreeKeepsOnlyNestedDeepTrees(t *testing.T) {
 // rewritten by every backfill and counted outdated forever.
 func TestRequiredVersion_NotAboveExtractorVersion(t *testing.T) {
 	for _, typ := range TypeNames() {
-		require.LessOrEqual(t, requiredVersion(typ), int64(ExtractorVersion), typ)
+		require.LessOrEqual(t, RequiredVersion(typ), int64(ExtractorVersion), typ)
 	}
 }
 

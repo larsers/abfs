@@ -30,7 +30,7 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/metrics"
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 func TestGCPSubcommandsRunInTheCLI(t *testing.T) {
@@ -84,41 +84,41 @@ func (g *gaugeValue) Observe(val float64, labelValues ...string) { g.Set(val, la
 // from the report: the end time under its result, and the counts of the
 // steps its mode runs. The alerts read only these gauges.
 func TestGCPGCRun_EndCycle(t *testing.T) {
-	chunks := func(skipped, waiting int64) *gc.ChunkStepReport {
-		return &gc.ChunkStepReport{Skipped: []string{"versioning on"}, RecordsSkipped: skipped, RecordsWaiting: waiting, ChunkRowsDeleted: 4, BucketObjectsDeleted: 5}
+	chunks := func(skipped, waiting int64) *collector.ChunkStepReport {
+		return &collector.ChunkStepReport{Skipped: []string{"versioning on"}, RecordsSkipped: skipped, RecordsWaiting: waiting, ChunkRowsDeleted: 4, BucketObjectsDeleted: 5}
 	}
-	refused := &gc.ErrCondemnRefused{Reasons: []string{"2 hosts, expected 3"}}
+	refused := &collector.ErrCondemnRefused{Reasons: []string{"2 hosts, expected 3"}}
 	tests := []struct {
 		name   string
 		mode   string
-		r      *gc.Report
+		r      *collector.Report
 		err    error
 		code   int
 		result string
 		msg    string
 		gauges map[string]float64
 	}{
-		{name: "dry run", mode: gc.PhaseDryRun, r: &gc.Report{Delete: &gc.DeleteReport{Plan: &gc.DeletePlanReport{}}}, result: "ok"},
+		{name: "dry run", mode: collector.PhaseDryRun, r: &collector.Report{Delete: &collector.DeleteReport{Plan: &collector.DeletePlanReport{}}}, result: "ok"},
 		{name: "flags", err: errors.New("pass one of --dry-run, --condemn and --delete"), code: 1, result: "error"},
-		{name: "condemn", mode: gc.PhaseCondemn, r: &gc.Report{Condemn: &gc.CondemnReport{Condemned: 7}}, result: "ok",
+		{name: "condemn", mode: collector.PhaseCondemn, r: &collector.Report{Condemn: &collector.CondemnReport{Condemned: 7}}, result: "ok",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{condemn,condemned}": 7}},
-		{name: "list not completed", mode: gc.PhaseCondemn, r: &gc.Report{Condemn: &gc.CondemnReport{Condemned: 7, NotCompleted: []string{"ttl"}}}, err: errors.New("does not complete its list"), code: 1, result: "error",
+		{name: "list not completed", mode: collector.PhaseCondemn, r: &collector.Report{Condemn: &collector.CondemnReport{Condemned: 7, NotCompleted: []string{"ttl"}}}, err: errors.New("does not complete its list"), code: 1, result: "error",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{condemn,condemned}": 7}},
-		{name: "condemn refused", mode: gc.PhaseCondemn, r: &gc.Report{Condemn: &gc.CondemnReport{Refused: refused.Reasons}}, err: refused, code: 3, result: "condemn_refused", msg: "2 hosts, expected 3",
+		{name: "condemn refused", mode: collector.PhaseCondemn, r: &collector.Report{Condemn: &collector.CondemnReport{Refused: refused.Reasons}}, err: refused, code: 3, result: "condemn_refused", msg: "2 hosts, expected 3",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{condemn,condemned}": 0}},
-		{name: "delete refused", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{Condemned: 7}, Delete: &gc.DeleteReport{Refused: []string{"fleet"}, Chunks: chunks(1, 0)}}, code: 4, result: "delete_refused", msg: "refused to delete and only condemned: fleet",
+		{name: "delete refused", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{Condemned: 7}, Delete: &collector.DeleteReport{Refused: []string{"fleet"}, Chunks: chunks(1, 0)}}, code: 4, result: "delete_refused", msg: "refused to delete and only condemned: fleet",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 7, "abfs_gc_cycle_keys{delete,deleted}": 0, "abfs_gc_cycle_chunks_deleted{bigtable}": 4, "abfs_gc_cycle_chunks_deleted{bucket}": 5}},
-		{name: "delete step stopped", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{Deleted: 9, Error: "worker failed"}, Chunks: chunks(1, 0)}}, code: 5, result: "delete_stopped", msg: "stopped its delete step: worker failed",
+		{name: "delete step stopped", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{Deleted: 9, Error: "worker failed"}, Chunks: chunks(1, 0)}}, code: 5, result: "delete_stopped", msg: "stopped its delete step: worker failed",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 0, "abfs_gc_cycle_keys{delete,deleted}": 9, "abfs_gc_cycle_chunks_deleted{bigtable}": 4, "abfs_gc_cycle_chunks_deleted{bucket}": 5}},
-		{name: "chunks skipped", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{Deleted: 9}, Chunks: chunks(1, 0)}}, code: 6, result: "chunks_skipped", msg: "deleted no chunks of 1 delete records past the undo window: versioning on",
+		{name: "chunks skipped", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{Deleted: 9}, Chunks: chunks(1, 0)}}, code: 6, result: "chunks_skipped", msg: "deleted no chunks of 1 delete records past the undo window: versioning on",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 0, "abfs_gc_cycle_keys{delete,deleted}": 9, "abfs_gc_cycle_chunks_deleted{bigtable}": 4, "abfs_gc_cycle_chunks_deleted{bucket}": 5}},
-		{name: "records not listed", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{}, Chunks: &gc.ChunkStepReport{Skipped: []string{"list failed"}, ListFailed: true}}}, code: 6, result: "chunks_skipped", msg: "could not list the delete records and deleted no chunks: list failed",
+		{name: "records not listed", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{}, Chunks: &collector.ChunkStepReport{Skipped: []string{"list failed"}, ListFailed: true}}}, code: 6, result: "chunks_skipped", msg: "could not list the delete records and deleted no chunks: list failed",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 0, "abfs_gc_cycle_keys{delete,deleted}": 0, "abfs_gc_cycle_chunks_deleted{bigtable}": 0, "abfs_gc_cycle_chunks_deleted{bucket}": 0}},
-		{name: "records unflagged", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{}, Chunks: &gc.ChunkStepReport{Unflagged: 2, Errors: 3, DeleteRefused: 1}}}, code: 6, result: "chunks_skipped", msg: "left 2 delete records without the chunks-done flag a day past the undo window: 0 unreadable records, 3 errors, 1 bucket deletes refused",
+		{name: "records unflagged", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{}, Chunks: &collector.ChunkStepReport{Unflagged: 2, Errors: 3, DeleteRefused: 1}}}, code: 6, result: "chunks_skipped", msg: "left 2 delete records without the chunks-done flag a day past the undo window: 0 unreadable records, 3 errors, 1 bucket deletes refused",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 0, "abfs_gc_cycle_keys{delete,deleted}": 0, "abfs_gc_cycle_chunks_deleted{bigtable}": 0, "abfs_gc_cycle_chunks_deleted{bucket}": 0}},
-		{name: "delete out of time", mode: gc.PhaseDelete, r: &gc.Report{Cycle: 8, Condemn: &gc.CondemnReport{Condemned: 7}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{Deleted: 9, NotSent: 3}, Chunks: chunks(0, 3), Budget: &gc.BudgetReport{Seconds: 3000, OutOfTime: true}}}, code: 7, result: "delete_out_of_time", msg: "the GC cycle 8 ran out of its time budget of 3000 s before its chunk and delete steps finished; it condemned",
+		{name: "delete out of time", mode: collector.PhaseDelete, r: &collector.Report{Cycle: 8, Condemn: &collector.CondemnReport{Condemned: 7}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{Deleted: 9, NotSent: 3}, Chunks: chunks(0, 3), Budget: &collector.BudgetReport{Seconds: 3000, OutOfTime: true}}}, code: 7, result: "delete_out_of_time", msg: "the GC cycle 8 ran out of its time budget of 3000 s before its chunk and delete steps finished; it condemned",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 7, "abfs_gc_cycle_keys{delete,deleted}": 9, "abfs_gc_cycle_chunks_deleted{bigtable}": 4, "abfs_gc_cycle_chunks_deleted{bucket}": 5}},
-		{name: "chunks skipped, no record due", mode: gc.PhaseDelete, r: &gc.Report{Condemn: &gc.CondemnReport{}, Delete: &gc.DeleteReport{Step: &gc.DeleteStepReport{Deleted: 9}, Chunks: chunks(0, 3)}}, result: "ok",
+		{name: "chunks skipped, no record due", mode: collector.PhaseDelete, r: &collector.Report{Condemn: &collector.CondemnReport{}, Delete: &collector.DeleteReport{Step: &collector.DeleteStepReport{Deleted: 9}, Chunks: chunks(0, 3)}}, result: "ok",
 			gauges: map[string]float64{"abfs_gc_cycle_keys{delete,condemned}": 0, "abfs_gc_cycle_keys{delete,deleted}": 9, "abfs_gc_cycle_chunks_deleted{bigtable}": 4, "abfs_gc_cycle_chunks_deleted{bucket}": 5}},
 	}
 	for _, tt := range tests {
@@ -153,10 +153,10 @@ func TestGCPGCRun_EndCycle(t *testing.T) {
 // a refusal without its report exits 1.
 func TestGCPGCRun_EndCycleWithoutReport(t *testing.T) {
 	b := &gaugeBackend{values: make(map[string]float64)}
-	refused := &gc.ErrCondemnRefused{Reasons: []string{"hosts"}}
-	werr := writeReport(filepath.Join(t.TempDir(), "missing", "report.json"), &gc.Report{})
+	refused := &collector.ErrCondemnRefused{Reasons: []string{"hosts"}}
+	werr := writeReport(filepath.Join(t.TempDir(), "missing", "report.json"), &collector.Report{})
 	require.ErrorContains(t, werr, "failed to write the GC report")
-	err := newCycleMetrics(metrics.WrapBackend(b)).endCycle(gc.PhaseCondemn, nil, errors.Join(refused, werr))
+	err := newCycleMetrics(metrics.WrapBackend(b)).endCycle(collector.PhaseCondemn, nil, errors.Join(refused, werr))
 	var cliErr *clierr.CLIError
 	require.NotErrorAs(t, err, &cliErr)
 	require.Len(t, b.values, 1)
@@ -167,10 +167,10 @@ func TestGCPGCRun_EndCycleWithoutReport(t *testing.T) {
 // decodes back to the report.
 func TestWriteReport_OneLine(t *testing.T) {
 	require := require.New(t)
-	r := &gc.Report{
-		Cycle: 12, Phase: gc.PhaseDelete,
-		Condemn: &gc.CondemnReport{Refused: []string{"a reason\nwith a newline"}, Types: map[string]int64{"blob": 3}},
-		Delete:  &gc.DeleteReport{Chunks: &gc.ChunkStepReport{Skipped: []string{"versioning"}, RecordsSkipped: 2}},
+	r := &collector.Report{
+		Cycle: 12, Phase: collector.PhaseDelete,
+		Condemn: &collector.CondemnReport{Refused: []string{"a reason\nwith a newline"}, Types: map[string]int64{"blob": 3}},
+		Delete:  &collector.DeleteReport{Chunks: &collector.ChunkStepReport{Skipped: []string{"versioning"}, RecordsSkipped: 2}},
 	}
 	file := filepath.Join(t.TempDir(), "report.json")
 	require.NoError(writeReport(file, r))
@@ -178,7 +178,7 @@ func TestWriteReport_OneLine(t *testing.T) {
 	require.NoError(err)
 	require.Equal(1, strings.Count(string(data), "\n"))
 	require.True(strings.HasSuffix(string(data), "\n"))
-	var got gc.Report
+	var got collector.Report
 	require.NoError(json.Unmarshal(data, &got))
 	require.Equal(r, &got)
 }

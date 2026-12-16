@@ -33,6 +33,7 @@ import (
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 const gcTestHost = "gerrit.example.com"
@@ -140,19 +141,19 @@ func (f *gcFixture) mapRow(from, to entities.Hash, at time.Time) {
 	require.NoError(f.t, f.s.casdb.BTClient().Open("maps").Apply(context.Background(), from.String()+"#"+to.String(), mut))
 }
 
-func (f *gcFixture) run(opts *gc.DryRunOpts) *gc.Result {
+func (f *gcFixture) run(opts *collector.DryRunOpts) *collector.Result {
 	f.t.Helper()
 	if opts == nil {
-		o := gc.DefaultDryRunOpts()
+		o := collector.DefaultDryRunOpts()
 		o.Shards = 3
 		opts = &o
 	}
-	res, err := gc.DryRun(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, opts)
+	res, err := collector.DryRun(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, opts)
 	require.NoError(f.t, err)
 	return res
 }
 
-func requireReachable(t *testing.T, res *gc.Result, want bool, hashes ...entities.Hash) {
+func requireReachable(t *testing.T, res *collector.Result, want bool, hashes ...entities.Hash) {
 	t.Helper()
 	for i, h := range hashes {
 		reachable, found := res.Reachable(h)
@@ -305,7 +306,7 @@ func TestDryRunGC_RetentionClasses(t *testing.T) {
 	danglingTree, _ := treeOf(missing)
 	f.gcRow(danglingTree, "tree", []entities.Hash{missing}, old)
 
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Shards = 3
 	o.Explain = []entities.Hash{newBlob, status, newLog, newUnmount, wsBlob, liveDetails, pinnedTree, recentTreeBlob, newOut, liveDT, lfsContent, oldBlob}
 	res := f.run(&o)
@@ -325,25 +326,25 @@ func TestDryRunGC_RetentionClasses(t *testing.T) {
 	requireReachable(t, res, true, wsBlob, recentTree, recentTreeBlob, touched)
 	requireReachable(t, res, false, danglingTree)
 
-	require.Equal(gc.PhaseDryRun, r.Phase)
+	require.Equal(collector.PhaseDryRun, r.Phase)
 	require.Equal(int64(1), r.Cycle)
-	require.Equal(&gc.RefCounts{Refs: 2, Null: 1, Roots: 1}, r.Refs[gc.RefSource])
-	require.Equal(&gc.RefCounts{Refs: 1, Roots: 1}, r.Refs[gc.RefProjectStatus])
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[gc.RefBuild])
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[gc.RefUnmount])
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[gc.RefMount])
-	require.Equal(&gc.RefCounts{Refs: 1, Roots: 1}, r.Refs[gc.RefWorkspace])
+	require.Equal(&collector.RefCounts{Refs: 2, Null: 1, Roots: 1}, r.Refs[collector.RefSource])
+	require.Equal(&collector.RefCounts{Refs: 1, Roots: 1}, r.Refs[collector.RefProjectStatus])
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[collector.RefBuild])
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[collector.RefUnmount])
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[collector.RefMount])
+	require.Equal(&collector.RefCounts{Refs: 1, Roots: 1}, r.Refs[collector.RefWorkspace])
 	require.Equal(int64(3), r.RefsToTombstone)
-	live := gc.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}
-	require.Equal(gc.MountCounts{Live: 1, WithoutKeepAlive: 1, PinnedManifests: 1, Revisions: 1, IgnoredRevisions: 1, Samples: map[string][]gc.MountSample{
+	live := collector.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}
+	require.Equal(collector.MountCounts{Live: 1, WithoutKeepAlive: 1, PinnedManifests: 1, Revisions: 1, IgnoredRevisions: 1, Samples: map[string][]collector.MountSample{
 		"without_keepalive": {live}, "ignored_revisions": {live},
 	}}, r.LiveMounts)
-	require.Equal(&gc.RootCounts{Roots: 1}, r.Roots[gc.RootPinnedRevisions])
-	require.Equal(&gc.RootCounts{Roots: 2}, r.Roots[gc.RootRecent])
+	require.Equal(&collector.RootCounts{Roots: 1}, r.Roots[collector.RootPinnedRevisions])
+	require.Equal(&collector.RootCounts{Roots: 2}, r.Roots[collector.RootRecent])
 
-	require.Equal(&gc.MapCounts{Rows: 2, Live: 1, Expired: 1}, r.Maps[gc.MapEval])
-	require.Equal(&gc.MapCounts{Rows: 3, Live: 2, Expired: 1}, r.Maps[gc.MapPusher])
-	require.Equal(&gc.MapCounts{Rows: 1, Live: 1}, r.Maps[gc.MapLFS])
+	require.Equal(&collector.MapCounts{Rows: 2, Live: 1, Expired: 1}, r.Maps[collector.MapEval])
+	require.Equal(&collector.MapCounts{Rows: 3, Live: 2, Expired: 1}, r.Maps[collector.MapPusher])
+	require.Equal(&collector.MapCounts{Rows: 1, Live: 1}, r.Maps[collector.MapLFS])
 
 	require.Equal(int64(1), r.Edges.Dangling)
 	require.Equal([]string{danglingTree.String() + ">" + missing.String()}, r.Edges.DanglingSample)
@@ -380,7 +381,7 @@ func TestDryRunGC_RetentionClasses(t *testing.T) {
 	require.Equal("refs/heads/main", src.Ref)
 	require.Equal(newCommit.String(), src.Key)
 	require.WithinDuration(old, *src.UpdateTime, time.Millisecond)
-	require.Equal(&gc.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}, r.Explain[6].FirstRoot.Pin)
+	require.Equal(&collector.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}, r.Explain[6].FirstRoot.Pin)
 	require.Equal(recentTree.String(), r.Explain[7].FirstRoot.Key)
 	require.Equal(newReq.String(), r.Explain[8].FirstRoot.Key)
 	require.Equal(newResp.String(), r.Explain[8].FirstRoot.Result)
@@ -412,7 +413,7 @@ func TestDryRunGC_WorkspaceKeepsPinnedBase(t *testing.T) {
 	res := f.run(nil)
 	requireReachable(t, res, true, base, baseTree, details, pinned, ws, wsTree, orphan)
 	r := res.Report
-	require.Equal(&gc.RootCounts{Roots: 1}, r.Roots[gc.RootPinnedRevisions])
+	require.Equal(&collector.RootCounts{Roots: 1}, r.Roots[collector.RootPinnedRevisions])
 	w := r.Workspaces
 	require.Equal(int64(3), w.Live)
 	require.Equal(int64(1), w.PinnedManifests)
@@ -420,8 +421,8 @@ func TestDryRunGC_WorkspaceKeepsPinnedBase(t *testing.T) {
 	require.Equal(int64(1), w.NotFound)
 	require.Zero(w.Errors)
 	require.Equal(int64(1), w.WithoutPinnedManifest)
-	require.Equal([]gc.MountSample{{Workspace: bare.String()}}, w.Samples["without_pinned_manifest"])
-	require.Equal([]gc.MountSample{{Details: objects.HashBlobBytes([]byte("never stored")).String(), Workspace: lost.String()}}, w.Samples["not_found"])
+	require.Equal([]collector.MountSample{{Workspace: bare.String()}}, w.Samples["without_pinned_manifest"])
+	require.Equal([]collector.MountSample{{Details: objects.HashBlobBytes([]byte("never stored")).String(), Workspace: lost.String()}}, w.Samples["not_found"])
 	require.Zero(r.LiveMounts.Live)
 }
 
@@ -445,14 +446,14 @@ func TestDryRunGC_SnapshotRefKeepsPinnedBase(t *testing.T) {
 	ws, wsTree, details, pinned, base, baseTree := snapshotOf("kept", 700*time.Hour)
 	oldWS, oldWSTree, oldDetails, oldPinned, oldBase, oldBaseTree := snapshotOf("expired", 740*time.Hour)
 
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Shards = 3
 	o.Explain = []entities.Hash{ws, base}
 	res := f.run(&o)
 	requireReachable(t, res, true, ws, wsTree, details, pinned, base, baseTree)
 	requireReachable(t, res, false, oldWS, oldWSTree, oldDetails, oldPinned, oldBase, oldBaseTree)
 	r := res.Report
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[gc.RefSnapshot])
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 1, Expired: 1}, r.Refs[collector.RefSnapshot])
 	require.Equal(int64(1), r.RefsToTombstone)
 	require.Equal(720.0, r.Settings.SnapshotRetentionHours)
 	s := r.Snapshots
@@ -463,14 +464,14 @@ func TestDryRunGC_SnapshotRefKeepsPinnedBase(t *testing.T) {
 	require.Zero(r.Workspaces.Live)
 	require.Zero(r.Workspaces.Revisions)
 	require.Equal("snapshot", r.Explain[0].FirstRoot.Class)
-	require.Equal(gc.RootPinnedRevisions, r.Explain[1].FirstRoot.Class)
-	require.Equal(&gc.MountSample{Details: details.String(), Workspace: ws.String(), Host: "host-a", User: "u"}, r.Explain[1].FirstRoot.Pin)
+	require.Equal(collector.RootPinnedRevisions, r.Explain[1].FirstRoot.Class)
+	require.Equal(&collector.MountSample{Details: details.String(), Workspace: ws.String(), Host: "host-a", User: "u"}, r.Explain[1].FirstRoot.Pin)
 
 	// A longer retention keeps both.
 	o.SnapshotRetention = 1000 * time.Hour
 	res = f.run(&o)
 	requireReachable(t, res, true, ws, oldWS, oldDetails, oldPinned, oldBase, oldBaseTree)
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 2}, res.Report.Refs[gc.RefSnapshot])
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 2}, res.Report.Refs[collector.RefSnapshot])
 	require.Equal(int64(2), res.Report.Snapshots.Revisions)
 }
 
@@ -504,8 +505,8 @@ func TestDryRunGC_UnknownTypeFailsClosed(t *testing.T) {
 	f.blob("file", f.old)
 	f.gcRow(objects.HashBlobBytes([]byte("from a newer server")), "future-type", nil, f.old)
 
-	o := gc.DefaultDryRunOpts()
-	_, err := gc.DryRun(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
+	o := collector.DefaultDryRunOpts()
+	_, err := collector.DryRun(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
 	require.ErrorContains(t, err, `unknown object type "future-type"`)
 }
 
@@ -528,7 +529,7 @@ func TestDryRunGC_ConsistencyFindsMissingGCRow(t *testing.T) {
 	require.Equal(int64(1), r.Consistency.MissingGCRows)
 	require.Equal([]string{lost.String()}, r.Consistency.FirstMissing)
 
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Consistency = false
 	r = f.run(&o).Report
 	require.False(r.Consistency.Ran)
@@ -541,19 +542,19 @@ func TestDryRunGC_LeaseRefusesSecondRun(t *testing.T) {
 	f := newGCFixture(t)
 	sp := f.s.casdb.SpannerClient()
 
-	lease, err := gc.AcquireLease(ctx, sp, gc.DefaultStateName, "first", gc.PhaseDryRun, time.Minute, gc.DefaultGrace)
+	lease, err := collector.AcquireLease(ctx, sp, collector.DefaultStateName, "first", collector.PhaseDryRun, time.Minute, collector.DefaultGrace)
 	require.NoError(err)
 	require.Equal(int64(1), lease.Cycle)
 
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Holder = "second"
-	_, err = gc.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
-	var held *gc.ErrLeaseHeld
+	_, err = collector.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
+	var held *collector.ErrLeaseHeld
 	require.ErrorAs(err, &held)
 	require.Equal("first", held.Holder)
 
 	lease.Release()
-	res, err := gc.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
+	res, err := collector.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
 	require.NoError(err)
 	require.Equal(int64(2), res.Report.Cycle)
 	require.Equal("second", res.Report.Holder)
@@ -610,7 +611,7 @@ func TestDryRunGC_ReachesNestedDeepTreeChunks(t *testing.T) {
 
 	res := f.run(nil)
 	requireReachable(t, res, true, req, top, outerChunk, innerChunk)
-	require.Equal(t, &gc.TypeReport{Objects: 3, Reachable: 3, Edges: 2}, res.Report.Types["deeptree"])
+	require.Equal(t, &collector.TypeReport{Objects: 3, Reachable: 3, Edges: 2}, res.Report.Types["deeptree"])
 }
 
 // The dry run counts the rows of a type whose edge rules changed since they
@@ -642,7 +643,7 @@ func TestDryRunGC_KeepsEmptyObjects(t *testing.T) {
 	res := f.run(nil)
 	requireReachable(t, res, true, entities.EmptyFileHash, entities.EmptyDirHash)
 	requireReachable(t, res, false, unused)
-	require.Equal(t, &gc.RootCounts{Roots: 2}, res.Report.Roots[gc.RootPermanent])
+	require.Equal(t, &collector.RootCounts{Roots: 2}, res.Report.Roots[collector.RootPermanent])
 }
 
 // The dry run reads the mount details and pinned manifests of live mounts
@@ -684,9 +685,9 @@ func TestDryRunGC_UnmountEndsMount(t *testing.T) {
 	requireReachable(t, res, true, endedDetails, endedPinned, unmount, liveCommit)
 	requireReachable(t, res, false, endedCommit)
 	r := res.Report
-	require.Equal(&gc.RefCounts{Refs: 2, Roots: 2, Ended: 1}, r.Refs[gc.RefMount])
-	live := gc.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}
-	require.Equal(gc.MountCounts{Live: 1, WithoutKeepAlive: 1, PinnedManifests: 1, Revisions: 1, Samples: map[string][]gc.MountSample{
+	require.Equal(&collector.RefCounts{Refs: 2, Roots: 2, Ended: 1}, r.Refs[collector.RefMount])
+	live := collector.MountSample{Details: liveDetails.String(), Host: "host-a", User: "u"}
+	require.Equal(collector.MountCounts{Live: 1, WithoutKeepAlive: 1, PinnedManifests: 1, Revisions: 1, Samples: map[string][]collector.MountSample{
 		"without_keepalive": {live},
 	}}, r.LiveMounts)
 }
@@ -723,6 +724,6 @@ func TestDryRunGC_CountsBrokenInputs(t *testing.T) {
 	require.Equal(int64(1), r.LiveMounts.Errors)
 	require.Len(r.LiveMounts.Samples["not_found"], 2)
 	require.Equal(int64(1), r.Objects.TouchOnly)
-	require.Equal(&gc.MapCounts{Rows: 1}, r.Maps[gc.MapMalformed])
+	require.Equal(&collector.MapCounts{Rows: 1}, r.Maps[collector.MapMalformed])
 	requireReachable(t, res, true, details)
 }

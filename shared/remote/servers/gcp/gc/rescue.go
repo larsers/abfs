@@ -34,9 +34,9 @@ type Rescuer struct {
 
 func NewRescuer(client *bigtable.Client) *Rescuer {
 	return &Rescuer{
-		objects:        client.Open(objectsTable),
+		objects:        client.Open(ObjectsTable),
 		gcTable:        client.Open(TableName),
-		retryWait:      firstRetryWait,
+		retryWait:      FirstRetryWait,
 		attemptTimeout: touchWriteTimeout,
 	}
 }
@@ -84,7 +84,7 @@ func (r *Rescuer) Rescue(ctx context.Context, key Hash, condemned []byte) (bool,
 func (r *Rescuer) clear(ctx context.Context, row string, condemned []byte) (bool, error) {
 	del := bigtable.NewMutation()
 	del.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
-	mut := bigtable.NewCondMutation(markerPredicate(condemned), del, nil)
+	mut := bigtable.NewCondMutation(MarkerPredicate(condemned), del, nil)
 	var matched bool
 	err := r.retry(ctx, func(ctx context.Context) error {
 		return r.objects.Apply(ctx, row, mut, bigtable.GetCondMutationResult(&matched))
@@ -97,10 +97,10 @@ func (r *Rescuer) marker(ctx context.Context, row string) (bool, []byte, error) 
 	err := r.retry(ctx, func(ctx context.Context) error {
 		var err error
 		res, err = r.objects.ReadRow(ctx, row, bigtable.RowFilter(bigtable.ChainFilters(
-			bigtable.FamilyFilter(objectsMetaFamily+"|"+ObjectsFamily), bigtable.LatestNFilter(1))))
+			bigtable.FamilyFilter(ObjectsMetaFamily+"|"+ObjectsFamily), bigtable.LatestNFilter(1))))
 		return err
 	})
-	if err != nil || len(res[objectsMetaFamily]) == 0 {
+	if err != nil || len(res[ObjectsMetaFamily]) == 0 {
 		return false, nil, err
 	}
 	for _, item := range res[ObjectsFamily] {
