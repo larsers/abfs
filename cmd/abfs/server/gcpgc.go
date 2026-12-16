@@ -91,15 +91,20 @@ func (s *gcServer) check() error {
 	return requireStoreFlags(s.opts.ProjectID, s.opts.InstanceID, s.opts.BucketName)
 }
 
-// open creates a read-only server: a command's reads must not rescue or count
-// as a use, or a command would keep what it reads.
-func (s *gcServer) open(ctx context.Context) (*gcp.GCPServer, error) {
+// open creates a read-only server and returns it with its clients: a command's
+// reads must not rescue or count as a use, or a command would keep what it reads.
+func (s *gcServer) open(ctx context.Context) (*gcp.GCPServer, *gcp.GCClients, error) {
 	s.setOpts()
 	server, err := gcp.New(ctx, &s.opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create the ABFS GCP server: %w", err)
+		return nil, nil, fmt.Errorf("failed to create the ABFS GCP server: %w", err)
 	}
-	return server, nil
+	clients, err := server.GCClients()
+	if err != nil {
+		closeServer(server)
+		return nil, nil, err
+	}
+	return server, clients, nil
 }
 
 type gcpGCBackfillCmd struct {
@@ -135,12 +140,12 @@ func (c *gcpGCBackfillCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 	checkAppProfile(ctx, &c.server.opts)
-	server, err := c.server.open(ctx)
+	server, clients, err := c.server.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeServer(server)
-	stats, err := server.BackfillGC(ctx, &c.opts)
+	stats, err := gc.Backfill(ctx, clients.Bigtable, server, &c.opts)
 	if stats != nil {
 		printBackfillStats(stats, c.opts.DryRun)
 	}
@@ -442,20 +447,22 @@ func (c *gcpGCRunCmd) run(ctx context.Context, fl *pflag.FlagSet) (*gc.Report, e
 	if c.delete && len(profile.Problems) > 0 {
 		return nil, fmt.Errorf("the Bigtable app profile %s does not fit a delete cycle: %s", profile.ID, strings.Join(profile.Problems, "; "))
 	}
-	server, err := c.server.open(ctx)
+	server, clients, err := c.server.open(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer closeServer(server)
 	o := &c.server.opts
+	bucket := clients.Storage.Bucket(o.BucketName)
 	var res *gc.Result
 	switch {
 	case c.delete:
-		res, err = server.DeleteGC(ctx, o.BucketName, server.GCInstanceChecks(o.ProjectID, o.BtInstance), &c.opts)
+		checks := gc.NewInstanceChecks(o.ProjectID, o.BtInstance, clients.Bigtable)
+		res, err = gc.Delete(ctx, clients.Spanner, clients.Bigtable, bucket, server, checks, &c.opts)
 	case c.condemn:
-		res, err = server.CondemnGC(ctx, o.BucketName, &c.opts.CondemnOpts)
+		res, err = gc.Condemn(ctx, clients.Spanner, clients.Bigtable, bucket, server, &c.opts.CondemnOpts)
 	default:
-		res, err = server.DryRunGC(ctx, &c.opts.DryRunOpts)
+		res, err = gc.DryRun(ctx, clients.Spanner, clients.Bigtable, server, &c.opts.DryRunOpts)
 	}
 	if res == nil {
 		return nil, err
@@ -514,12 +521,12 @@ func (c *gcpGCUndoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 	checkAppProfile(ctx, &c.server.opts)
-	server, err := c.server.open(ctx)
+	server, clients, err := c.server.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeServer(server)
-	rep, err := server.UndoGC(ctx, c.server.opts.BucketName, &c.opts)
+	rep, err := gc.Undo(ctx, clients.Spanner, clients.Bigtable, clients.Storage.Bucket(c.server.opts.BucketName), &c.opts)
 	if rep != nil {
 		printUndo(rep)
 	}
@@ -613,12 +620,12 @@ func (c *gcpGCWalkCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	if err := c.server.check(); err != nil {
 		return err
 	}
-	server, err := c.server.open(ctx)
+	server, _, err := c.server.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeServer(server)
-	res, err := server.WalkGC(ctx, &c.opts)
+	res, err := gc.Walk(ctx, server, &c.opts)
 	if err != nil {
 		return err
 	}

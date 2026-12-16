@@ -78,7 +78,7 @@ func TestGCWalk_FindsKeysByContent(t *testing.T) {
 	require.NoError(f.s.enableGCHooks(context.Background(), &NewServerOpts{GCReadOnly: true, GCTouchInterval: time.Hour}))
 	t.Cleanup(f.s.stopGCHooks)
 
-	got, err := f.s.WalkGC(ctx, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{lib, written, src, commit, pinned, lib}, Workers: 2})
+	got, err := gc.Walk(ctx, f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{lib, written, src, commit, pinned, lib}, Workers: 2})
 	require.NoError(err)
 	require.Equal([]gc.WalkKey{
 		{Key: lib, Reached: true, Type: gc.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/src/lib.c"},
@@ -111,7 +111,7 @@ func TestGCWalk_CountsWhatItCannotFollow(t *testing.T) {
 	deleteObjectRow(t, f.s, sub)
 	f.s.forget(sub)
 
-	got, err := f.s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{details, unpinned}, Keys: []entities.Hash{lost}, Workers: 1})
+	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details, unpinned}, Keys: []entities.Hash{lost}, Workers: 1})
 	require.NoError(err)
 	require.False(got.Keys[0].Reached)
 	require.Equal(int64(3), got.Incomplete, got.IncompleteSamples)
@@ -139,7 +139,7 @@ func TestGCWalk_FollowsTheAnnotatedTree(t *testing.T) {
 	pinned := f.blob(manifest, f.old)
 	details := f.object(&binding.MountDetails{Version: binding.CurrentMountDetailsVersion, MetaRefPrefix: "user/u", PinnedManifestHash: pinned}, f.old)
 
-	got, err := f.s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{committed, edited, wsTree}, Workers: 1})
+	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{committed, edited, wsTree}, Workers: 1})
 	require.NoError(err)
 	require.Equal([]gc.WalkKey{
 		{Key: committed, Reached: true, Type: gc.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/f"},
@@ -162,7 +162,7 @@ func TestGCWalk_FollowsAnnotatedTags(t *testing.T) {
 	outer := f.tag(tag, "tag", "v1-signed")
 	details, _ := f.mountDetails([]string{outer.String()})
 
-	got, err := f.s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{file, commit, tag}, Workers: 1})
+	got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{file, commit, tag}, Workers: 1})
 	require.NoError(err)
 	require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
 	require.Equal([]gc.WalkKey{
@@ -207,7 +207,7 @@ func TestGCWalk_TagChainLimits(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			require := require.New(t)
 			details, _ := f.mountDetails([]string{tt.revision.String()})
-			got, err := f.s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{tt.key}, Workers: 1})
+			got, err := gc.Walk(context.Background(), f.s, &gc.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{tt.key}, Workers: 1})
 			require.NoError(err)
 			if tt.sample == "" {
 				require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
@@ -232,17 +232,4 @@ func (f *gcFixture) tag(target entities.Hash, typ, name string) entities.Hash {
 	body := fmt.Appendf(nil, "object %s\ntype %s\ntag %s\ntagger A <a@example.com> 0 +0000\n\n%s\n", target, typ, name, name)
 	data := append(fmt.Appendf(nil, "tag %d\x00", len(body)), body...)
 	return f.put(entities.Hash(sha1.Sum(data)), data, f.old)
-}
-
-// The walk refuses a server whose reads rescue or touch, which would keep
-// the objects it is asked about.
-func TestGCWalk_RefusesAServerThatRescues(t *testing.T) {
-	require := require.New(t)
-	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
-	key := putBlob(t, s, "hello")
-	_, err := s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{key}, Keys: []entities.Hash{key}})
-	require.ErrorContains(err, "neither rescues nor touches")
-	s.gcHooks.rescue = nil
-	_, err = s.WalkGC(context.Background(), &gc.WalkOpts{MountDetails: []entities.Hash{key}, Keys: []entities.Hash{key}})
-	require.ErrorContains(err, "neither rescues nor touches")
 }

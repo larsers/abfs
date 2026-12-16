@@ -105,7 +105,7 @@ func (f *condemnFixture) condemn(o *gc.CondemnOpts) (*gc.Result, error) {
 	if o == nil {
 		o = f.opts()
 	}
-	return f.s.CondemnGC(context.Background(), f.bucket, o)
+	return gc.Condemn(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), f.s, o)
 }
 
 // markerCells returns the values of every cell of abfsgc:condemned of key, all
@@ -368,7 +368,7 @@ func TestDryRunGC_PlansFromMarkers(t *testing.T) {
 	require.NoError(err)
 	o := gc.DefaultDryRunOpts()
 	o.Shards = 3
-	res, err := f.s.DryRunGC(ctx, &o)
+	res, err := gc.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
 	require.NoError(err)
 	plan := res.Report.Delete.Plan
 	require.Zero(plan.Candidates)
@@ -379,7 +379,7 @@ func TestDryRunGC_PlansFromMarkers(t *testing.T) {
 	require.False(plan.Lists[0].Eligible)
 
 	ageList(t, f.s, 1, 89*time.Hour)
-	res, err = f.s.DryRunGC(ctx, &o)
+	res, err = gc.DryRun(ctx, f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, &o)
 	require.NoError(err)
 	require.Equal(int64(1), res.Report.Delete.Plan.Candidates)
 	require.Equal(int64(1), res.Report.Delete.Plan.WouldDelete)
