@@ -48,6 +48,10 @@ func (b writeBudget) attempt(ctx context.Context) (context.Context, context.Canc
 	return actx, cancel, nil
 }
 
+func retryWith(ctx context.Context, wait time.Duration, b writeBudget, f func(ctx context.Context) error) error {
+	return RetryWith(ctx, wait, b.attempt, f)
+}
+
 // stream returns the context of a streamed write, which ends after the deadline
 // plus the time to send the bytes written so far at streamRate.
 func (b writeBudget) stream(ctx context.Context) (_ context.Context, wrap func(w io.Writer) io.Writer, stop func(), _ error) {

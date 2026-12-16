@@ -186,7 +186,7 @@ func TestEdgeWriter_AttemptDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	calls := 0
-	w := &EdgeWriter{budget: writeBudget{deadline: 50 * time.Millisecond}, apply: func(ctx context.Context, row string, m *bigtable.Mutation) error {
+	w := &EdgeWriter{WriteDeadline: 50 * time.Millisecond, apply: func(ctx context.Context, row string, m *bigtable.Mutation) error {
 		calls++
 		if calls == 1 {
 			<-ctx.Done()

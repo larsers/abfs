@@ -113,30 +113,5 @@ func (r *Rescuer) marker(ctx context.Context, row string) (bool, []byte, error) 
 
 // retry bounds each attempt so that a stalled write cannot land after the rescue gave up.
 func (r *Rescuer) retry(ctx context.Context, f func(ctx context.Context) error) error {
-	return retryWith(ctx, r.retryWait, writeBudget{deadline: r.attemptTimeout}, f)
-}
-
-// Retry calls f with the retries of the collector writes.
-func Retry(ctx context.Context, f func() error) error {
-	return retryWith(ctx, firstRetryWait, writeBudget{}, func(context.Context) error { return f() })
-}
-
-func retryWith(ctx context.Context, wait time.Duration, b writeBudget, f func(ctx context.Context) error) error {
-	for attempt := 1; ; attempt++ {
-		actx, cancel, err := b.attempt(ctx)
-		if err != nil {
-			return err
-		}
-		err = f(actx)
-		cancel()
-		if err == nil || attempt == writeAttempts || !retryable(ctx, err) {
-			return err
-		}
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return err
-		}
-		wait = min(2*wait, maxRetryWait)
-	}
+	return RetryWith(ctx, r.retryWait, attemptDeadline(r.attemptTimeout), f)
 }

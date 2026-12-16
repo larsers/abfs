@@ -17,14 +17,11 @@ package gc
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"cloud.google.com/go/bigtable"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
@@ -42,16 +39,14 @@ const (
 	LinksColumn       = "links"
 	TypeColumn        = "type"
 	VersionColumn     = "ver"
-	writeAttempts     = 6
-	firstRetryWait    = 100 * time.Millisecond
-	maxRetryWait      = 2 * time.Second
 )
 
 // EdgeWriter writes the gc rows of objects.
 type EdgeWriter struct {
-	apply     func(ctx context.Context, row string, m *bigtable.Mutation) error
-	retryWait time.Duration
-	budget    writeBudget
+	// WriteDeadline bounds one attempt of a write; zero leaves it to the context.
+	WriteDeadline time.Duration
+	apply         func(ctx context.Context, row string, m *bigtable.Mutation) error
+	retryWait     time.Duration
 }
 
 func NewEdgeWriter(client *bigtable.Client) *EdgeWriter {
@@ -108,25 +103,10 @@ func (w *EdgeWriter) write(ctx context.Context, key Hash, typ string, edges []Ha
 	// The library does not retry server-timestamp mutations. A retry here only
 	// moves the first write time later, which keeps the object longer.
 	row := key.String()
-	if err := retryWith(ctx, w.retryWait, w.budget, func(actx context.Context) error { return w.apply(actx, row, mut) }); err != nil {
+	if err := RetryWith(ctx, w.retryWait, attemptDeadline(w.WriteDeadline), func(actx context.Context) error { return w.apply(actx, row, mut) }); err != nil {
 		return fmt.Errorf("failed to write the gc row of %s: %v", key, err) //nolint:errorlint // a missing table must not reach the client as a missing object
 	}
 	return nil
-}
-
-// retryable reports whether err is transient; an attempt deadline is while ctx lives.
-func retryable(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	switch status.Code(err) {
-	case codes.Unavailable, codes.Aborted, codes.DeadlineExceeded, codes.ResourceExhausted:
-		return true
-	}
-	return false
 }
 
 func versionBytes(v int64) []byte {

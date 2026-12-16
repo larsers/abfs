@@ -104,7 +104,7 @@ func Backfill(ctx context.Context, client *bigtable.Client, objects remote.Remot
 		return nil, err
 	}
 	writer := NewEdgeWriter(client)
-	writer.budget = writeBudget{deadline: o.WriteDeadline}
+	writer.WriteDeadline = o.WriteDeadline
 	b := &backfill{
 		objectsTable: client.Open(objectsTable),
 		gcTable:      client.Open(TableName),
