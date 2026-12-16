@@ -16,7 +16,10 @@ package gc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -144,4 +147,15 @@ func pruneServers(ctx context.Context, client *spanner.Client, before time.Time)
 		return 0, fmt.Errorf("failed to delete the old GC servers: %w", err)
 	}
 	return n, nil
+}
+
+// NewReplicaID returns the host name with a random suffix, new for each process.
+func NewReplicaID() string {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return host + "-" + hex.EncodeToString(b)
 }

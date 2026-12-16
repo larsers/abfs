@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/google/abfs/binding"
@@ -181,4 +182,14 @@ func UnpackEdges(b []byte) ([]Hash, error) {
 		copy(edges[i][:], b[i*entities.HashSize:])
 	}
 	return edges, nil
+}
+
+// TypeNames returns the object types the garbage collector knows, sorted.
+func TypeNames() []string {
+	names := []string{string(entities.ObjectTypeBlob)}
+	for t := range maps.Keys(objects.Factory) {
+		names = append(names, string(t))
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }

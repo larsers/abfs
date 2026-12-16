@@ -16,7 +16,6 @@ package gc
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -335,10 +334,6 @@ func (c *condemner) clearRecords(ctx context.Context, lease *Lease, res *Result)
 	r.Condemn.RecordsCleared = true
 	log.Printf("Warning: GC cycle %d found %d objects without a gc row, which a server without --gc wrote; it deleted the records of every condemned list, so that every marker is written again and held anew", r.Cycle, n)
 	return nil
-}
-
-func markerValue(cycle int64) []byte {
-	return binary.BigEndian.AppendUint64(nil, uint64(cycle))
 }
 
 // mark sets the condemn marker of nodes to cycle. The mutation deletes the

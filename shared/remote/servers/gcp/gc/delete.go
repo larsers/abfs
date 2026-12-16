@@ -391,16 +391,6 @@ func conditionalDelete(predicate bigtable.Filter, onMatch bool) *bigtable.Mutati
 	return bigtable.NewCondMutation(predicate, nil, del)
 }
 
-func markerPredicate(marker []byte) bigtable.Filter {
-	end := append(append([]byte{}, marker...), 0)
-	return bigtable.ChainFilters(
-		bigtable.FamilyFilter(ObjectsFamily),
-		bigtable.ColumnFilter(CondemnedColumn),
-		bigtable.LatestNFilter(1),
-		bigtable.ValueRangeFilter(append([]byte{}, marker...), end),
-	)
-}
-
 func newerCellPredicate(family, column string, t time.Time) bigtable.Filter {
 	filters := []bigtable.Filter{bigtable.FamilyFilter(family)}
 	if column != "" {

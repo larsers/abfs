@@ -16,7 +16,6 @@ package gc
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -78,14 +77,6 @@ func readKeyStates(ctx context.Context, bt *bigtable.Client, keys []Hash) ([]key
 		}
 	}
 	return states, nil
-}
-
-// markerCycle returns the cycle of a condemn marker, or -1 for an invalid one.
-func markerCycle(marker []byte) int64 {
-	if len(marker) != 8 {
-		return -1
-	}
-	return int64(binary.BigEndian.Uint64(marker))
 }
 
 // KeyReport explains the state of one key.

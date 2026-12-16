@@ -49,7 +49,7 @@ func windowStart(snapshot time.Time, grace time.Duration) time.Time {
 	return snapshot.Add(-grace - clockSkewMargin)
 }
 
-func (s *Server) mayHaveRun(start time.Time) bool {
+func mayHaveRun(s *Server, start time.Time) bool {
 	if !s.StoppedAt.IsZero() {
 		return !s.StoppedAt.Before(start)
 	}
@@ -59,7 +59,7 @@ func (s *Server) mayHaveRun(start time.Time) bool {
 func (e *serverEvidence) inWindow(start time.Time) []Server {
 	var in []Server
 	for _, s := range e.servers {
-		if s.mayHaveRun(start) {
+		if mayHaveRun(&s, start) {
 			in = append(in, s)
 		}
 	}

@@ -24,37 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const (
-	adminCallTimeout = time.Minute
-	// setupCheckRow never exists; the setup probes read and write it.
-	setupCheckRow = "abfs-setup-check"
-)
-
-// CheckTables checks the table abfsgc and, unless readOnly, the family abfsgc of
-// the objects table with a write that changes nothing: reads ignore an unknown family.
-func CheckTables(ctx context.Context, bt *bigtable.Client, readOnly bool) error {
-	if _, err := bt.Open(TableName).ReadRow(ctx, setupCheckRow); err != nil {
-		return fmt.Errorf("cannot read Bigtable table %s: %w", TableName, err)
-	}
-	if readOnly {
-		return nil
-	}
-	mut := bigtable.NewMutation()
-	mut.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
-	if err := bt.Open(objectsTable).Apply(ctx, setupCheckRow, mut); err != nil {
-		return fmt.Errorf("cannot use column family %s of Bigtable table %s: %w", ObjectsFamily, objectsTable, err)
-	}
-	return nil
-}
-
-// ProbeConditionalWrite sends a conditional write that changes nothing; it is not retried.
-func ProbeConditionalWrite(ctx context.Context, bt *bigtable.Client) error {
-	predicate := bigtable.ChainFilters(bigtable.FamilyFilter(ObjectsFamily), bigtable.ColumnFilter(CondemnedColumn))
-	del := bigtable.NewMutation()
-	del.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
-	mut := bigtable.NewCondMutation(predicate, del, nil)
-	return bt.Open(objectsTable).Apply(ctx, setupCheckRow, mut)
-}
+const adminCallTimeout = time.Minute
 
 // InstanceChecks reads what a delete cycle needs to know about the Bigtable instance.
 type InstanceChecks interface {

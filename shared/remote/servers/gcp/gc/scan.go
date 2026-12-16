@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -28,7 +27,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/objects"
 )
 
 const (
@@ -39,18 +37,8 @@ const (
 // A node stores its type as an index into typeNames.
 var typeNames, typeIndex = knownTypes()
 
-// TypeNames returns the object types the collector knows, sorted.
-func TypeNames() []string {
-	return slices.Clone(typeNames)
-}
-
 func knownTypes() ([]string, map[string]uint8) {
-	names := []string{string(entities.ObjectTypeBlob)}
-	for t := range maps.Keys(objects.Factory) {
-		names = append(names, string(t))
-	}
-	slices.Sort(names)
-	names = slices.Compact(names)
+	names := TypeNames()
 	if len(names) > 255 {
 		panic("too many object types for the GC")
 	}
