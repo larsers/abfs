@@ -109,6 +109,8 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE file-based --local-d
 
 </details>
 
+The CAS server can also be a remote cache for Bazel, see [REAPI.md](REAPI.md).
+
 #### Require authentication
 
 With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. It can also accept [agents](#accept-google-cloud-agents) and the users of a [company login service](#accept-a-company-login-service). Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
