@@ -145,10 +145,6 @@ type ConfigOptional struct {
 
 	GCKeepAlive              *bool          `yaml:"gc-keepalive,omitempty" json:",omitempty"`
 	GCKeepAliveTouchInterval *time.Duration `yaml:"gc-keepalive-touch-interval,omitempty" json:",omitempty"`
-	// ObsoleteGCKeepAliveRefInterval accepts the gc-keepalive-ref-interval key
-	// of older configs, so that they still load. The value is ignored: the
-	// interval is fixed at GCKeepAliveRefInterval.
-	ObsoleteGCKeepAliveRefInterval *time.Duration `yaml:"gc-keepalive-ref-interval,omitempty" json:"-"`
 
 	SetupIgnoreEvalCacheRegex *string  `yaml:"setup.ignore-eval-cache-regex,omitempty" json:",omitempty"`
 	SetupLogMismatches        *bool    `yaml:"setup.log-mismatches,omitempty" json:",omitempty"`
