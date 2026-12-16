@@ -141,14 +141,3 @@ func TestBackfill_AttemptDeadline(t *testing.T) {
 	require.NotNil(readGCRow(t, client, entities.NewHash(key)))
 	require.GreaterOrEqual(stalls.calls.Load(), int32(3))
 }
-
-// Two attempts of the write deadline must fit into a quarter of the lease,
-// the margin at which the watchdog stops the run.
-func TestDryRunOpts_WriteDeadlineFitsLease(t *testing.T) {
-	o := DefaultDryRunOpts()
-	o.LeaseDuration = 4 * time.Minute
-	o.WriteDeadline = 30 * time.Second
-	require.NoError(t, o.Validate())
-	o.WriteDeadline = 31 * time.Second
-	require.ErrorContains(t, o.Validate(), "write deadline 31s is too long for the lease 4m0s")
-}

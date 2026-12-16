@@ -93,3 +93,43 @@ func TestServerReplicas(t *testing.T) {
 	require.Equal(t, int64(1), rep.Stale)
 	require.Equal(t, map[string]int64{"srv-0": 1, "srv-1": 1, "srv-3": 1, "srv-5": 1}, rep.RowsPerHost)
 }
+
+// The replica range of an autoscaled fleet counts the hosts of both tables,
+// and its maximum is optional.
+func TestReplicaCounts(t *testing.T) {
+	now := time.Now()
+	live := func(n int, prefix string) []gc.Server {
+		var rows []gc.Server
+		for i := range n {
+			rows = append(rows, gc.Server{ID: prefix + string(rune('a'+i)) + "-x", GC: true, Version: gc.ExtractorVersion, TouchInterval: 36 * time.Hour, CacheTTL: 6 * time.Hour, LastSeen: now})
+		}
+		return rows
+	}
+	tests := []struct {
+		name               string
+		hosts              int
+		expected, min, max int
+		want               string
+	}{
+		{"exact", 3, 3, 0, 0, ""},
+		{"exact, one more", 4, 3, 0, 0, "4 server hosts write a GC heartbeat, but 3 are expected"},
+		{"below the minimum", 1, 0, 2, 0, "1 server hosts write a GC heartbeat, but at least 2 are expected"},
+		{"at the minimum", 2, 0, 2, 0, ""},
+		{"13 hosts and no maximum", 13, 0, 2, 0, ""},
+		{"above the maximum", 12, 0, 2, 11, "12 server hosts write a GC heartbeat, but at most 11 are expected"},
+		{"at the maximum", 11, 0, 2, 11, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := DefaultCondemnOpts()
+			o.ExpectedReplicas, o.MinReplicas, o.MaxReplicas = tt.expected, tt.min, tt.max
+			rep := checkReplicas(live(tt.hosts, "srv-"), now, &o.DryRunOpts)
+			got := replicaCountProblems(&rep, &o)
+			if tt.want == "" {
+				require.Empty(t, got)
+				return
+			}
+			require.Equal(t, []string{tt.want}, got)
+		})
+	}
+}
