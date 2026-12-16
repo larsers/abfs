@@ -44,6 +44,7 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
@@ -71,6 +72,7 @@ type serverCmd struct {
 	aclEnabled       bool
 	aclFile          string
 	authEnabled      bool
+	reapiEnabled     bool
 	logSampleRate    float64
 
 	authFlagsChecked bool
@@ -85,7 +87,7 @@ func NewCmd(rootCmd *root.RootCmd) *serverCmd {
 func (c *serverCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:        "server",
-		Usage:       "[-p <port>] [--http-port <port>] [--no-link-validation] [--no-hash-validation] [--ares-enabled] [--max-connection-age <duration>] [--tls-cert-file <path>] [--tls-key-file <path>]",
+		Usage:       "[-p <port>] [--http-port <port>] [--no-link-validation] [--no-hash-validation] [--ares-enabled] [--reapi-enabled] [--max-connection-age <duration>] [--tls-cert-file <path>] [--tls-key-file <path>]",
 		Aliases:     []string{},
 		Desc:        `Start ABFS server for blobs, objects and map results.`,
 		Subcommands: c.subcommands(),
@@ -102,6 +104,7 @@ func (c *serverCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.DurationVar(&c.maxConnectionAge, "max-connection-age", 0, "A duration for the maximum amount of time a connection may exist before it will be closed by sending a GoAway. Supports units like '1h', '30m', '1s'. Default is 0 (no limit).")
 	// TODO: override hashpath or some other solution for local testing?
 	fl.BoolVar(&c.aresEnabled, "ares-enabled", false, fmt.Sprintf("Polls the hashpath %q for the list of ARES servers to proxy to", aresgrpc.ConfigARESServersHashPath))
+	fl.BoolVar(&c.reapiEnabled, "reapi-enabled", false, "Serve the cache services of the Remote Execution API on the same port, for clients such as Bazel")
 	fl.StringVar(&c.tlsCertFile, "tls-cert-file", "", "Path to the TLS certificate file")
 	fl.StringVar(&c.tlsKeyFile, "tls-key-file", "", "Path to the TLS key file")
 	fl.StringSliceVar(&c.authAudiences, "auth-audience", nil, "The comma-separated audiences of the ID tokens to accept with --auth-enabled: the auth-audience of clients with auth-type gcpsa, and the OAuth client ID of the application default credentials of clients with auth-type gcpuser. '*' accepts a token made for any service")
@@ -197,6 +200,12 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create grpc server: %w", err)
+	}
+
+	if c.reapiEnabled {
+		// The composed server applies the same access checks and logging as for ABFS clients.
+		reapi.New(composedServer).Register(s)
+		log.Printf("Serving the Remote Execution API cache")
 	}
 
 	var wg sync.WaitGroup
