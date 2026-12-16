@@ -17,21 +17,129 @@ package gcp
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 
+	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
+type rescuePath int
+
 const (
+	pathHeaders rescuePath = iota
+	pathValidation
+	pathPutObject
+	pathGetObject
+	pathMapResults
+	numRescuePaths
+)
+
+var rescuePathNames = [numRescuePaths]string{"headers", "validation", "put_object", "get_object", "map_results"}
+
+// rescueCondemned returns casdb.ErrNotFound when the collector deleted hdr.
+func (s *GCPServer) rescueCondemned(ctx context.Context, path rescuePath, hdr *ObjectHeader) (bool, error) {
+	if hdr.Condemned == nil || s.gcHooks.rescue == nil {
+		return false, nil
+	}
+	req := newRequestID(ctx)
+	err := s.rescueOne(ctx, path, req, hdr)
+	if err == nil {
+		s.gcHooks.rescueLog.call(ctx, path, req, 1, 1, 0)
+	} else if !errors.Is(err, casdb.ErrNotFound) {
+		s.gcHooks.rescueLog.call(ctx, path, req, 1, 0, 1)
+	}
+	return err == nil, err
+}
+
+func (s *GCPServer) rescueOne(ctx context.Context, path rescuePath, req string, hdr *ObjectHeader) error {
+	g := &s.gcHooks
+	condemned := hdr.Condemned
+	live, err := g.rescue(ctx, hdr.Id, condemned)
+	if err != nil {
+		g.rescueFailures[path].Add(1)
+		return err
+	}
+	if !live {
+		g.rescuesLost[path].Add(1)
+		g.rescueLog.lost(ctx, path, req, hdr)
+		return casdb.ErrNotFound
+	}
+	g.rescues[path][rescueType(hdr.Type)].Add(1)
+	g.rescueLog.object(path, req, hdr, condemned)
+	hdr.Condemned = nil
+	return nil
+}
+
+// rescueHeaders runs every rescue even after a failure, so that a retry finds
+// only the failed ones still condemned.
+func (s *GCPServer) rescueHeaders(ctx context.Context, path rescuePath, hdrs []*ObjectHeader) ([]*ObjectHeader, map[entities.Hash]bool, error) {
+	if s.gcHooks.rescue == nil {
+		return hdrs, nil, nil
+	}
+	gone := make([]bool, len(hdrs))
+	done := make([]bool, len(hdrs))
+	var rescued, failed atomic.Int64
+	var g errgroup.Group
+	g.SetLimit(rescueWorkers)
+	var req string
+	for i, h := range hdrs {
+		if h.Condemned == nil {
+			continue
+		}
+		if req == "" {
+			req = newRequestID(ctx)
+		}
+		g.Go(func() error {
+			err := s.rescueOne(ctx, path, req, h)
+			switch {
+			case err == nil:
+				rescued.Add(1)
+				done[i] = true
+			case errors.Is(err, casdb.ErrNotFound):
+				gone[i] = true
+				return nil
+			default:
+				failed.Add(1)
+			}
+			return err
+		})
+	}
+	err := g.Wait()
+	s.gcHooks.rescueLog.call(ctx, path, req, len(hdrs), int(rescued.Load()), int(failed.Load()))
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys map[entities.Hash]bool
+	live := hdrs[:0]
+	for i, h := range hdrs {
+		if done[i] {
+			if keys == nil {
+				keys = make(map[entities.Hash]bool)
+			}
+			keys[h.Id] = true
+		}
+		if !gone[i] {
+			live = append(live, h)
+		}
+	}
+	return live, keys, nil
+}
+
+const (
+	rescueWorkers   = 32
 	rescueKeyLines  = 100
 	rescueCallLines = 100
 	rescueLogWindow = time.Minute
