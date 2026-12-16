@@ -64,13 +64,6 @@ func newDeleteCase() *deleteCase {
 	}
 }
 
-func liveServer(id string, now time.Time) gc.Server {
-	return gc.Server{
-		ID: id, Version: gc.ExtractorVersion, GC: true, TouchInterval: 36 * time.Hour, CacheTTL: 6 * time.Hour,
-		HeartbeatInterval: 5 * time.Minute, LinkValidation: true, LastSeen: now.Add(-time.Minute),
-	}
-}
-
 // stoppedServer is a server that stopped cleanly at stopped.
 func stoppedServer(id string, stopped time.Time) gc.Server {
 	s := liveServer(id, stopped)

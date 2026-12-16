@@ -147,13 +147,6 @@ func (f *stepFixture) deleter(lease *Lease, change func(o *DeleteOpts)) *deleter
 	return &deleter{opts: &o, bt: f.client, bucket: f.bucket, budget: writeBudget{deadline: o.WriteDeadline, lease: lease}, rep: &DeleteReport{}}
 }
 
-// farLease is a lease that does not expire during a test.
-func farLease() *Lease {
-	l := &Lease{Epoch: 3}
-	l.expiry.Store(time.Now().Add(time.Hour).UnixNano())
-	return l
-}
-
 func (f *stepFixture) rowExists(table string, key string) bool {
 	f.t.Helper()
 	row, err := f.client.Open(table).ReadRow(context.Background(), key)

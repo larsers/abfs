@@ -180,3 +180,10 @@ func TestServerEvidence_ListCacheTTL(t *testing.T) {
 		fmt.Sprintf("server older-0-aa follows the GC rules of version %d, older than version %d of this collector", gc.ExtractorVersion-1, gc.ExtractorVersion),
 	}, reasons)
 }
+
+func liveServer(id string, now time.Time) gc.Server {
+	return gc.Server{
+		ID: id, Version: gc.ExtractorVersion, GC: true, TouchInterval: 36 * time.Hour, CacheTTL: 6 * time.Hour,
+		HeartbeatInterval: 5 * time.Minute, LinkValidation: true, LastSeen: now.Add(-time.Minute),
+	}
+}
