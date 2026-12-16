@@ -16,8 +16,13 @@ package collector
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"sync"
 	"time"
+
+	"cloud.google.com/go/bigtable"
 
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
@@ -88,4 +93,105 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 	w.n += int64(n)
 	w.timer.Reset(time.Until(w.start.Add(w.deadline + time.Duration(float64(w.n)/streamRate*float64(time.Second)))))
 	return n, err
+}
+
+// applyBulk applies mut to rows and retries the rows that fail with a
+// transient error.
+func applyBulk(ctx context.Context, b writeBudget, table *bigtable.Table, rows []string, mut *bigtable.Mutation) error {
+	wait := gc.FirstRetryWait
+	for attempt := 1; ; attempt++ {
+		muts := make([]*bigtable.Mutation, len(rows))
+		for i := range muts {
+			muts[i] = mut
+		}
+		actx, cancel, err := b.attempt(ctx)
+		if err != nil {
+			return err
+		}
+		errs, err := table.ApplyBulk(actx, rows, muts)
+		cancel()
+		var retry []string
+		var last error
+		if err != nil {
+			if !gc.Retryable(ctx, err) {
+				return err
+			}
+			retry, last = rows, err
+		}
+		for i, e := range errs {
+			switch {
+			case e == nil:
+			case !gc.Retryable(ctx, e):
+				return fmt.Errorf("failed to write row %s: %w", rows[i], e)
+			default:
+				retry, last = append(retry, rows[i]), e
+			}
+		}
+		if len(retry) == 0 {
+			return nil
+		}
+		if attempt == gc.WriteAttempts {
+			return fmt.Errorf("%d rows failed after %d attempts: %w", len(retry), attempt, last)
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		wait = min(2*wait, gc.MaxRetryWait)
+		rows = retry
+	}
+}
+
+// condApply reports in sent whether an attempt was sent, so whether the row
+// may have changed.
+func condApply(ctx context.Context, b writeBudget, table *bigtable.Table, row string, mut *bigtable.Mutation) (matched, sent bool, err error) {
+	err = retryWith(ctx, gc.FirstRetryWait, b, func(actx context.Context) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		sent = true
+		return table.Apply(actx, row, mut, bigtable.GetCondMutationResult(&matched))
+	})
+	return matched, sent, err
+}
+
+func stops(ctx context.Context, err error) bool {
+	return errors.Is(err, errLeaseExpiring) || (err != nil && ctx.Err() != nil)
+}
+
+type limiter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	next     time.Time
+}
+
+func newLimiter(rate float64) *limiter {
+	if rate <= 0 {
+		return nil
+	}
+	return &limiter{interval: time.Duration(float64(time.Second) / rate)}
+}
+
+func (l *limiter) wait(ctx context.Context, n int) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if l.next.Before(now) {
+		l.next = now
+	}
+	at := l.next
+	l.next = l.next.Add(time.Duration(n) * l.interval)
+	l.mu.Unlock()
+
+	timer := time.NewTimer(time.Until(at))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

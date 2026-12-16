@@ -101,3 +101,13 @@ func (t *rootTable) describe(r rootRef) *Root {
 	}
 	return nil
 }
+
+// The root classes besides the ref classes.
+const (
+	RootPinnedRevisions = "pinned-revisions"
+	RootRecent          = "recent"
+	rootMapPrefix       = "map-"
+	// RootPermanent holds the empty file and directory, which link
+	// validation needs and clients do not push.
+	RootPermanent = "permanent"
+)

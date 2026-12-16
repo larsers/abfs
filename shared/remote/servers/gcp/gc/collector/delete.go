@@ -36,8 +36,6 @@ import (
 )
 
 const (
-	DefaultDeleteRate    = 2000
-	DefaultDeleteWorkers = 32
 	// DeadlineReserve is what the chunk and delete steps leave before the
 	// deadline on top of the list and its markers: for the start of the
 	// process, the batches in flight when the steps stop, and the steps after
@@ -398,19 +396,6 @@ func newerCellPredicate(family, column string, t time.Time) bigtable.Filter {
 		filters = append(filters, bigtable.ColumnFilter(column))
 	}
 	return bigtable.ChainFilters(append(filters, bigtable.LatestNFilter(1), bigtable.TimestampRangeFilter(t, time.Time{}))...)
-}
-
-// condApply reports in sent whether an attempt was sent, so whether the row
-// may have changed.
-func condApply(ctx context.Context, b writeBudget, table *bigtable.Table, row string, mut *bigtable.Mutation) (matched, sent bool, err error) {
-	err = retryWith(ctx, gc.FirstRetryWait, b, func(actx context.Context) error {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		sent = true
-		return table.Apply(actx, row, mut, bigtable.GetCondMutationResult(&matched))
-	})
-	return matched, sent, err
 }
 
 func (s *step) rangeOf(key string) int {

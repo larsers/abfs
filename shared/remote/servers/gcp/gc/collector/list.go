@@ -342,69 +342,6 @@ func pruneLists(ctx context.Context, b writeBudget, bucket *storage.BucketHandle
 	return n, nil
 }
 
-// pruneRecords writes the pruned marker of a cycle before it deletes the records.
-// An unflagged record keeps its whole cycle, so an undo finds all of them.
-func pruneRecords(ctx context.Context, b writeBudget, bucket *storage.BucketHandle, state string, keep int) (int64, error) {
-	prefix := recordPrefixOf(state)
-	records := make(map[int64][]string)
-	kept := make(map[int64]bool)
-	oldest := wallNow().Add(-recordRetention)
-	it := bucket.Objects(ctx, &storage.Query{Prefix: prefix})
-	for {
-		attrs, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return 0, fmt.Errorf("failed to list the delete records under %s: %w", prefix, err)
-		}
-		c, rest, ok := strings.Cut(strings.TrimPrefix(attrs.Name, prefix), "/")
-		cycle, err := strconv.ParseInt(c, 10, 64)
-		if !ok || err != nil || rest == prunedMarker {
-			continue
-		}
-		records[cycle] = append(records[cycle], attrs.Name)
-		if !flaggedBefore(attrs, oldest) {
-			kept[cycle] = true
-		}
-	}
-	sorted := slices.Sorted(maps.Keys(records))
-	var n int64
-	for _, c := range sorted[:max(0, len(sorted)-keep)] {
-		if kept[c] {
-			continue
-		}
-		if err := writePrunedMarker(ctx, b, bucket, state, c); err != nil {
-			return n, err
-		}
-		for _, name := range records[c] {
-			if err := deleteObject(ctx, b, bucket.Object(name)); err != nil {
-				return n, fmt.Errorf("failed to delete the delete record %s: %w", name, err)
-			}
-			n++
-		}
-	}
-	return n, nil
-}
-
-// The flag write updates the record, so Updated is the time it was flagged.
-func flaggedBefore(attrs *storage.ObjectAttrs, oldest time.Time) bool {
-	return attrs.Metadata[chunksDoneMetadata] != "" && attrs.Updated.Before(oldest)
-}
-
-func writePrunedMarker(ctx context.Context, b writeBudget, bucket *storage.BucketHandle, state string, cycle int64) error {
-	name := prunedMarkerName(state, cycle)
-	err := retryWith(ctx, gc.FirstRetryWait, b, func(actx context.Context) error {
-		w := bucket.Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(actx)
-		w.Metadata = map[string]string{chunksDoneMetadata: strconv.FormatInt(cycle, 10)}
-		return w.Close()
-	})
-	if err != nil && !preconditionFailed(err) {
-		return fmt.Errorf("failed to mark the delete records of cycle %d as pruned: %w", cycle, err)
-	}
-	return nil
-}
-
 // deleteObject keeps each attempt within b, so it cannot delete after a lost lease.
 func deleteObject(ctx context.Context, b writeBudget, obj *storage.ObjectHandle) error {
 	err := retryWith(ctx, gc.FirstRetryWait, b, obj.Delete)

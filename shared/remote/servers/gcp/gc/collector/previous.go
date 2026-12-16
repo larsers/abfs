@@ -15,19 +15,12 @@
 package collector
 
 import (
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"time"
 
-	"cloud.google.com/go/bigtable"
 	"cloud.google.com/go/storage"
-
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
 // PreviousListReport reports how this mark found the keys of the last list.
@@ -145,57 +138,4 @@ func (c *condemner) reportPrevious(res *Result, cleared bitmap) *PreviousListRep
 		}
 	}
 	return rep
-}
-
-// clearMarked deletes the markers of live keys and writes them to the live list.
-// It races no delete: a delete never creates a row, a live key is no candidate.
-func (c *condemner) clearMarked(ctx context.Context, lease *Lease, res *Result, rep *CondemnReport) (bitmap, error) {
-	cleared := newBitmap(res.graph.size())
-	rows := make([]string, len(res.marked))
-	lines := make([]liveKey, len(res.marked))
-	for i, n := range res.marked {
-		cleared.set(n.id)
-		rows[i] = res.graph.key(n.id).String()
-		lines[i] = liveKey{Key: rows[i], Type: typeNames[res.graph.types[n.id]], Root: res.firstRoot(n.id), Marker: gc.MarkerCycle(res.markers[n.marker-1])}
-	}
-	if err := c.clearMarkers(ctx, rows); err != nil {
-		return nil, err
-	}
-	rep.Cleared = int64(len(rows))
-	if len(lines) == 0 {
-		return cleared, nil
-	}
-	name := listObjectName(c.opts.StateName, res.Report.Cycle) + liveSuffix
-	err := createObject(ctx, c.budget, c.bucket, name, runID(c.opts.Holder, lease.Epoch), "application/gzip", func(w io.Writer) error {
-		zw := gzip.NewWriter(w)
-		enc := json.NewEncoder(zw)
-		for i := range lines {
-			if err := enc.Encode(&lines[i]); err != nil {
-				return err
-			}
-		}
-		return zw.Close()
-	})
-	if err != nil {
-		return nil, err
-	}
-	rep.LiveList = name
-	return cleared, nil
-}
-
-func (c *condemner) clearMarkers(ctx context.Context, rows []string) error {
-	table := c.bt.Open(gc.ObjectsTable)
-	lim := newLimiter(c.opts.Rate)
-	mut := bigtable.NewMutation()
-	mut.DeleteCellsInColumn(gc.ObjectsFamily, gc.CondemnedColumn)
-	for lo := 0; lo < len(rows); lo += c.opts.BatchSize {
-		batch := rows[lo:min(lo+c.opts.BatchSize, len(rows))]
-		if err := lim.wait(ctx, len(batch)); err != nil {
-			return err
-		}
-		if err := applyBulk(ctx, c.budget, table, batch, mut); err != nil {
-			return fmt.Errorf("failed to clear the condemn markers of live objects: %w", err)
-		}
-	}
-	return nil
 }

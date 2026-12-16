@@ -15,9 +15,11 @@
 package collector
 
 import (
+	"compress/gzip"
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"slices"
 	"strings"
@@ -30,55 +32,6 @@ import (
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
-
-const (
-	DefaultCondemnRate  = 5000
-	DefaultKeepLists    = 7
-	DefaultCondemnBatch = 2000
-)
-
-// CondemnOpts sets a condemn cycle of the garbage collector.
-type CondemnOpts struct {
-	DryRunOpts
-	// ExpectedReplicas is the number of server hosts that must write a GC
-	// heartbeat. An autoscaled fleet sets MinReplicas and MaxReplicas instead.
-	ExpectedReplicas int
-	MinReplicas      int
-	MaxReplicas      int
-	// Rate is in rows per second; zero means no limit.
-	Rate      float64
-	KeepLists int
-	BatchSize int
-}
-
-// DefaultCondemnOpts returns the default options.
-func DefaultCondemnOpts() CondemnOpts {
-	return CondemnOpts{DryRunOpts: DefaultDryRunOpts(), Rate: DefaultCondemnRate, KeepLists: DefaultKeepLists}
-}
-
-// Validate checks the options.
-func (o *CondemnOpts) Validate() error {
-	if err := o.DryRunOpts.Validate(); err != nil {
-		return err
-	}
-	switch {
-	case !o.Consistency:
-		return errors.New("a condemn cycle needs the consistency check")
-	case o.ExpectedReplicas < 0 || o.MinReplicas < 0 || o.MaxReplicas < 0:
-		return fmt.Errorf("invalid expected replicas %d, min replicas %d or max replicas %d: they cannot be negative", o.ExpectedReplicas, o.MinReplicas, o.MaxReplicas)
-	case o.ExpectedReplicas == 0 && o.MinReplicas == 0:
-		return fmt.Errorf("invalid expected replicas %d: a condemn cycle needs the number of server hosts that run with GC, or the smallest number with min replicas", o.ExpectedReplicas)
-	case o.ExpectedReplicas > 0 && (o.MinReplicas > 0 || o.MaxReplicas > 0):
-		return errors.New("expected replicas excludes min and max replicas")
-	case o.MaxReplicas > 0 && o.MaxReplicas < o.MinReplicas:
-		return fmt.Errorf("invalid max replicas %d: it is below min replicas %d", o.MaxReplicas, o.MinReplicas)
-	case o.KeepLists <= 0:
-		return fmt.Errorf("invalid number of kept lists %d", o.KeepLists)
-	case o.Rate < 0 || o.BatchSize < 0:
-		return fmt.Errorf("invalid rate %g or batch size %d", o.Rate, o.BatchSize)
-	}
-	return nil
-}
 
 // CondemnReport reports the condemn step of a cycle.
 type CondemnReport struct {
@@ -362,50 +315,55 @@ func (c *condemner) mark(ctx context.Context, g *graph, nodes []sizedNode, cycle
 	return nil
 }
 
-// applyBulk applies mut to rows and retries the rows that fail with a
-// transient error.
-func applyBulk(ctx context.Context, b writeBudget, table *bigtable.Table, rows []string, mut *bigtable.Mutation) error {
-	wait := gc.FirstRetryWait
-	for attempt := 1; ; attempt++ {
-		muts := make([]*bigtable.Mutation, len(rows))
-		for i := range muts {
-			muts[i] = mut
-		}
-		actx, cancel, err := b.attempt(ctx)
-		if err != nil {
-			return err
-		}
-		errs, err := table.ApplyBulk(actx, rows, muts)
-		cancel()
-		var retry []string
-		var last error
-		if err != nil {
-			if !gc.Retryable(ctx, err) {
+// clearMarked deletes the markers of live keys and writes them to the live list.
+// It races no delete: a delete never creates a row, a live key is no candidate.
+func (c *condemner) clearMarked(ctx context.Context, lease *Lease, res *Result, rep *CondemnReport) (bitmap, error) {
+	cleared := newBitmap(res.graph.size())
+	rows := make([]string, len(res.marked))
+	lines := make([]liveKey, len(res.marked))
+	for i, n := range res.marked {
+		cleared.set(n.id)
+		rows[i] = res.graph.key(n.id).String()
+		lines[i] = liveKey{Key: rows[i], Type: typeNames[res.graph.types[n.id]], Root: res.firstRoot(n.id), Marker: gc.MarkerCycle(res.markers[n.marker-1])}
+	}
+	if err := c.clearMarkers(ctx, rows); err != nil {
+		return nil, err
+	}
+	rep.Cleared = int64(len(rows))
+	if len(lines) == 0 {
+		return cleared, nil
+	}
+	name := listObjectName(c.opts.StateName, res.Report.Cycle) + liveSuffix
+	err := createObject(ctx, c.budget, c.bucket, name, runID(c.opts.Holder, lease.Epoch), "application/gzip", func(w io.Writer) error {
+		zw := gzip.NewWriter(w)
+		enc := json.NewEncoder(zw)
+		for i := range lines {
+			if err := enc.Encode(&lines[i]); err != nil {
 				return err
 			}
-			retry, last = rows, err
 		}
-		for i, e := range errs {
-			switch {
-			case e == nil:
-			case !gc.Retryable(ctx, e):
-				return fmt.Errorf("failed to write row %s: %w", rows[i], e)
-			default:
-				retry, last = append(retry, rows[i]), e
-			}
-		}
-		if len(retry) == 0 {
-			return nil
-		}
-		if attempt == gc.WriteAttempts {
-			return fmt.Errorf("%d rows failed after %d attempts: %w", len(retry), attempt, last)
-		}
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		wait = min(2*wait, gc.MaxRetryWait)
-		rows = retry
+		return zw.Close()
+	})
+	if err != nil {
+		return nil, err
 	}
+	rep.LiveList = name
+	return cleared, nil
+}
+
+func (c *condemner) clearMarkers(ctx context.Context, rows []string) error {
+	table := c.bt.Open(gc.ObjectsTable)
+	lim := newLimiter(c.opts.Rate)
+	mut := bigtable.NewMutation()
+	mut.DeleteCellsInColumn(gc.ObjectsFamily, gc.CondemnedColumn)
+	for lo := 0; lo < len(rows); lo += c.opts.BatchSize {
+		batch := rows[lo:min(lo+c.opts.BatchSize, len(rows))]
+		if err := lim.wait(ctx, len(batch)); err != nil {
+			return err
+		}
+		if err := applyBulk(ctx, c.budget, table, batch, mut); err != nil {
+			return fmt.Errorf("failed to clear the condemn markers of live objects: %w", err)
+		}
+	}
+	return nil
 }

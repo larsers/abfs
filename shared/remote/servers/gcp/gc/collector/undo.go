@@ -303,36 +303,6 @@ func waitFence(ctx context.Context, lease *Lease, d time.Duration) (time.Duratio
 	}
 }
 
-type recordName struct {
-	name              string
-	cycle             int64
-	created           time.Time
-	level, rng, batch int
-}
-
-// parseRecordName parses <cycle>/<level>-<range>-<batch> or <cycle>/pruned.
-func parseRecordName(prefix string, attrs *storage.ObjectAttrs) (n recordName, pruned, ok bool) {
-	c, rest, found := strings.Cut(strings.TrimPrefix(attrs.Name, prefix), "/")
-	cycle, err := strconv.ParseInt(c, 10, 64)
-	if !found || err != nil {
-		return n, false, false
-	}
-	n = recordName{name: attrs.Name, cycle: cycle, created: attrs.Created}
-	if rest == prunedMarker {
-		return n, true, true
-	}
-	parts := strings.Split(rest, "-")
-	if len(parts) != 3 {
-		return n, false, false
-	}
-	for i, p := range []*int{&n.level, &n.rng, &n.batch} {
-		if *p, err = strconv.Atoi(parts[i]); err != nil {
-			return n, false, false
-		}
-	}
-	return n, false, true
-}
-
 // listRecords lists the delete records of cycle, deepest level first.
 func (u *undoer) listRecords(ctx context.Context, cycle int64) ([]recordName, error) {
 	prefix := recordPrefixOf(u.opts.StateName)

@@ -30,196 +30,11 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
 type Hash = entities.Hash
-
-const (
-	DefaultGrace       = 72 * time.Hour
-	DefaultMountIdle   = 336 * time.Hour
-	DefaultRetention   = 720 * time.Hour
-	DefaultLongestPush = 3 * time.Hour
-	DefaultScanShards  = 16
-
-	DefaultSnapshotRetention = 720 * time.Hour
-
-	// minMountIdle keeps the ref of a live mount between two rewrites.
-	minMountIdle = 4 * instance.GCKeepAliveRefInterval
-)
-
-// DryRunOpts sets a dry run of the garbage collector.
-type DryRunOpts struct {
-	// Grace keeps every object written or touched within it before the
-	// snapshot, and everything such an object reaches.
-	Grace time.Duration
-	// MountIdle, Retention and SnapshotRetention are how long the refs and
-	// map rows stay roots after their last write or use. Retention covers
-	// the build, build-start and unmount refs and the eval map rows.
-	MountIdle         time.Duration
-	Retention         time.Duration
-	SnapshotRetention time.Duration
-	LongestPush       time.Duration
-	// Consistency reads the meta family of every object row; tests turn it off.
-	Consistency   bool
-	Shards        int
-	LeaseDuration time.Duration
-	// WriteDeadline bounds one attempt of a Bigtable write. Two attempts must
-	// fit into a quarter of the lease, the margin at which the run stops.
-	WriteDeadline time.Duration
-	// Holder and StateName default to DefaultHolder and DefaultStateName.
-	Holder    string
-	StateName string
-	// Explain lists keys whose state and first root the report explains.
-	Explain []Hash
-}
-
-// DefaultDryRunOpts returns the default options.
-func DefaultDryRunOpts() DryRunOpts {
-	return DryRunOpts{
-		Grace:             DefaultGrace,
-		MountIdle:         DefaultMountIdle,
-		Retention:         DefaultRetention,
-		SnapshotRetention: DefaultSnapshotRetention,
-		LongestPush:       DefaultLongestPush,
-		Consistency:       true,
-		Shards:            DefaultScanShards,
-		LeaseDuration:     DefaultLeaseDuration,
-		WriteDeadline:     DefaultWriteDeadline,
-	}
-}
-
-// Validate checks the options.
-func (o *DryRunOpts) Validate() error {
-	for _, d := range []struct {
-		name  string
-		value time.Duration
-	}{
-		{"grace", o.Grace}, {"mount idle time", o.MountIdle}, {"retention", o.Retention},
-		{"snapshot retention", o.SnapshotRetention}, {"lease duration", o.LeaseDuration},
-		{"write deadline", o.WriteDeadline},
-	} {
-		if d.value <= 0 {
-			return fmt.Errorf("invalid %s %s: it must be positive", d.name, d.value)
-		}
-	}
-	if o.LongestPush < 0 {
-		return fmt.Errorf("invalid longest push %s: it cannot be negative", o.LongestPush)
-	}
-	if o.Grace <= o.LongestPush {
-		return fmt.Errorf("grace %s is not longer than the longest push %s", o.Grace, o.LongestPush)
-	}
-	if o.MountIdle < minMountIdle {
-		return fmt.Errorf("mount idle time %s is shorter than %s, four times the interval at which clients rewrite their mount ref", o.MountIdle, minMountIdle)
-	}
-	if o.Shards <= 0 {
-		return fmt.Errorf("invalid number of shards %d", o.Shards)
-	}
-	if 2*o.WriteDeadline > o.LeaseDuration/4 {
-		return fmt.Errorf("write deadline %s is too long for the lease %s: two attempts must fit into a quarter of it", o.WriteDeadline, o.LeaseDuration)
-	}
-	return nil
-}
-
-// Report is the result of a dry run.
-type Report struct {
-	Cycle           int64                   `json:"cycle"`
-	Phase           string                  `json:"phase"`
-	Holder          string                  `json:"holder"`
-	StartTime       time.Time               `json:"start_time"`
-	SnapshotTime    time.Time               `json:"snapshot_time"`
-	Settings        Settings                `json:"settings"`
-	Refs            map[RefClass]*RefCounts `json:"refs"`
-	RefsToTombstone int64                   `json:"refs_to_tombstone"`
-	LiveMounts      MountCounts             `json:"live_mounts"`
-	Workspaces      MountCounts             `json:"workspaces"`
-	Snapshots       MountCounts             `json:"snapshots"`
-	Replicas        ReplicaReport           `json:"replicas"`
-	AppProfile      *ProfileReport          `json:"app_profile,omitempty"`
-	// Roots counts the roots per class; a root without a gc row is dangling.
-	Roots        map[string]*RootCounts  `json:"roots"`
-	Objects      ObjectCounts            `json:"objects"`
-	Types        map[string]*TypeReport  `json:"types"`
-	Edges        EdgeCounts              `json:"edges"`
-	Maps         map[MapClass]*MapCounts `json:"maps"`
-	Consistency  ConsistencyReport       `json:"consistency"`
-	Condemn      *CondemnReport          `json:"condemn,omitempty"`
-	PreviousList *PreviousListReport     `json:"previous_list,omitempty"`
-	// Delete reports the delete step, and in the other modes what one would
-	// delete.
-	Delete  *DeleteReport `json:"delete,omitempty"`
-	Explain []KeyReport   `json:"explain,omitempty"`
-	Memory  MemoryReport  `json:"memory"`
-	Seconds Timings       `json:"seconds"`
-}
-
-// Settings records the options of the run.
-type Settings struct {
-	GraceHours             float64 `json:"grace_hours"`
-	MountIdleHours         float64 `json:"mount_idle_hours"`
-	RetentionHours         float64 `json:"retention_hours"`
-	SnapshotRetentionHours float64 `json:"snapshot_retention_hours"`
-	// CacheTTLHours is the largest cache TTL of the servers that may have
-	// run within the grace.
-	CacheTTLHours    float64 `json:"cache_ttl_hours"`
-	LongestPushHours float64 `json:"longest_push_hours"`
-	Shards           int     `json:"shards"`
-}
-
-// RootCounts counts the roots of one class.
-type RootCounts struct {
-	Roots    int64 `json:"roots"`
-	Dangling int64 `json:"dangling"`
-}
-
-// The root classes besides the ref classes.
-const (
-	RootPinnedRevisions = "pinned-revisions"
-	RootRecent          = "recent"
-	rootMapPrefix       = "map-"
-	// RootPermanent holds the empty file and directory, which link
-	// validation needs and clients do not push.
-	RootPermanent = "permanent"
-)
-
-// ObjectCounts counts the objects of the table abfsgc.
-type ObjectCounts struct {
-	Rows        int64 `json:"rows"`
-	Reachable   int64 `json:"reachable"`
-	Unreachable int64 `json:"unreachable"`
-	Recent      int64 `json:"recent"`
-	// TouchOnly counts rows with a touch and no edges.
-	TouchOnly int64 `json:"touch_only"`
-	// OutdatedRows counts rows of an older edge extractor, which a backfill
-	// rewrites; NewerRows counts rows of a newer one.
-	OutdatedRows int64 `json:"outdated_rows"`
-	NewerRows    int64 `json:"newer_rows"`
-	// ReachableBytes and UnreachableBytes are nil without the consistency pass.
-	ReachableBytes   *int64 `json:"reachable_bytes,omitempty"`
-	UnreachableBytes *int64 `json:"unreachable_bytes,omitempty"`
-}
-
-// MemoryReport reports the memory of the run.
-type MemoryReport struct {
-	PeakHeapBytes uint64 `json:"peak_heap_bytes"`
-	PeakSysBytes  uint64 `json:"peak_sys_bytes"`
-	KeysBytes     int64  `json:"keys_bytes"`
-	EdgesBytes    int64  `json:"edges_bytes"`
-	MapRowsBytes  int64  `json:"map_rows_bytes"`
-}
-
-// Timings records the seconds each step took.
-type Timings struct {
-	Refs        float64 `json:"refs"`
-	Mounts      float64 `json:"mounts"`
-	Scan        float64 `json:"scan"`
-	Mark        float64 `json:"mark"`
-	Consistency float64 `json:"consistency"`
-	Condemn     float64 `json:"condemn,omitempty"`
-	Total       float64 `json:"total"`
-}
 
 // Result holds the report and the mark of a dry run.
 type Result struct {
@@ -565,16 +380,6 @@ func (d *dryRun) addRoot(m *marker, g *graph, class string, h Hash, ref rootRef)
 	return true
 }
 
-// TypeReport counts the objects and edges of one type.
-type TypeReport struct {
-	Objects           int64    `json:"objects"`
-	Reachable         int64    `json:"reachable"`
-	Unreachable       int64    `json:"unreachable"`
-	Edges             int64    `json:"edges"`
-	OutdatedRows      int64    `json:"outdated_rows"`
-	UnreachableSample []string `json:"unreachable_sample,omitempty"`
-}
-
 func (d *dryRun) countTypes(g *graph, live bitmap) {
 	counts := make([]TypeReport, len(typeNames))
 	for id, t := range g.types {
@@ -607,22 +412,4 @@ func (d *dryRun) sampleMemory() {
 	runtime.ReadMemStats(&ms)
 	d.report.Memory.PeakHeapBytes = max(d.report.Memory.PeakHeapBytes, ms.HeapAlloc)
 	d.report.Memory.PeakSysBytes = max(d.report.Memory.PeakSysBytes, ms.Sys)
-}
-
-func logSummary(r *Report) {
-	var mapsExpired int64
-	for _, mc := range r.Maps {
-		mapsExpired += mc.Expired
-	}
-	var danglingRoots int64
-	for _, c := range r.Roots {
-		danglingRoots += c.Dangling
-	}
-	missing := "not checked"
-	if r.Consistency.Ran {
-		missing = fmt.Sprint(r.Consistency.MissingGCRows)
-	}
-	log.Printf("GC %s cycle %d: %d objects, %d reachable, %d unreachable, %d dangling edges, %d dangling roots, %d refs and %d map rows to expire, missing gc rows %s, peak heap %d MiB, %.0f s",
-		r.Phase, r.Cycle, r.Objects.Rows, r.Objects.Reachable, r.Objects.Unreachable, r.Edges.Dangling, danglingRoots,
-		r.RefsToTombstone, mapsExpired, missing, r.Memory.PeakHeapBytes>>20, r.Seconds.Total)
 }

@@ -722,10 +722,6 @@ func bucketDeleteOutcome(err error) bucketOutcome {
 	return bucketFailed
 }
 
-func stops(ctx context.Context, err error) bool {
-	return errors.Is(err, errLeaseExpiring) || (err != nil && ctx.Err() != nil)
-}
-
 // cut records that the budget ran out before the record was done. A record
 // with a key that failed still counts as unflagged.
 func (s *chunkStep) cut(name string, failed bool) {
