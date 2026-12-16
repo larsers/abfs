@@ -121,6 +121,8 @@ const (
 	MapPusher MapClass = "pusher"
 	// MapLFS rows are permanent.
 	MapLFS MapClass = "lfs"
+	// MapREAPI rows (results of Remote Execution API actions) expire as eval rows do.
+	MapREAPI MapClass = "reapi"
 	// MapOther rows, such as those of build requests, are kept.
 	MapOther MapClass = "other"
 	// MapNoRequest rows have a from object without a gc row; their result is kept.
@@ -129,11 +131,18 @@ const (
 	MapMalformed MapClass = "malformed"
 )
 
+// expires reports whether rows of class c live only for the map retention
+// after their last use.
+func (c MapClass) expires() bool {
+	return c == MapEval || c == MapREAPI
+}
+
 var (
 	evalRequestType  = typeIndex[string(binding.ObjectTypeEvalRequest)]
 	deepTreeReqType  = typeIndex[string(objects.ObjectTypeDeepTreeRequest)]
 	digestMapReqType = typeIndex[string(binding.ObjectTypeDigestMapRequest)]
 	lfsRequestType   = typeIndex[string(binding.ObjectTypeLFSRequest)]
+	reapiKeyType     = typeIndex[string(binding.ObjectTypeREAPIActionKey)]
 )
 
 func (g *graph) mapClass(r *mapRow) MapClass {
@@ -147,6 +156,8 @@ func (g *graph) mapClass(r *mapRow) MapClass {
 		return MapPusher
 	case lfsRequestType:
 		return MapLFS
+	case reapiKeyType:
+		return MapREAPI
 	}
 	return MapOther
 }
@@ -161,7 +172,7 @@ type MapCounts struct {
 }
 
 // markMaps marks the live map rows. A pusher row turns live once its tree is.
-func (m *marker) markMaps(g *graph, shards [][]mapRow, evalAfter int64) map[MapClass]*MapCounts {
+func (m *marker) markMaps(g *graph, shards [][]mapRow, usedAfter int64) map[MapClass]*MapCounts {
 	counts := make(map[MapClass]*MapCounts)
 	count := func(c MapClass) *MapCounts {
 		mc := counts[c]
@@ -181,12 +192,10 @@ func (m *marker) markMaps(g *graph, shards [][]mapRow, evalAfter int64) map[MapC
 			if r.to == noNode {
 				mc.MissingTo++
 			}
-			switch c {
-			case MapEval:
-				if r.time < evalAfter {
-					continue
-				}
-			case MapPusher:
+			if c.expires() && r.time < usedAfter {
+				continue
+			}
+			if c == MapPusher {
 				pusher = append(pusher, r)
 				continue
 			}

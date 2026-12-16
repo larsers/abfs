@@ -84,6 +84,7 @@ func Edges(typ string, obj objects.Object) (edges []Hash, malformed int, err err
 		*binding.MountDetails, *binding.UnmountDetails,
 		*binding.LFSRequest, *binding.LFSResult,
 		*binding.PackFiles, *binding.ProjectStatus,
+		*binding.REAPIActionKey, *binding.REAPIActionResult,
 		*binding.WSSnapshot, *binding.IndexSnapObject:
 		edges = slices.Clone(obj.Links())
 	default:

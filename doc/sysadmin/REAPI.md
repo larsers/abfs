@@ -61,7 +61,7 @@ With `--auth-enabled --acl-enabled`, a user needs the right to write map results
 
 ## Disk space
 
-The file-based server never deletes anything. Plan the disk for a cache that keeps growing.
+The file-based server never deletes anything. Plan the disk for a cache that keeps growing. A GCP server can remove old results with its [garbage collector](GCP_GC.md#root-classes).
 
 ## Limits
 

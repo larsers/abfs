@@ -44,7 +44,7 @@ type DryRunOpts struct {
 	Grace time.Duration
 	// MountIdle, Retention and SnapshotRetention are how long the refs and
 	// map rows stay roots after their last write or use. Retention covers
-	// the build, build-start and unmount refs and the eval map rows.
+	// the build, build-start and unmount refs and the eval and REAPI map rows.
 	MountIdle         time.Duration
 	Retention         time.Duration
 	SnapshotRetention time.Duration

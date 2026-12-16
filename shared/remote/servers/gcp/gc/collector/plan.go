@@ -74,7 +74,7 @@ type DeletePlanReport struct {
 	Types               map[string]*PlanTypeCount `json:"types,omitempty"`
 	Levels              int                       `json:"levels"`
 	MapRows             int64                     `json:"map_rows"`
-	ExpiredEvalMapRows  int64                     `json:"expired_eval_map_rows"`
+	ExpiredMapRows      int64                     `json:"expired_map_rows"`
 	MapRowsKeptForTypes int64                     `json:"map_rows_kept_for_types,omitempty"`
 	TypeNotAllowed      int64                     `json:"type_not_allowed,omitempty"`
 	// BlockedSamples lists edges as "parent>child".
@@ -92,9 +92,9 @@ type PlanTypeCount struct {
 	WouldDeleteBytes int64 `json:"would_delete_bytes"`
 }
 
-// planDeletes plans the delete step for the types allows accepts. evalAfter
+// planDeletes plans the delete step for the types allows accepts. usedAfter
 // is in microseconds.
-func planDeletes(res *Result, eligible []bool, holds []ListHoldReport, evalAfter int64, allows func(string) bool) *deletePlan {
+func planDeletes(res *Result, eligible []bool, holds []ListHoldReport, usedAfter int64, allows func(string) bool) *deletePlan {
 	g := res.graph
 	p := &deletePlan{g: g, isCand: newBitmap(g.size()), values: res.markers, report: &DeletePlanReport{Lists: holds, Types: make(map[string]*PlanTypeCount)}}
 	rep := p.report
@@ -122,7 +122,7 @@ func planDeletes(res *Result, eligible []bool, holds []ListHoldReport, evalAfter
 	p.outcome = make([]keyOutcome, len(p.cands))
 	rep.Candidates = int64(len(p.cands))
 
-	p.planMapRows(res, evalAfter, allows)
+	p.planMapRows(res, usedAfter, allows)
 	p.layer()
 	p.blockNoncandidateParents(res)
 	for i, id := range p.cands {
@@ -246,10 +246,10 @@ func (p *deletePlan) blockNoncandidateParents(res *Result) {
 	}
 }
 
-// planMapRows selects the map rows that name a candidate and the expired eval
+// planMapRows selects the map rows that name a candidate and the expired
 // rows. A row goes only when the cycle may delete the types of both its ends,
 // and a kept row that names a candidate keeps its candidate ends.
-func (p *deletePlan) planMapRows(res *Result, evalAfter int64, allows func(string) bool) {
+func (p *deletePlan) planMapRows(res *Result, usedAfter int64, allows func(string) bool) {
 	g, rep := p.g, p.report
 	allowed := func(id uint32) bool {
 		return id == noNode || allows(typeNames[g.types[id]])
@@ -261,7 +261,7 @@ func (p *deletePlan) planMapRows(res *Result, evalAfter int64, allows func(strin
 		for i := range rows {
 			r := &rows[i]
 			names := (r.from != noNode && p.isCand.has(r.from)) || (r.to != noNode && p.isCand.has(r.to))
-			expired := !names && g.mapClass(r) == MapEval && r.time < evalAfter && res.live.has(r.from) && (r.to == noNode || res.live.has(r.to))
+			expired := !names && g.mapClass(r).expires() && r.time < usedAfter && res.live.has(r.from) && (r.to == noNode || res.live.has(r.to))
 			if !names && !expired {
 				continue
 			}
@@ -277,7 +277,7 @@ func (p *deletePlan) planMapRows(res *Result, evalAfter int64, allows func(strin
 				rep.MapRows++
 			default:
 				p.mapRows = append(p.mapRows, plannedMapRow{key: res.maps.rowKey(g, s, i), from: r.from, to: r.to, expired: true})
-				rep.ExpiredEvalMapRows++
+				rep.ExpiredMapRows++
 			}
 		}
 	}

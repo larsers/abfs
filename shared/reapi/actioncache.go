@@ -108,13 +108,16 @@ func (s *Server) GetActionResult(ctx context.Context, req *re.GetActionResultReq
 	if err != nil {
 		return nil, err
 	}
-	_, result, err := s.newestResult(ctx, key.Hash)
+	// Only the result that is returned counts as used, so that the ones it replaced can expire.
+	mapCtx, use := remote.WithMapUse(ctx)
+	stored, result, err := s.newestResult(mapCtx, key.Hash)
 	if err != nil {
 		return nil, toStatus(err)
 	}
 	if result == nil {
 		return nil, status.Errorf(codes.NotFound, "no result for action %s", key.ActionHash)
 	}
+	use.Record(stored.Hash)
 	return result, nil
 }
 
@@ -145,13 +148,15 @@ func (s *Server) UpdateActionResult(ctx context.Context, req *re.UpdateActionRes
 }
 
 func (s *Server) storeResult(ctx context.Context, key *binding.REAPIActionKey, update *re.ActionResult, content []byte, blobs []entities.Hash) error {
-	newest, newestParsed, err := s.newestResult(ctx, key.Hash)
+	mapCtx, use := remote.WithMapUse(ctx)
+	newest, newestParsed, err := s.newestResult(mapCtx, key.Hash)
 	if err != nil {
 		return err
 	}
 	received := time.Now().UTC()
 	if newest != nil {
 		if equalResults(newestParsed, update) {
+			use.Record(newest.Hash)
 			return nil
 		}
 		// The clock of the server that stored it can be ahead.

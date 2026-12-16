@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
@@ -436,13 +437,16 @@ func (s *GCPServer) liveMapResults(ctx context.Context, from entities.Hash, resu
 	}
 	fromLive := hdrs[0].Valid
 	live := make([]entities.Hash, 0, len(results))
+	deferred := remote.DeferMapUse(ctx, func(to entities.Hash) { s.touchMapRow(from, to) })
 	for i, h := range hdrs[1:] {
 		if !h.Valid || (!fromLive && gc.KeptByRequest(h.TypeString())) {
 			s.gcHooks.mapResultsDropped.Add(1)
 			continue
 		}
 		live = append(live, results[i])
-		s.touchMapRow(from, results[i])
+		if !deferred {
+			s.touchMapRow(from, results[i])
+		}
 	}
 	return live, nil
 }

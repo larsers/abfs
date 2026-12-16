@@ -172,10 +172,18 @@ The report counts refs and roots per class, objects and edges per type with samp
 | Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--retention` since the ref was written |
 | Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--retention` (default `720h`) since the ref was written |
 | Eval map rows | the request and the result | `--retention` since the row was written or used |
+| REAPI map rows | the action key, the result, and every blob of the result | `--retention` since the result was stored or returned |
 | Deep tree and digest map rows | the request and the result | while the tree of the request is reachable |
 | LFS map rows | the request and the result | always |
 | Recent objects | objects whose `abfsgc` row was written or touched within `--grace` before the snapshot | `--grace` |
 | Empty objects | the empty file and the empty directory, which every server writes at start | always |
+
+With `--reapi-enabled`, the server also holds results and blobs of [Remote Execution API clients](REAPI.md):
+
+* A result that a newer one replaced is no longer returned, so it expires.
+* Blobs that no result names, such as actions and their inputs, are kept only for `--grace` after their last use.
+* A client can rely on an answer that a blob is present for about 82 hours at the defaults: the hold of 88 hours minus the cache TTL of the servers. Bazel relies on it for 3 hours. If you set its `--experimental_remote_cache_ttl`, keep it at a few hours, far below the hold.
+* `gc undo` restores every result that its delete records hold. A result that a newer one had replaced can then be the only one of its action and is returned again; build the action once without the cache to replace it.
 
 Map rows with request types not listed are kept. A ref past its retention is not a root, and delete mode removes it (see [Ref removal](#ref-removal)).
 
@@ -218,7 +226,7 @@ A crashed or stopped delete cycle needs no cleanup: the next cycle plans again f
 | `--delete-types` | every type | Object types, separated by commas, that the cycle may delete. Others are kept, with every object they link |
 | `--accept-mounts-without-keepalive` | off | Delete blobs, trees, and eval objects while live mounts run without `gc-keepalive`; the check then only warns |
 | `--deadline` | no limit | The time from the start of the command by which the run must end, such as the `activeDeadlineSeconds` of its Kubernetes Job; longer than 10 minutes |
-| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start, and unmount refs and the eval map rows past it |
+| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start, and unmount refs and the eval and REAPI map rows past it |
 | `--gcp-client-metrics` | off | Export the client library metrics to Cloud Monitoring |
 
 Only `--delete` takes `--delete-types`, `--accept-mounts-without-keepalive`, and `--deadline`. The other modes reject them.
@@ -232,7 +240,7 @@ A cycle that runs as a Job with a deadline must write its list before the Job is
 Widen `--delete-types` from the top of the graph down, so that each stage deletes what the stage before set free. Each stage keeps the types of the stage before and adds new ones. Move to the next stage after clean cycles:
 
 1. `commit`, `tag`, `symref`, `project-status`, `pack-files`, `build-info`, `build-request`, `build-result`, `build-start`, `mount-details`, `unmount-details`, `ws-snapshot`, `index-snap-object`, `lfs-request`, `lfs-result`, `deeptree-request`, `digestmap-request`, `digestmap`;
-2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`;
+2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`, `reapi-action-result`, `reapi-action-key`;
 3. then also `blob`, which is every type, as without the flag.
 
 `blob`, `tree`, `eval-request`, and `eval-response` need every live mount on `gc-keepalive` with a cacheman that checks local writes (see [Client cache checks](#client-cache-checks)). A map row is deleted only when its request and its result are of allowed types, or have no `abfsgc` row.

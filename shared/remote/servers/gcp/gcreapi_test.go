@@ -1,0 +1,278 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gcp
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/bigtable"
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/google/abfs/binding"
+	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/reapi"
+	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
+)
+
+const gitSHA1 = re.DigestFunction_GITSHA1
+
+func digestOf(content string) *re.Digest {
+	return &re.Digest{Hash: objects.HashBlobBytes([]byte(content)).String(), SizeBytes: int64(len(content))}
+}
+
+// reapiKey returns the object that the REAPI services store for action.
+func reapiKey(t *testing.T, action *re.Digest) *binding.REAPIActionKey {
+	t.Helper()
+	key := &binding.REAPIActionKey{DigestFunction: gitSHA1.String(), ActionHash: action.Hash, ActionSize: action.SizeBytes}
+	require.NoError(t, key.Encode())
+	return key
+}
+
+func getResult(t *testing.T, r *reapi.Server, action *re.Digest) *re.ActionResult {
+	t.Helper()
+	got, err := r.GetActionResult(context.Background(), &re.GetActionResultRequest{ActionDigest: action, DigestFunction: gitSHA1})
+	require.NoError(t, err)
+	return got
+}
+
+func updateResult(t *testing.T, r *reapi.Server, action *re.Digest, result *re.ActionResult) {
+	t.Helper()
+	_, err := r.UpdateActionResult(context.Background(), &re.UpdateActionResultRequest{ActionDigest: action, ActionResult: result, DigestFunction: gitSHA1})
+	require.NoError(t, err)
+}
+
+// outputDirectory returns a result with a directory that holds one file and a
+// nested directory with another, and the content of the tree that names them.
+func outputDirectory(t *testing.T, file, nested string) (result *re.ActionResult, tree string) {
+	t.Helper()
+	child := &re.Directory{Files: []*re.FileNode{{Name: "n", Digest: digestOf(nested)}}}
+	childBytes, err := proto.Marshal(child)
+	require.NoError(t, err)
+	treeBytes, err := proto.Marshal(&re.Tree{
+		Root:     &re.Directory{Files: []*re.FileNode{{Name: "f", Digest: digestOf(file)}}, Directories: []*re.DirectoryNode{{Name: "d", Digest: digestOf(string(childBytes))}}},
+		Children: []*re.Directory{child},
+	})
+	require.NoError(t, err)
+	tree = string(treeBytes)
+	return &re.ActionResult{OutputDirectories: []*re.OutputDirectory{{Path: "dir", TreeDigest: digestOf(tree)}}}, tree
+}
+
+// reapiResult stores a result of key that was received and last used at the
+// given time.
+func (f *gcFixture) reapiResult(key entities.Hash, result *re.ActionResult, at time.Time, blobs ...entities.Hash) entities.Hash {
+	f.t.Helper()
+	message, err := proto.Marshal(result)
+	require.NoError(f.t, err)
+	hash := f.object(&binding.REAPIActionResult{ActionKey: key, Received: at.UTC(), Result: message, Blobs: blobs}, f.old)
+	f.mapRow(key, hash, at)
+	return hash
+}
+
+func TestREAPI_StoresResultWithGC(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
+	r := reapi.New(s)
+	action := digestOf("action")
+	want, treeContent := outputDirectory(t, "file", "nested")
+	tree, file, nested := putBlob(t, s, treeContent), putBlob(t, s, "file"), putBlob(t, s, "nested")
+	updateResult(t, r, action, want)
+	require.True(proto.Equal(want, getResult(t, r, action)))
+
+	key := reapiKey(t, action).Hash
+	row := readGCRow(t, s, key)
+	require.NotNil(row)
+	require.Equal(string(binding.ObjectTypeREAPIActionKey), row.Type)
+	require.Empty(row.Edges)
+	results, err := s.MapResults(ctx, key)
+	require.NoError(err)
+	require.Len(results, 1)
+	row = readGCRow(t, s, results[0])
+	require.NotNil(row)
+	require.Equal(string(binding.ObjectTypeREAPIActionResult), row.Type)
+	require.ElementsMatch([]entities.Hash{key, tree, file, nested}, row.Edges)
+}
+
+// A blob that FindMissingBlobs reports as present is touched, and rescued when
+// it was condemned.
+func TestREAPI_FindMissingBlobsTouches(t *testing.T) {
+	require := require.New(t)
+	now := uint32(1)
+	setCacheNow(t, &now)
+	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
+	present := putBlob(t, s, "present")
+	condemned := putBlob(t, s, "condemned")
+	condemnObject(t, s, condemned, 3)
+	s.gcHooks.toucher.Close()
+	fake := &fakeToucher{}
+	s.gcHooks.toucher = fake
+	// A new touch period, so that every object is touched again.
+	now += 3600
+
+	resp, err := reapi.New(s).FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{
+		BlobDigests:    []*re.Digest{digestOf("present"), digestOf("absent"), digestOf("condemned")},
+		DigestFunction: gitSHA1,
+	})
+	require.NoError(err)
+	require.Len(resp.MissingBlobDigests, 1)
+	require.Equal(digestOf("absent").Hash, resp.MissingBlobDigests[0].Hash)
+	require.Equal([]entities.Hash{present}, fake.waited)
+	require.False(isCondemned(t, s, condemned))
+	require.True(objectTouched(t, s, condemned), "the rescue wrote no touch")
+}
+
+// A lookup reads all results of an action, and records a use of the map row
+// only for the one it returns. So does an update that finds its result stored.
+// The objects of all results are touched, and the returned one is rescued.
+func TestREAPI_TouchesOnlyTheReturnedMapRow(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	now := uint32(1)
+	setCacheNow(t, &now)
+	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
+	s.gcHooks.toucher.Close()
+	fake := &fakeToucher{}
+	s.gcHooks.toucher = fake
+	r := reapi.New(s)
+	action := digestOf("action")
+	key := reapiKey(t, action).Hash
+	stored := func() []entities.Hash {
+		results, err := s.casdb.MapResults(ctx, key)
+		require.NoError(err)
+		return results
+	}
+	updateResult(t, r, action, &re.ActionResult{StdoutRaw: []byte("replaced")})
+	require.Len(stored(), 1)
+	replaced := stored()[0]
+	want := &re.ActionResult{StdoutRaw: []byte("newest")}
+	updateResult(t, r, action, want)
+	require.Len(stored(), 2)
+	newest := stored()[0]
+	if newest == replaced {
+		newest = stored()[1]
+	}
+	require.Empty(fake.mapRows)
+
+	now += 3600
+	condemnObject(t, s, newest, 3)
+	require.True(proto.Equal(want, getResult(t, r, action)))
+	require.Equal([]string{casdb.MapRowKey(key, newest)}, fake.mapRows)
+	require.ElementsMatch([]entities.Hash{key, replaced}, fake.waited)
+	require.False(isCondemned(t, s, newest))
+	require.True(objectTouched(t, s, newest), "the rescue wrote no touch")
+
+	now += 3600
+	fake.mapRows = nil
+	updateResult(t, r, action, want)
+	require.Equal([]string{casdb.MapRowKey(key, newest)}, fake.mapRows)
+
+	now += 3600
+	fake.mapRows = nil
+	_, err := s.MapResults(ctx, key)
+	require.NoError(err)
+	require.ElementsMatch([]string{casdb.MapRowKey(key, newest), casdb.MapRowKey(key, replaced)}, fake.mapRows)
+}
+
+// A result with an output directory that was not used for the map retention is
+// deleted with its key and every file of the directory, and an undo brings all
+// of them back.
+func TestDeleteGC_REAPIResult(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	// The undo restores only chunks of the depots of the server.
+	require.NoError(f.s.setMasterDepot(ctx, f.bucket, false))
+	t.Cleanup(func() { _ = f.s.storage.Close() })
+	action := digestOf("action")
+	want, treeContent := outputDirectory(t, "file", "nested")
+	tree, file, nested := f.blob(treeContent, f.old), f.blob("file", f.old), f.blob("nested", f.old)
+	key := f.object(reapiKey(t, action), f.old)
+	result := f.reapiResult(key, want, f.old, tree, file, nested)
+	all := []entities.Hash{key, result, tree, file, nested}
+
+	res, err := f.condemn(nil)
+	require.NoError(err)
+	require.Equal(&collector.MapCounts{Rows: 1, Expired: 1}, res.Report.Maps[collector.MapREAPI])
+	requireReachable(t, res, false, all...)
+	f.age()
+	res = f.deletes(nil)
+	require.Equal(int64(1), res.Report.Delete.Step.MapRowsDeleted)
+	require.Equal(int64(5), res.Report.Delete.Step.Deleted)
+	f.requireGone(all...)
+
+	rep, rows := f.undo(2, 2)
+	require.Equal(int64(5), rep.Restored)
+	require.Equal(int64(1), rep.MapRowsRestored)
+	require.Zero(rep.NotRestored())
+	require.Len(rows, 5)
+	require.Equal(result.String(), rows[4], "the result came back before what it links")
+	f.requirePresent(all...)
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s), action)))
+	res = f.run(nil)
+	require.Equal(&collector.MapCounts{Rows: 1, Live: 1}, res.Report.Maps[collector.MapREAPI])
+	requireReachable(t, res, true, all...)
+}
+
+// Lookups keep the result they return and let the one it replaced expire,
+// although they read both.
+func TestDeleteGC_ReplacedREAPIResultExpires(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	action := digestOf("action")
+	key := f.object(reapiKey(t, action), f.old)
+	store := func(content string, at time.Time) (*re.ActionResult, entities.Hash, entities.Hash) {
+		out := f.blob(content, f.old)
+		result := &re.ActionResult{OutputFiles: []*re.OutputFile{{Path: "out", Digest: digestOf(content)}}}
+		return result, f.reapiResult(key, result, at, out), out
+	}
+	_, replaced, replacedOut := store("replaced", f.old)
+	want, newest, newestOut := store("newest", f.old.Add(time.Hour))
+
+	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s), action)))
+	// Closing it writes the touches.
+	f.s.gcHooks.toucher.Close()
+
+	// The lookup touched the replaced object, so only its map row goes at first.
+	res := f.deletes(nil)
+	require.Equal(&collector.MapCounts{Rows: 2, Live: 1, Expired: 1}, res.Report.Maps[collector.MapREAPI])
+	require.Equal(int64(1), res.Report.Delete.Plan.ExpiredMapRows)
+	require.Equal(int64(1), res.Report.Delete.Step.MapRowsDeleted)
+	results, err := f.s.casdb.MapResults(ctx, key)
+	require.NoError(err)
+	require.Equal([]entities.Hash{newest}, results)
+
+	// Age the touches past the grace.
+	mut := bigtable.NewMutation()
+	mut.DeleteCellsInFamily(gc.TouchFamily)
+	for _, k := range []entities.Hash{key, replaced, newest} {
+		require.NoError(f.s.casdb.BTClient().Open(gc.TableName).Apply(ctx, k.String(), mut))
+	}
+	f.deletes(nil)
+	f.age()
+	res = f.deletes(nil)
+	require.Equal(int64(2), res.Report.Delete.Step.Deleted)
+	f.requireGone(replaced, replacedOut)
+	f.requirePresent(key, newest, newestOut)
+}

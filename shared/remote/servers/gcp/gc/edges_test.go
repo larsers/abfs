@@ -200,6 +200,19 @@ func TestEdges_EvalRequestKeepsInputPatch(t *testing.T) {
 	requireEdges(t, typ, obj, []Hash{testHash("input"), testHash("env")}, 0)
 }
 
+func TestEdges_REAPI(t *testing.T) {
+	key := &binding.REAPIActionKey{DigestFunction: "GITSHA1", ActionHash: testHash("action").String(), ActionSize: 6}
+	typ, obj := decoded(t, key)
+	edges, malformed, err := Edges(typ, obj)
+	require.NoError(t, err)
+	require.Empty(t, edges)
+	require.Zero(t, malformed)
+
+	result := &binding.REAPIActionResult{ActionKey: key.Hash, Result: []byte("message"), Blobs: []Hash{testHash("tree"), testHash("file"), testHash("tree")}}
+	typ, obj = decoded(t, result)
+	requireEdges(t, typ, obj, []Hash{key.Hash, testHash("tree"), testHash("file")}, 0)
+}
+
 func TestEdges_DeepTreeKeepsOnlyNestedDeepTrees(t *testing.T) {
 	tree := &gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: []*entities.DeepEntry{
 		{Mode: entities.FileModeDir, Hash: testHash("root")},

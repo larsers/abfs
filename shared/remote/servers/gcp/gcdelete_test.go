@@ -472,7 +472,7 @@ func TestDeleteGC_MapRows(t *testing.T) {
 	plan, step := res.Report.Delete.Plan, res.Report.Delete.Step
 	require.Equal(int64(3), plan.MapRows)
 	require.Equal(int64(1), plan.MapRowsKeptForTypes)
-	require.Equal(int64(2), plan.ExpiredEvalMapRows)
+	require.Equal(int64(2), plan.ExpiredMapRows)
 	require.Equal(int64(2), step.MapRowsDeleted)
 	require.Equal(int64(2), step.MapRowsKept)
 	require.Equal(int64(1), step.MapRowErrors)
