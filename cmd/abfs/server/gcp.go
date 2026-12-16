@@ -30,6 +30,8 @@ import (
 	"github.com/google/abfs/shared/remote/servers/gcp"
 )
 
+const clientMetricsUsage = "Export the built-in metrics of the Spanner, Bigtable and Cloud Storage client libraries to Cloud Monitoring, which show per-attempt latencies and retries per app profile"
+
 const (
 	defaultDatabase              = "cas"
 	defaultBtInstance            = "objects"
