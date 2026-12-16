@@ -243,9 +243,11 @@ type NewServerOpts struct {
 	MaxCachedContents int
 	NoLinkValidation  bool
 	NoHashValidation  bool
-	// ClientMetrics exports the client libraries' metrics to Cloud Monitoring.
+	// ClientMetrics exports the built-in metrics of the Spanner, Bigtable and
+	// Cloud Storage client libraries to Cloud Monitoring.
 	ClientMetrics bool
-	// LinksContent returns signed URLs for content above LinksContentThreshold.
+	// LinksContent makes GetObject return signed Cloud Storage URLs instead of the
+	// content for objects larger than LinksContentThreshold bytes.
 	LinksContent          bool
 	LinksContentThreshold int64
 	// GC turns on the server side of the garbage collector.
@@ -326,7 +328,8 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	// As file-based, so that links to the empty file and directory validate.
+	// As file-based, so that trees and refs that link the empty file or
+	// directory pass link validation on a new database.
 	if opts.GC && opts.GCReadOnly {
 		return s, nil
 	}
@@ -341,6 +344,8 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 	return s, nil
 }
 
+// newShardedCache returns cacheShards LRU caches that hold size entries
+// together, at least one per shard.
 func newShardedCache[V any](size int) ([]*lru.Cache[entities.Hash, V], error) {
 	if size < 0 {
 		return nil, fmt.Errorf("negative size %d", size)
@@ -573,8 +578,9 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 			return
 		}
 		if addAttempted {
-			// A failed AddObject may still have written the row, which others may
-			// have read, so the content stays for a later orphan sweep.
+			// A failed AddObject call may still have written the object row, for
+			// example when the response was lost, and other replicas may have
+			// read it, so the content stays for a later orphan sweep.
 			log.Printf("Kept content of failed PutObject (%s): the object row may reference it", key)
 			return
 		}
@@ -632,6 +638,8 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	return err
 }
 
+// removeFailedContent removes the content stored by a PutObject that failed
+// before it tried to write the object row.
 func (s *GCPServer) removeFailedContent(key entities.Hash, content string) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -744,7 +752,8 @@ func (s *GCPServer) GetRefs(ctx context.Context, server string, project string, 
 	return s.casdb.GetRefs(ctx, id, refs)
 }
 
-// checkServerExists fails as file-based does for a server without refs.
+// checkServerExists returns a not-exist error when no project of server has
+// been created, as file-based does for a server it has no refs file for.
 func (s *GCPServer) checkServerExists(ctx context.Context, server string) error {
 	exists, err := s.casdb.HostExists(ctx, server)
 	if err != nil {

@@ -49,8 +49,8 @@ func (c *gcpGCRunCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "run",
 		Usage: "(--dry-run | (--condemn | --delete) (--expected-replicas <n> | --min-replicas <n> [--max-replicas <n>])) --project <project> --instance <instance> --bucket <bucket> [--db <db>] [--bt-instance <instance>] [--report <file>] [--explain <key>[,<key>]]",
-		Desc: `Run one garbage collection cycle and report it as JSON. Both modes take the GC lease,
-read the refs at one snapshot, scan the abfsgc and maps tables and mark what the roots, the
+		Desc: `Run one garbage collection cycle and report it as JSON. Every mode takes the GC lease,
+reads the refs at one snapshot, scans the abfsgc and maps tables and marks what the roots, the
 retention rules and the grace keep. The cycle also scans the meta family of the objects
 table to check that every object has a gc row.
 
@@ -79,8 +79,8 @@ readable; no server that may have run within the grace ran without link validati
 an older version of the GC rules; the Bigtable instance has one cluster and the app profile
 accepts conditional writes; and no live mount can hold the only copy of content it wrote. A
 dry run and a condemn cycle report what a delete would remove. Each record holds the rows
-it deletes, so 'gc undo' can write them back. The chunks of deleted objects are removed 7
-days after the record of their batch, unless the row of the object is back; that step
+it deletes, so that they can be written back. The chunks of deleted objects are removed after
+the undo window, 7 days from the record of their batch, unless the row of the object is back; that step
 deletes no chunk while the bucket has Object Versioning on, a retention policy, a default
 event-based hold or object retention. With --deadline, the chunk step and the delete step
 stop in time for the cycle to condemn and complete its list before the deadline, and the

@@ -523,6 +523,8 @@ Each of these makes a missing object a recoverable case instead of a failure:
 * A cached map result whose object is missing is skipped as a miss: `maps.MapExisting` tries the next result and stores its input again when none is left, and ninjago treats a missing eval response as a cache miss.
 * The git-pusher forgets the LFS objects it pushed for a project after a push of that project fails, so the next push checks them against the server again. It also forgets a cached deep tree that the server reports missing, and computes it again.
 * Cacheman serves a `/remote-headers` request, used only by the client keep-alive.
+* Cacheman drops the upload of a map result or an eager push when an object it needs has been in no local store, and missing on the server, for 2 minutes. Before, it retried without end.
+* A GCP server uses version 1.58.0 of the Bigtable client.
 
 ## Metrics
 
