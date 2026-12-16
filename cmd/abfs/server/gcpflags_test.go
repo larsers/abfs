@@ -24,7 +24,7 @@ import (
 
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/remote/servers/gcp"
-	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 func TestGCPFlags_GCHooks(t *testing.T) {
@@ -137,8 +137,8 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 	c.RegisterFlags(fl)
 	require.NoError(t, fl.Parse([]string{"--condemn", "--expected-replicas=3"}))
 	require.Equal(t, 3, c.opts.ExpectedReplicas)
-	require.Equal(t, float64(gc.DefaultCondemnRate), c.opts.Rate)
-	require.Equal(t, gc.DefaultKeepLists, c.opts.KeepLists)
+	require.Equal(t, float64(collector.DefaultCondemnRate), c.opts.Rate)
+	require.Equal(t, collector.DefaultKeepLists, c.opts.KeepLists)
 	require.Equal(t, float64(2000), c.opts.DeleteRate)
 	require.Equal(t, 32, c.opts.DeleteWorkers)
 	require.Equal(t, float64(500), c.opts.ChunkRate)
@@ -208,9 +208,9 @@ func TestGCPGCUndoFlags(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err, tt.args)
-		require.Equal(t, gc.DefaultUndoWorkers, c.opts.Workers)
-		require.Equal(t, gc.DefaultLeaseDuration, c.opts.LeaseDuration)
-		require.Equal(t, gc.DefaultWriteDeadline, c.opts.WriteDeadline)
+		require.Equal(t, collector.DefaultUndoWorkers, c.opts.Workers)
+		require.Equal(t, collector.DefaultLeaseDuration, c.opts.LeaseDuration)
+		require.Equal(t, collector.DefaultWriteDeadline, c.opts.WriteDeadline)
 	}
 }
 

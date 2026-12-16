@@ -46,6 +46,7 @@ import (
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // deleteFixture is a condemnFixture whose cycles may delete: one server
@@ -80,7 +81,7 @@ type fakeChecks struct {
 	probes   int
 }
 
-var _ gc.InstanceChecks = (*fakeChecks)(nil)
+var _ collector.InstanceChecks = (*fakeChecks)(nil)
 
 func (c *fakeChecks) Clusters(context.Context) ([]string, error) { return c.clusters, nil }
 
@@ -96,14 +97,14 @@ func (c *fakeChecks) ProbeConditionalWrite(context.Context) error {
 	return c.probeErr
 }
 
-func (f *deleteFixture) deleteOpts() *gc.DeleteOpts {
-	o := gc.DefaultDeleteOpts()
+func (f *deleteFixture) deleteOpts() *collector.DeleteOpts {
+	o := collector.DefaultDeleteOpts()
 	o.Shards, o.ExpectedReplicas, o.Rate, o.BatchSize, o.DeleteRate = 3, 1, 0, 2, 0
 	return &o
 }
 
 // delete runs a delete cycle and returns its result.
-func (f *deleteFixture) delete(o *gc.DeleteOpts) *gc.Result {
+func (f *deleteFixture) delete(o *collector.DeleteOpts) *collector.Result {
 	f.t.Helper()
 	res, err := f.deleteWith(f.s.casdb.BTClient(), o)
 	require.NoError(f.t, err)
@@ -111,15 +112,15 @@ func (f *deleteFixture) delete(o *gc.DeleteOpts) *gc.Result {
 }
 
 // deleteWith runs a delete cycle whose collector uses the Bigtable client bt.
-func (f *deleteFixture) deleteWith(bt *bigtable.Client, o *gc.DeleteOpts) (*gc.Result, error) {
+func (f *deleteFixture) deleteWith(bt *bigtable.Client, o *collector.DeleteOpts) (*collector.Result, error) {
 	if o == nil {
 		o = f.deleteOpts()
 	}
-	return gc.Delete(context.Background(), f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), f.s, f.checks, o)
+	return collector.Delete(context.Background(), f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), f.s, f.checks, o)
 }
 
 // deletes runs a delete cycle that must not refuse.
-func (f *deleteFixture) deletes(o *gc.DeleteOpts) *gc.Result {
+func (f *deleteFixture) deletes(o *collector.DeleteOpts) *collector.Result {
 	f.t.Helper()
 	res := f.delete(o)
 	require.Empty(f.t, res.Report.Delete.Refused)
@@ -135,14 +136,14 @@ func (f *deleteFixture) age() {
 	ctx := context.Background()
 	sp := f.s.casdb.SpannerClient()
 	var muts []*spanner.Mutation
-	err := sp.Single().Read(ctx, "AbfsGcLists", spanner.Key{gc.DefaultStateName}.AsPrefix(), []string{"Cycle", "CompleteTime"}).Do(func(row *spanner.Row) error {
+	err := sp.Single().Read(ctx, "AbfsGcLists", spanner.Key{collector.DefaultStateName}.AsPrefix(), []string{"Cycle", "CompleteTime"}).Do(func(row *spanner.Row) error {
 		var cycle int64
 		var complete spanner.NullTime
 		if err := row.Columns(&cycle, &complete); err != nil {
 			return err
 		}
 		if complete.Valid {
-			muts = append(muts, spanner.Update("AbfsGcLists", []string{"Name", "Cycle", "CompleteTime"}, []any{gc.DefaultStateName, cycle, complete.Time.Add(-100 * time.Hour)}))
+			muts = append(muts, spanner.Update("AbfsGcLists", []string{"Name", "Cycle", "CompleteTime"}, []any{collector.DefaultStateName, cycle, complete.Time.Add(-100 * time.Hour)}))
 		}
 		return nil
 	})
@@ -244,7 +245,7 @@ func TestDeleteGC_MatchesTheMarkerTheScanRead(t *testing.T) {
 	f.setMarker(other, marker(7))
 	_, err := f.s.casdb.SpannerClient().Apply(ctx, []*spanner.Mutation{spanner.Insert("AbfsGcLists",
 		[]string{"Name", "Cycle", "SnapshotTime", "CompleteTime", "CacheTTLSeconds", "Markers"},
-		[]any{gc.DefaultStateName, int64(7), f.old, time.Now().Add(-200 * time.Hour), int64(3600), int64(1)})})
+		[]any{collector.DefaultStateName, int64(7), f.old, time.Now().Add(-200 * time.Hour), int64(3600), int64(1)})})
 	require.NoError(err)
 	f.age()
 
@@ -568,7 +569,7 @@ func TestDeleteGC_EndedMountWithoutKeepAlive(t *testing.T) {
 	f.age()
 
 	res := f.deletes(nil)
-	require.Equal(int64(1), res.Report.Refs[gc.RefMount].Ended)
+	require.Equal(int64(1), res.Report.Refs[collector.RefMount].Ended)
 	require.Zero(res.Report.LiveMounts.WithoutKeepAlive)
 	require.Empty(res.Report.Delete.Warnings)
 	require.Equal(int64(1), res.Report.Delete.Step.Deleted)
@@ -662,7 +663,7 @@ func TestDeleteGC_CycleOrder(t *testing.T) {
 	require.NoError(err)
 	probes := f.checks.probes
 	_, err = f.deleteWith(f.s.casdb.BTClient(), nil)
-	var refused *gc.ErrCondemnRefused
+	var refused *collector.ErrCondemnRefused
 	require.ErrorAs(err, &refused)
 	require.Equal(probes, f.checks.probes)
 }
@@ -693,7 +694,7 @@ func TestDeleteGC_OutOfTime(t *testing.T) {
 	// batch of two and no other.
 	o := f.deleteOpts()
 	o.Shards, o.DeleteWorkers = 1, 1
-	o.Deadline = time.Now().Add(gc.DeadlineReserve + time.Hour)
+	o.Deadline = time.Now().Add(collector.DeadlineReserve + time.Hour)
 	var ahead atomic.Int64
 	o.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
 	var deletes atomic.Int32
@@ -706,7 +707,7 @@ func TestDeleteGC_OutOfTime(t *testing.T) {
 	res, err := f.deleteWith(bt, o)
 	require.NoError(err)
 	r := res.Report
-	require.Equal(gc.OutcomeDeleteOutOfTime, r.Outcome())
+	require.Equal(collector.OutcomeDeleteOutOfTime, r.Outcome())
 	require.True(r.Delete.Budget.OutOfTime)
 	require.Empty(r.Delete.Step.Error)
 	require.Equal(int32(2), deletes.Load())
@@ -735,7 +736,7 @@ func TestDeleteGC_OutOfTime(t *testing.T) {
 	f.requirePresent(dead...)
 
 	res = f.deletes(nil)
-	require.Equal(gc.OutcomeOK, res.Report.Outcome())
+	require.Equal(collector.OutcomeOK, res.Report.Outcome())
 	require.Nil(res.Report.Delete.Budget)
 	require.Equal(int64(len(left)), res.Report.Delete.Step.Deleted)
 	f.requireGone(left...)
@@ -1091,14 +1092,14 @@ func TestDeleteGC_ChecksObjectsWrittenDuringTheScan(t *testing.T) {
 		return out
 	}
 
-	res, err := gc.Condemn(ctx, f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), f.s, &f.deleteOpts().CondemnOpts)
+	res, err := collector.Condemn(ctx, f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), f.s, &f.deleteOpts().CondemnOpts)
 	require.NoError(err)
 	require.Equal(int64(n), res.Report.Consistency.TooNew)
 	require.Nil(res.Report.Delete.TooNew)
 	require.Empty(readsOf())
 
 	o := f.deleteOpts().DryRunOpts
-	res, err = gc.DryRun(ctx, f.s.casdb.SpannerClient(), bt, f.s, &o)
+	res, err = collector.DryRun(ctx, f.s.casdb.SpannerClient(), bt, f.s, &o)
 	require.NoError(err)
 	require.Equal(int64(n), res.Report.Consistency.TooNew)
 	require.Nil(res.Report.Delete.TooNew)
@@ -1120,7 +1121,7 @@ func TestDeleteGC_ChecksObjectsWrittenDuringTheScan(t *testing.T) {
 	res, err = f.deleteWith(bt, nil)
 	require.NoError(err)
 	require.Equal(int64(n), res.Report.Consistency.TooNew)
-	require.Equal(&gc.TooNewReport{Keys: n}, res.Report.Delete.TooNew)
+	require.Equal(&collector.TooNewReport{Keys: n}, res.Report.Delete.TooNew)
 	require.Empty(res.Report.Delete.Refused)
 	require.Equal(int64(1), res.Report.Delete.Step.Deleted)
 	require.Equal(map[string]int{gc.TableName: n}, readsOf())
@@ -1248,7 +1249,7 @@ func TestDeleteGC_OffAndOnAgainHoldsAnew(t *testing.T) {
 	added := f.withoutGCRow("added while GC was off", f.old)
 
 	res, err := f.deleteWith(f.s.casdb.BTClient(), nil)
-	var refused *gc.ErrCondemnRefused
+	var refused *collector.ErrCondemnRefused
 	require.ErrorAs(err, &refused)
 	require.Equal(int64(1), res.Report.Consistency.MissingGCRows)
 	require.True(res.Report.Condemn.RecordsCleared)

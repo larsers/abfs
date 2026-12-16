@@ -27,6 +27,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // serverRow writes a row of AbfsGcServers as a server process with the given
@@ -74,7 +75,7 @@ func TestDryRunGC_PrunesServerRows(t *testing.T) {
 
 	// A condemn or delete lease with a longer grace keeps rows for it, even
 	// in a dry run with the default grace.
-	l, err := gc.AcquireLease(ctx, f.s.casdb.SpannerClient(), gc.DefaultStateName, "condemn", gc.PhaseCondemn, time.Minute, 120*time.Hour)
+	l, err := collector.AcquireLease(ctx, f.s.casdb.SpannerClient(), collector.DefaultStateName, "condemn", collector.PhaseCondemn, time.Minute, 120*time.Hour)
 	require.NoError(err)
 	l.Release()
 	f.serverRow("crash-old", time.Hour, f.now.Add(-100*time.Hour), none, none)
@@ -85,7 +86,7 @@ func TestDryRunGC_PrunesServerRows(t *testing.T) {
 
 	// So does the run's own grace.
 	f.serverRow("crash-older", time.Hour, f.now.Add(-150*time.Hour), none, none)
-	o := gc.DefaultDryRunOpts()
+	o := collector.DefaultDryRunOpts()
 	o.Shards, o.Grace = 3, 160*time.Hour
 	r = f.run(&o).Report
 	require.Zero(r.Replicas.ServersRemoved)
@@ -137,15 +138,15 @@ func TestDryRunGC_CountsKeepAliveMounts(t *testing.T) {
 	require.Equal(int64(1), m.WithoutKeepAlive)
 	require.Equal(int64(1), m.WithoutLocalWriteCheck)
 	require.Zero(m.TouchIntervalTooLong)
-	require.Equal([]gc.MountSample{{Details: none.String(), Host: "host-d", User: "u"}}, m.Samples["without_keepalive"])
-	require.Equal([]gc.MountSample{{Details: noCheck.String(), Host: "host-b", User: "u"}}, m.Samples["without_local_write_check"])
+	require.Equal([]collector.MountSample{{Details: none.String(), Host: "host-d", User: "u"}}, m.Samples["without_keepalive"])
+	require.Equal([]collector.MountSample{{Details: noCheck.String(), Host: "host-b", User: "u"}}, m.Samples["without_local_write_check"])
 
 	// 1.1 x 33 h is past 72 h less a stopped server's 36 h and the margin,
 	// and 1.1 x 30 h past that less the 6 h cache TTL of the servers.
 	f.serverRow("srv-1-bb", 36*time.Hour, f.now.Add(-2*time.Hour), f.now.Add(-time.Hour), time.Time{})
 	m = f.run(nil).Report.LiveMounts
 	require.Equal(int64(2), m.TouchIntervalTooLong)
-	require.ElementsMatch([]gc.MountSample{{Details: slow.String(), Host: "host-c", User: "u"}, {Details: ttl.String(), Host: "host-e", User: "u"}}, m.Samples["touch_interval_too_long"])
+	require.ElementsMatch([]collector.MountSample{{Details: slow.String(), Host: "host-c", User: "u"}, {Details: ttl.String(), Host: "host-e", User: "u"}}, m.Samples["touch_interval_too_long"])
 }
 
 // A server that lost map row touches does not shorten the keep-alive limit
@@ -196,7 +197,7 @@ func TestCondemnGC_OlderServerLeavesNoRecord(t *testing.T) {
 	o := f.opts()
 	o.ExpectedReplicas = 2
 	_, err := f.condemn(o)
-	var refused *gc.ErrCondemnRefused
+	var refused *collector.ErrCondemnRefused
 	require.ErrorAs(err, &refused)
 	require.Equal([]string{"replica srv-1-bb: follows the GC rules of version 4, older than version 5 of this collector"}, refused.Reasons)
 	require.Empty(f.markerCells(k))

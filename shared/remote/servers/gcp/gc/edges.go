@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package gc holds the garbage collector of the GCP server: the GC edges of
-// each object and the Bigtable table abfsgc that stores them.
+// Package gc holds what a GCP server does for the garbage collector: the GC
+// edges of each object, the tables that store them, the touches, the rescue of
+// condemned objects and the heartbeat row. Package collector deletes objects.
 package gc
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/google/abfs/binding"
@@ -32,11 +34,13 @@ type Hash = entities.Hash
 
 // ExtractorVersion is the version of the GC rules a server follows; the collector
 // refuses to delete while an older server may have run. Bump it when Edges or a
-// server rule the delete depends on changes, and raise requiredVersion for the
+// server rule the delete depends on changes, and raise RequiredVersion for the
 // types whose edges changed.
 const ExtractorVersion = 5
 
-func requiredVersion(typ string) int64 {
+// RequiredVersion returns the oldest version of the GC rules whose edges of a
+// typ object are still right.
+func RequiredVersion(typ string) int64 {
 	if typ == string(gitobjects.ObjectTypeDeepTree) {
 		return 2
 	}
@@ -181,4 +185,14 @@ func UnpackEdges(b []byte) ([]Hash, error) {
 		copy(edges[i][:], b[i*entities.HashSize:])
 	}
 	return edges, nil
+}
+
+// TypeNames returns the object types the garbage collector knows, sorted.
+func TypeNames() []string {
+	names := []string{string(entities.ObjectTypeBlob)}
+	for t := range maps.Keys(objects.Factory) {
+		names = append(names, string(t))
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }

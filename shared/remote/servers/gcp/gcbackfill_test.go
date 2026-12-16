@@ -31,6 +31,7 @@ import (
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // backfillFixture holds objects that a server without gc rows added.
@@ -89,13 +90,13 @@ func TestBackfillGC_WritesMissingRows(t *testing.T) {
 	ctx := context.Background()
 	f := newBackfillFixture(t)
 
-	stats, err := f.s.BackfillGC(ctx, &gc.BackfillOpts{Shards: 3, BatchSize: 4})
+	stats, err := collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{Shards: 3, BatchSize: 4})
 	require.NoError(err)
 	require.True(stats.Done)
 	require.Equal(int64(len(f.keys)), stats.Scanned)
 	require.Zero(stats.Current)
 	require.Equal(int64(1), stats.Malformed)
-	require.Equal(map[string]*gc.TypeCounts{
+	require.Equal(map[string]*collector.TypeCounts{
 		"blob":       {Written: 20},
 		"tree":       {Written: 2, Edges: 21},
 		"build-info": {Written: 1, Edges: 2},
@@ -114,7 +115,7 @@ func TestBackfillGC_WritesMissingRows(t *testing.T) {
 	}
 
 	// Every row is current now.
-	stats, err = f.s.BackfillGC(ctx, &gc.BackfillOpts{})
+	stats, err = collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{})
 	require.NoError(err)
 	require.Equal(int64(len(f.keys)), stats.Current)
 	require.Empty(stats.Types)
@@ -124,7 +125,7 @@ func TestBackfillGC_DryRunWritesNothing(t *testing.T) {
 	require := require.New(t)
 	f := newBackfillFixture(t)
 
-	stats, err := f.s.BackfillGC(context.Background(), &gc.BackfillOpts{DryRun: true, Rate: 10000})
+	stats, err := collector.Backfill(context.Background(), f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{DryRun: true, Rate: 10000})
 	require.NoError(err)
 	require.Equal(int64(20), stats.Types["blob"].Written)
 	require.Equal(int64(21), stats.Types["tree"].Edges)
@@ -137,7 +138,7 @@ func TestBackfillGC_RewritesOlderVersions(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
 	f := newBackfillFixture(t)
-	_, err := f.s.BackfillGC(ctx, &gc.BackfillOpts{})
+	_, err := collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{})
 	require.NoError(err)
 
 	mut := bigtable.NewMutation()
@@ -145,9 +146,9 @@ func TestBackfillGC_RewritesOlderVersions(t *testing.T) {
 	require.NoError(f.s.casdb.BTClient().Open(gc.TableName).Apply(ctx, f.tree.String(), mut))
 	require.Zero(readGCRow(t, f.s, f.tree).Version)
 
-	stats, err := f.s.BackfillGC(ctx, &gc.BackfillOpts{})
+	stats, err := collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{})
 	require.NoError(err)
-	require.Equal(map[string]*gc.TypeCounts{"tree": {Written: 1, Edges: 1}}, stats.Types)
+	require.Equal(map[string]*collector.TypeCounts{"tree": {Written: 1, Edges: 1}}, stats.Types)
 	// The cells of the older row are newer than the object row; they are
 	// replaced, not shadowing the new ones.
 	row := readGCRow(t, f.s, f.tree)
@@ -187,10 +188,10 @@ func TestBackfillGC_RewritesOnlyOutdatedTypes(t *testing.T) {
 	writeGCRow(t, s, top.Hash, "deeptree", nil, v1, 1)
 	treeRow := readGCRow(t, s, tree)
 
-	stats, err := s.BackfillGC(ctx, &gc.BackfillOpts{})
+	stats, err := collector.Backfill(ctx, s.casdb.BTClient(), s, &collector.BackfillOpts{})
 	require.NoError(err)
 	require.Equal(int64(2), stats.Current)
-	require.Equal(map[string]*gc.TypeCounts{"deeptree": {Written: 2, Edges: 1}}, stats.Types)
+	require.Equal(map[string]*collector.TypeCounts{"deeptree": {Written: 2, Edges: 1}}, stats.Types)
 	row := readGCRow(t, s, top.Hash)
 	require.Equal(int64(gc.ExtractorVersion), row.Version)
 	require.Equal([]entities.Hash{chunk.Hash}, row.Edges)
@@ -198,7 +199,7 @@ func TestBackfillGC_RewritesOnlyOutdatedTypes(t *testing.T) {
 	require.Equal(int64(gc.ExtractorVersion), readGCRow(t, s, chunk.Hash).Version)
 	require.Equal(treeRow, readGCRow(t, s, tree))
 
-	stats, err = s.BackfillGC(ctx, &gc.BackfillOpts{})
+	stats, err = collector.Backfill(ctx, s.casdb.BTClient(), s, &collector.BackfillOpts{})
 	require.NoError(err)
 	require.Equal(int64(4), stats.Current)
 	require.Empty(stats.Types)
@@ -223,7 +224,7 @@ func TestBackfillGC_KeyRange(t *testing.T) {
 	slices.Sort(keys)
 	start, end := keys[5], keys[15]
 
-	stats, err := f.s.BackfillGC(context.Background(), &gc.BackfillOpts{Start: start, End: end, Shards: 4, BatchSize: 3})
+	stats, err := collector.Backfill(context.Background(), f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{Start: start, End: end, Shards: 4, BatchSize: 3})
 	require.NoError(err)
 	require.True(stats.Done)
 	require.Equal(int64(10), stats.Scanned)
@@ -243,7 +244,7 @@ func TestBackfillGC_StopsWithResumeKey(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	stats, err := f.s.BackfillGC(ctx, &gc.BackfillOpts{Start: "4", Shards: 2})
+	stats, err := collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{Start: "4", Shards: 2})
 	require.Error(err)
 	require.False(stats.Done)
 	require.Equal("4", stats.ResumeKey)
@@ -260,10 +261,10 @@ func TestBackfillGC_CountsUnreadableObjects(t *testing.T) {
 		Content:  `[{"size":35,"depot":"small","id":"gone"}]`,
 	}))
 
-	stats, err := f.s.BackfillGC(ctx, &gc.BackfillOpts{})
+	stats, err := collector.Backfill(ctx, f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{})
 	require.ErrorContains(err, "1 objects")
 	require.True(stats.Done)
-	require.Equal(&gc.TypeCounts{Written: 2, Edges: 21, Failed: 1}, stats.Types["tree"])
+	require.Equal(&collector.TypeCounts{Written: 2, Edges: 21, Failed: 1}, stats.Types["tree"])
 	require.Nil(readGCRow(t, f.s, lost))
 	require.NotNil(readGCRow(t, f.s, f.bigTree))
 }
@@ -281,7 +282,7 @@ func TestBackfillGC_ReadsLeaveCondemnMarkers(t *testing.T) {
 	t.Cleanup(f.s.stopGCHooks)
 	condemnObject(t, f.s, f.bigTree, 3)
 
-	_, err = f.s.BackfillGC(context.Background(), &gc.BackfillOpts{})
+	_, err = collector.Backfill(context.Background(), f.s.casdb.BTClient(), f.s, &collector.BackfillOpts{})
 	require.NoError(err)
 	require.NotNil(readGCRow(t, f.s, f.bigTree))
 	require.True(isCondemned(t, f.s, f.bigTree))

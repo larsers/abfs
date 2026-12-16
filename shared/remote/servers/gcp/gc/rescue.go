@@ -34,9 +34,9 @@ type Rescuer struct {
 
 func NewRescuer(client *bigtable.Client) *Rescuer {
 	return &Rescuer{
-		objects:        client.Open(objectsTable),
+		objects:        client.Open(ObjectsTable),
 		gcTable:        client.Open(TableName),
-		retryWait:      firstRetryWait,
+		retryWait:      FirstRetryWait,
 		attemptTimeout: touchWriteTimeout,
 	}
 }
@@ -84,7 +84,7 @@ func (r *Rescuer) Rescue(ctx context.Context, key Hash, condemned []byte) (bool,
 func (r *Rescuer) clear(ctx context.Context, row string, condemned []byte) (bool, error) {
 	del := bigtable.NewMutation()
 	del.DeleteCellsInColumn(ObjectsFamily, CondemnedColumn)
-	mut := bigtable.NewCondMutation(markerPredicate(condemned), del, nil)
+	mut := bigtable.NewCondMutation(MarkerPredicate(condemned), del, nil)
 	var matched bool
 	err := r.retry(ctx, func(ctx context.Context) error {
 		return r.objects.Apply(ctx, row, mut, bigtable.GetCondMutationResult(&matched))
@@ -97,10 +97,10 @@ func (r *Rescuer) marker(ctx context.Context, row string) (bool, []byte, error) 
 	err := r.retry(ctx, func(ctx context.Context) error {
 		var err error
 		res, err = r.objects.ReadRow(ctx, row, bigtable.RowFilter(bigtable.ChainFilters(
-			bigtable.FamilyFilter(objectsMetaFamily+"|"+ObjectsFamily), bigtable.LatestNFilter(1))))
+			bigtable.FamilyFilter(ObjectsMetaFamily+"|"+ObjectsFamily), bigtable.LatestNFilter(1))))
 		return err
 	})
-	if err != nil || len(res[objectsMetaFamily]) == 0 {
+	if err != nil || len(res[ObjectsMetaFamily]) == 0 {
 		return false, nil, err
 	}
 	for _, item := range res[ObjectsFamily] {
@@ -113,30 +113,5 @@ func (r *Rescuer) marker(ctx context.Context, row string) (bool, []byte, error) 
 
 // retry bounds each attempt so that a stalled write cannot land after the rescue gave up.
 func (r *Rescuer) retry(ctx context.Context, f func(ctx context.Context) error) error {
-	return retryWith(ctx, r.retryWait, writeBudget{deadline: r.attemptTimeout}, f)
-}
-
-// Retry calls f with the retries of the collector writes.
-func Retry(ctx context.Context, f func() error) error {
-	return retryWith(ctx, firstRetryWait, writeBudget{}, func(context.Context) error { return f() })
-}
-
-func retryWith(ctx context.Context, wait time.Duration, b writeBudget, f func(ctx context.Context) error) error {
-	for attempt := 1; ; attempt++ {
-		actx, cancel, err := b.attempt(ctx)
-		if err != nil {
-			return err
-		}
-		err = f(actx)
-		cancel()
-		if err == nil || attempt == writeAttempts || !retryable(ctx, err) {
-			return err
-		}
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return err
-		}
-		wait = min(2*wait, maxRetryWait)
-	}
+	return RetryWith(ctx, r.retryWait, attemptDeadline(r.attemptTimeout), f)
 }

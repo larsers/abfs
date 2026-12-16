@@ -32,6 +32,7 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // staleLease records in AbfsGcState a lease of another holder that expired ten
@@ -40,13 +41,13 @@ import (
 func (f *deleteFixture) staleLease() {
 	f.t.Helper()
 	_, err := f.s.casdb.SpannerClient().Apply(context.Background(), []*spanner.Mutation{spanner.Update("AbfsGcState",
-		[]string{"Name", "LeaseHolder", "LeaseExpiry"}, []any{gc.DefaultStateName, "crashed-collector", time.Now().Add(-10 * time.Minute)})})
+		[]string{"Name", "LeaseHolder", "LeaseExpiry"}, []any{collector.DefaultStateName, "crashed-collector", time.Now().Add(-10 * time.Minute)})})
 	require.NoError(f.t, err)
 }
 
 // undo runs gc undo of the cycles first to last with a Bigtable client that
 // records the keys of the objects rows it writes, in order.
-func (f *deleteFixture) undo(first, last int64) (*gc.UndoReport, []string) {
+func (f *deleteFixture) undo(first, last int64) (*collector.UndoReport, []string) {
 	f.t.Helper()
 	var mu sync.Mutex
 	var rows []string
@@ -58,10 +59,10 @@ func (f *deleteFixture) undo(first, last int64) (*gc.UndoReport, []string) {
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	}))
-	o := gc.DefaultUndoOpts()
+	o := collector.DefaultUndoOpts()
 	o.Cycle, o.Through = first, last
 	f.staleLease()
-	rep, err := gc.Undo(context.Background(), f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), &o)
+	rep, err := collector.Undo(context.Background(), f.s.casdb.SpannerClient(), bt, f.s.storage.Bucket(f.bucket), &o)
 	require.NoError(f.t, err)
 	return rep, rows
 }
@@ -72,15 +73,15 @@ func (f *deleteFixture) undo(first, last int64) (*gc.UndoReport, []string) {
 func TestUndoGC_ListsUnderTheLease(t *testing.T) {
 	require := require.New(t)
 	f := newDeleteFixture(t)
-	w := f.s.storage.Bucket(f.bucket).Object("abfsgc/deleted/" + gc.DefaultStateName + "/1/0-0-0").NewWriter(context.Background())
+	w := f.s.storage.Bucket(f.bucket).Object("abfsgc/deleted/" + collector.DefaultStateName + "/1/0-0-0").NewWriter(context.Background())
 	require.NoError(w.Close())
-	other, err := gc.AcquireLease(context.Background(), f.s.casdb.SpannerClient(), gc.DefaultStateName, "running-collector", gc.PhaseUndo, time.Hour, 0)
+	other, err := collector.AcquireLease(context.Background(), f.s.casdb.SpannerClient(), collector.DefaultStateName, "running-collector", collector.PhaseUndo, time.Hour, 0)
 	require.NoError(err)
 	t.Cleanup(other.Release)
-	o := gc.DefaultUndoOpts()
+	o := collector.DefaultUndoOpts()
 	o.Cycle = 1
-	_, err = gc.Undo(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), &o)
-	var held *gc.ErrLeaseHeld
+	_, err = collector.Undo(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), &o)
+	var held *collector.ErrLeaseHeld
 	require.ErrorAs(err, &held)
 }
 
@@ -91,11 +92,11 @@ func TestUndoGC_RefusedUndoKeepsTheState(t *testing.T) {
 	ctx := context.Background()
 	f := newDeleteFixture(t)
 	sp := f.s.casdb.SpannerClient()
-	lease, err := gc.AcquireLease(ctx, sp, gc.DefaultStateName, "collector", gc.PhaseUndo, time.Hour, 0)
+	lease, err := collector.AcquireLease(ctx, sp, collector.DefaultStateName, "collector", collector.PhaseUndo, time.Hour, 0)
 	require.NoError(err)
 	lease.Release()
 	state := func() []any {
-		row, err := sp.Single().ReadRow(ctx, "AbfsGcState", spanner.Key{gc.DefaultStateName}, []string{"Cycle", "LeaseHolder", "CycleStartTime", "UpdateTime"})
+		row, err := sp.Single().ReadRow(ctx, "AbfsGcState", spanner.Key{collector.DefaultStateName}, []string{"Cycle", "LeaseHolder", "CycleStartTime", "UpdateTime"})
 		require.NoError(err)
 		var cycle spanner.NullInt64
 		var holder spanner.NullString
@@ -104,9 +105,9 @@ func TestUndoGC_RefusedUndoKeepsTheState(t *testing.T) {
 		return []any{cycle, holder, start, update}
 	}
 	before := state()
-	o := gc.DefaultUndoOpts()
+	o := collector.DefaultUndoOpts()
 	o.Cycle = 1
-	_, err = gc.Undo(ctx, sp, f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), &o)
+	_, err = collector.Undo(ctx, sp, f.s.casdb.BTClient(), f.s.storage.Bucket(f.bucket), &o)
 	require.ErrorContains(err, "found no delete records")
 	require.Equal(before, state())
 }

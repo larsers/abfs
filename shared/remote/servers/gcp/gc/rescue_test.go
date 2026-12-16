@@ -36,12 +36,12 @@ func putObjectRow(t *testing.T, client *bigtable.Client, key Hash, condemned []b
 	if condemned != nil {
 		mut.Set(ObjectsFamily, CondemnedColumn, bigtable.Now(), condemned)
 	}
-	require.NoError(t, client.Open(objectsTable).Apply(context.Background(), key.String(), mut))
+	require.NoError(t, client.Open(ObjectsTable).Apply(context.Background(), key.String(), mut))
 }
 
 func condemnedOf(t *testing.T, client *bigtable.Client, key Hash) []byte {
 	t.Helper()
-	r, err := client.Open(objectsTable).ReadRow(context.Background(), key.String(), bigtable.RowFilter(bigtable.LatestNFilter(1)))
+	r, err := client.Open(ObjectsTable).ReadRow(context.Background(), key.String(), bigtable.RowFilter(bigtable.LatestNFilter(1)))
 	require.NoError(t, err)
 	for _, item := range r[ObjectsFamily] {
 		if item.Column == ObjectsFamily+":"+CondemnedColumn {
@@ -85,7 +85,7 @@ func TestRescuer_Rescue(t *testing.T) {
 			_, touched := cellTime(t, client, TableName, key.String(), TouchFamily, TouchColumn)
 			require.Equal(tt.wantTouch, touched)
 			if tt.deleted {
-				r, err := client.Open(objectsTable).ReadRow(context.Background(), key.String())
+				r, err := client.Open(ObjectsTable).ReadRow(context.Background(), key.String())
 				require.NoError(err)
 				require.Empty(r, "the rescue created the row again")
 			}
@@ -134,7 +134,7 @@ func TestRescuer_ConcurrentRescuesAndChangingMarker(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		objects := client.Open(objectsTable)
+		objects := client.Open(ObjectsTable)
 		for cycle := int64(2); ; cycle++ {
 			select {
 			case <-stop:
@@ -190,4 +190,24 @@ func TestRescuer_ConcurrentRescuesAndChangingMarker(t *testing.T) {
 	require.NoError(err)
 	require.True(live)
 	require.Nil(condemnedOf(t, client, key))
+}
+
+// A rescue write that stalls ends after its attempt timeout and is retried
+// within the client's call.
+func TestRescuer_AttemptTimeout(t *testing.T) {
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stalls := &stallCalls{method: "/CheckAndMutateRow"}
+	client := newHooksTestBigtable(t, stalls.options()...)
+	key := testHashes(1)[0]
+	putObjectRow(t, client, key, MarkerValue(3))
+	r := NewRescuer(client)
+	r.attemptTimeout = 200 * time.Millisecond
+	stalls.n.Store(1)
+	live, err := r.Rescue(ctx, key, MarkerValue(3))
+	require.NoError(err)
+	require.True(live)
+	require.Nil(condemnedOf(t, client, key))
+	require.Equal(int32(2), stalls.calls.Load())
 }

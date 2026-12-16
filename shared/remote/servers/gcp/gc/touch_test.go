@@ -52,10 +52,9 @@ func newHooksTestBigtable(t *testing.T, opts ...grpc.DialOption) *bigtable.Clien
 	adm, err := bigtable.NewAdminClient(ctx, "test-proj", "test-bt", option.WithGRPCConn(conn))
 	require.NoError(t, err)
 	tables := map[string][]string{
-		objectsTable:    {"meta", "data", ObjectsFamily},
-		mapsTableName:   {mapsFamily},
-		TableName:       {EdgesFamily, TouchFamily},
-		chunksTableName: {objectsDataFamily},
+		ObjectsTable:  {"meta", "data", ObjectsFamily},
+		MapsTableName: {MapsFamily},
+		TableName:     {EdgesFamily, TouchFamily},
 	}
 	for table, families := range tables {
 		require.NoError(t, adm.CreateTable(ctx, table))
@@ -98,8 +97,8 @@ func TestToucher_WritesObjectAndMapRowTouches(t *testing.T) {
 	mapRow := key.String() + "#" + key.String()
 	added := bigtable.Now()
 	mut := bigtable.NewMutation()
-	mut.Set(mapsFamily, "", added, []byte("1"))
-	require.NoError(client.Open(mapsTableName).Apply(ctx, mapRow, mut))
+	mut.Set(MapsFamily, "", added, []byte("1"))
+	require.NoError(client.Open(MapsTableName).Apply(ctx, mapRow, mut))
 	time.Sleep(2 * time.Millisecond)
 
 	toucher := NewToucher(client, 10)
@@ -111,7 +110,7 @@ func TestToucher_WritesObjectAndMapRowTouches(t *testing.T) {
 	require.Equal(TouchStats{Written: 1, MapRowsWritten: 1}, toucher.Stats())
 	_, ok := cellTime(t, client, TableName, key.String(), TouchFamily, TouchColumn)
 	require.True(ok, "no touch in the gc row")
-	ts, ok := cellTime(t, client, mapsTableName, mapRow, mapsFamily, "")
+	ts, ok := cellTime(t, client, MapsTableName, mapRow, MapsFamily, "")
 	require.True(ok)
 	require.Greater(ts, added, "the map row cell was not rewritten")
 }
@@ -589,4 +588,19 @@ func TestToucher_LateWhileTheWriteRuns(t *testing.T) {
 	<-done
 	require.False(tc.Late())
 	require.Equal(TouchStats{Written: 1}, tc.Stats())
+}
+
+// A touch written later than TouchDrainBound after it was queued, as after a
+// freeze of the process, counts as failed, so that the next heartbeat records
+// a loss: the collector counts on touches landing within the bound.
+func TestToucher_LateTouchFails(t *testing.T) {
+	require := require.New(t)
+	tc := newToucher(newHooksTestBigtable(t), 10)
+	tc.lateAfter = 100 * time.Millisecond
+	keys := testHashes(2)
+	require.True(tc.TouchObject(keys[0]))
+	time.Sleep(150 * time.Millisecond)
+	require.True(tc.TouchObject(keys[1]))
+	tc.flush(context.Background(), []touch{<-tc.queue, <-tc.queue})
+	require.Equal(TouchStats{Written: 2, Failed: 1}, tc.Stats())
 }

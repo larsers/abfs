@@ -123,7 +123,7 @@ func TestEdgeWriter_RetriesTransientErrors(t *testing.T) {
 		{"always unavailable", []error{
 			status.Error(codes.Unavailable, "1"), status.Error(codes.Unavailable, "2"), status.Error(codes.Unavailable, "3"),
 			status.Error(codes.Unavailable, "4"), status.Error(codes.Unavailable, "5"), status.Error(codes.Unavailable, "6"),
-		}, writeAttempts, true},
+		}, WriteAttempts, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -186,7 +186,7 @@ func TestEdgeWriter_AttemptDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	calls := 0
-	w := &EdgeWriter{budget: writeBudget{deadline: 50 * time.Millisecond}, apply: func(ctx context.Context, row string, m *bigtable.Mutation) error {
+	w := &EdgeWriter{WriteDeadline: 50 * time.Millisecond, apply: func(ctx context.Context, row string, m *bigtable.Mutation) error {
 		calls++
 		if calls == 1 {
 			<-ctx.Done()
