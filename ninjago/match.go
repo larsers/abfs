@@ -18,8 +18,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/google/ninja-go/build"
-
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/filesystem"
 	"github.com/google/abfs/shared/bindcas"
@@ -27,20 +25,16 @@ import (
 )
 
 type matchFiles struct {
-	buildDate        string
-	soongBuildDate   string
-	soongTemp        string
-	soongMetricsAggr string
-	soongBuild       string
+	buildDate      string
+	soongBuildDate string
+	ignored        *filesystem.IgnoredPaths
 }
 
-func newMatchFiles(outDir string) *matchFiles {
+func newMatchFiles(outDir string, ignoreSoongEnvAvail bool) *matchFiles {
 	return &matchFiles{
-		buildDate:        path.Join(outDir, "build_date.txt"),
-		soongBuildDate:   path.Join(outDir, "soong/build_date.txt"),
-		soongTemp:        path.Join(outDir, "soong/.temp") + "/",
-		soongMetricsAggr: path.Join(outDir, "soong/metrics_aggregation"),
-		soongBuild:       path.Join(outDir, "soong/build"),
+		buildDate:      path.Join(outDir, "build_date.txt"),
+		soongBuildDate: path.Join(outDir, "soong/build_date.txt"),
+		ignored:        filesystem.NewIgnoredPaths(outDir, ignoreSoongEnvAvail),
 	}
 }
 
@@ -71,38 +65,7 @@ func (c *ABFSBackend) ignoreMatch(ent *entities.PatchEntry) bool {
 		return true
 	}
 
-	// Launching build will clear out soong/.temp directory but this can be captured in a patch, ignore for now.
-	// Some build steps also leave empty dirs around in it.
-	if strings.HasPrefix(ent.Path, c.matchFiles.soongTemp) {
-		return true
-	}
-
-	// soong_ui removes this directory after each before.
-	if strings.HasPrefix(ent.Path, c.matchFiles.soongMetricsAggr) || strings.HasSuffix(ent.Path, "/soong_build_metrics.pb") {
-		return true
-	}
-
-	// soong_ui rewrites this file on each build.
-	if strings.HasPrefix(ent.Path, c.matchFiles.soongBuild) && strings.HasSuffix(ent.Path, ".ninja.globs_time") {
-		return true
-	}
-
-	// handle out/.path_interposer_origpath
-	if strings.HasSuffix(ent.Path, ".path_interposer_origpath") {
-		return true
-	}
-
-	if c.config.IgnoreSoongEnvAvail {
-		if strings.HasSuffix(ent.Path, "/soong/soong.environment.available") {
-			return true
-		}
-	}
-
-	if filesystem.IsGitPath(ent.Path) {
-		return true
-	}
-
-	return false
+	return c.matchFiles.ignored.Match(ent.Path)
 }
 
 func (c *ABFSBackend) cleanMatch(ent *entities.PatchEntry) error {
@@ -169,49 +132,8 @@ func (c *ABFSBackend) cacheMatch(resp *binding.EvalResponse, eval *Eval) error {
 	return binding.NewMatchError("cache mismatch (from fs) for %s req=%s resp=%s: %v", eval.step, eval.req.Hash, resp.Hash, err.Error())
 }
 
-// Currently, some Android build rules change their input directories. Rust in addition uses library
-// directories that might later be mutated by other targets.
-// These behaviors can lead to unnecessary mismatches, so we temporarily allow-list them. However, we
-// should eventually fix the rules to prevent such changes, as they can cause non-deterministic
-// build outcomes (non-hermicity).
-var excludeOutDirListingExacts = map[string]bool{
-	"":            true,
-	"soong":       true,
-	"soong/.temp": true,
-}
-
-func excludeDirListing(p string, eval *Eval) bool {
-	if eval.step.Node.Build.RuleName == "g.rust.rustc" {
-		return true
-	}
-
-	p = strings.TrimPrefix(p, entities.OutDir)
-	p = strings.TrimPrefix(p, "/")
-	if excludeOutDirListingExacts[p] {
-		return true
-	}
-
-	if strings.HasPrefix(p, "soong/.intermediates/") {
-		base := path.Base(p)
-		if strings.Contains(base, "static") || strings.Contains(base, "shared") {
-			return true
-		}
-	}
-
-	if filesystem.IsGitPath(p) {
-		return true
-	}
-
-	return false
-}
-
-func ignoreDirListForStep(step *build.Step) bool {
-	t := step.Node.Targets[0]
-	return strings.HasSuffix(t, ".rlib") || strings.HasSuffix(t, ".clippy")
-}
-
 func (c *ABFSBackend) reduceMatches(resp *binding.EvalResponse, eval *Eval) (entities.Patch, error) {
-	ignoreDirList := ignoreDirListForStep(eval.step)
+	ignoreDirList := filesystem.HasUnstableListings(eval.step.Node.Build.RuleName, eval.step.Node.Targets[0])
 
 	patch := resp.ReadPatch
 	reduced := make(entities.Patch, 0)
@@ -226,7 +148,7 @@ func (c *ABFSBackend) reduceMatches(resp *binding.EvalResponse, eval *Eval) (ent
 		if ent.State == entities.PatchEntryStateDirModified {
 			ent.Hash = entities.ZeroHash
 		}
-		if ent.Mode == entities.FileModeDir && (ignoreDirList || excludeDirListing(ent.Path, eval)) {
+		if ent.Mode == entities.FileModeDir && (ignoreDirList || filesystem.IsUnstableListing(ent.Path, entities.OutDir)) {
 			ent.Hash = entities.ZeroHash
 		}
 

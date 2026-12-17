@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package ninjago
+// Package envvars makes the environments of builds in different directories and by different users comparable.
+package envvars
 
 import (
 	"fmt"
@@ -34,8 +35,12 @@ var envVarIgnoreList = map[string]struct{}{
 // NormalizedEnvVars returns a map of environment variables that have been normalized
 // using the default ignore list.
 func NormalizedEnvVars() map[string]string {
-	osVars := os.Environ()
 	cwd, _ := os.Getwd()
+	return NormalizedEnvVarsOf(os.Environ(), cwd)
+}
+
+// NormalizedEnvVarsOf is NormalizedEnvVars for the environment of another process.
+func NormalizedEnvVarsOf(osVars []string, cwd string) map[string]string {
 	return NormalizeEnvVars(osVars, cwd, func(key string) bool {
 		_, ignore := envVarIgnoreList[key]
 		return !ignore

@@ -35,10 +35,10 @@ import (
 	"github.com/google/abfs/binding/run"
 	"github.com/google/abfs/cmd/abfs/nsjail"
 	"github.com/google/abfs/daemon"
-	"github.com/google/abfs/ninjago"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/envvars"
 	"github.com/google/abfs/shared/instance"
 )
 
@@ -500,7 +500,7 @@ func (e *Evaluator) fetchEnvVars(ctx context.Context, hash entities.Hash, relSrc
 		return nil, err
 	}
 
-	return ninjago.DenormalizeEnvVars(o.Vars, relSrcDir), nil
+	return envvars.DenormalizeEnvVars(o.Vars, relSrcDir), nil
 }
 
 func getEnv(envvars []string, key, defaultValue string) string {
