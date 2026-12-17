@@ -95,6 +95,8 @@ type HTTPMount interface {
 	GetRBETapDigest(ctx context.Context, goCount int64, input RBETapDigestInput) (*RBETapDigestResponse, error)
 	LoadTreeDigestMap(ctx context.Context, tree entities.Hash) error
 	AddDigestMapEntries(entries []binding.DigestEntry)
+	// HashPairs returns nil without MountInfo.MountREAPI.
+	HashPairs() *HashPairs
 }
 
 type MountInfo struct {
@@ -103,6 +105,8 @@ type MountInfo struct {
 	FetchTimeout   time.Duration
 	PartialClone   bool
 	RemoteReadOnly bool
+	// MountREAPI makes the mount keep what Siso needs to use ABFS as its cache.
+	MountREAPI bool
 }
 
 type Mount interface {

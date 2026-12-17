@@ -64,6 +64,9 @@ type CasfsMount struct {
 	digestMap        xxmap.StringMap[entities.SHA256]
 	loadedTrees      entities.SyncHashSet
 	loadedDigestMaps entities.SyncHashSet
+
+	// pairs is nil without MountREAPI.
+	pairs *HashPairs
 }
 
 func NewCasfsMount(osMounter OsMounter) *CasfsMount {
@@ -87,6 +90,9 @@ func (m *CasfsMount) Mount(ctx context.Context, mountPoint string, mntInfo Mount
 	m.mountPoint = mountPoint
 	m.store = store
 	m.MountInfo = mntInfo
+	if m.MountREAPI {
+		m.pairs = NewHashPairs(store, m.digestMap)
+	}
 
 	casfs, err := m.osMounter.DoMount(mountPoint, &m.MountInfo, m.Config(), store)
 	if err != nil {
@@ -679,6 +685,10 @@ func (m *CasfsMount) SetRBEDigest(ctx context.Context, p string, digest rbemodel
 		return err
 	}
 
+	if m.pairs != nil {
+		return m.setPairedDigest(p, digest, mode)
+	}
+
 	if dir := path.Dir(p); dir != "." && dir != "/" {
 		if err := m.casfs.MkdirAll(dir, 0755); err != nil {
 			return fmt.Errorf("failed to create parent directories for %s: %w", p, err)
@@ -723,6 +733,84 @@ func (m *CasfsMount) SetRBEDigest(ctx context.Context, p string, digest rbemodel
 	}
 
 	return m.casfs.SetARISize(p, digestToARI(digest), digest.Size)
+}
+
+func (m *CasfsMount) findPair(digest rbemodel.Digest) (HashPair, error) {
+	if !entities.IsSHA256(digest.SHA256) {
+		return HashPair{}, fmt.Errorf("invalid sha256 %q", digest.SHA256)
+	}
+	pair, ok := m.pairs.BySHA256(entities.NewSHA256(digest.SHA256))
+	if !ok {
+		return HashPair{}, fmt.Errorf("content of digest %s is not known", digest.SHA256)
+	}
+	if pair.Size != digest.Size {
+		return HashPair{}, fmt.Errorf("digest %s has size %d, not %d", digest.SHA256, pair.Size, digest.Size)
+	}
+	return pair, nil
+}
+
+// setPairedDigest makes p a file whose content is loaded from ABFS on the first read.
+func (m *CasfsMount) setPairedDigest(p string, digest rbemodel.Digest, mode uint32) error {
+	if mode&syscall.S_IFMT != syscall.S_IFREG {
+		return fmt.Errorf("mode %#o of %s is not that of a regular file", mode, p)
+	}
+	pair, err := m.findPair(digest)
+	if err != nil {
+		return err
+	}
+	if dir := path.Dir(p); dir != "." && dir != "/" {
+		if err := m.casfs.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("failed to create parent directories for %s: %w", p, err)
+		}
+	}
+
+	stat, err := m.casfs.Lstat(p)
+	if err != nil && !entities.IsNotExist(err) {
+		return fmt.Errorf("failed to stat %s: %w", p, err)
+	}
+	if err == nil {
+		if stat.IsDir() {
+			return fmt.Errorf("cannot overwrite existing directory %s with file", p)
+		}
+		if osFileInfoToMode(stat) == mode {
+			same, err := m.hasContent(p, pair.Hash)
+			if err != nil {
+				return err
+			}
+			if same {
+				return nil
+			}
+		}
+		// A new file leaves other hard links to the old one alone.
+		if err := m.casfs.Remove(p); err != nil {
+			return fmt.Errorf("failed to remove existing file %s: %w", p, err)
+		}
+	}
+
+	if err := m.casfs.Mknod(p, entities.FileMode(mode), 0); err != nil {
+		return fmt.Errorf("failed to create file inode for %s: %w", p, err)
+	}
+	if err := m.casfs.SetHashSize(p, pair.Hash, pair.Size); err != nil {
+		// The empty file must not pass for the content.
+		return errors.Join(fmt.Errorf("failed to set hash of %s: %w", p, err), m.casfs.Remove(p))
+	}
+	return nil
+}
+
+// hasContent reports whether the regular file p has no local changes and the given hash.
+func (m *CasfsMount) hasContent(p string, hash entities.Hash) (bool, error) {
+	dirty, err := m.casfs.Dirty(p)
+	if err != nil {
+		return false, fmt.Errorf("failed to check dirty state for %s: %w", p, err)
+	}
+	if dirty {
+		return false, nil
+	}
+	stat, err := m.casfs.BackendStat(p)
+	if err != nil {
+		return false, fmt.Errorf("failed to read hash of %s: %w", p, err)
+	}
+	return !stat.IsARI && bindcas.ABFSHash(stat.Hash) == hash, nil
 }
 
 func (m *CasfsMount) LoadTreeDigestMap(ctx context.Context, tree entities.Hash) error {
@@ -814,6 +902,10 @@ func (m *CasfsMount) GetRBEDigest(ctx context.Context, p string) (*RBEPathStat, 
 		return resp, nil
 	}
 
+	if m.pairs != nil {
+		return m.getRBEDigestFromPair(ctx, p)
+	}
+
 	if resp, err := m.getRBEDigestFromDigestMap(p); err != nil {
 		return nil, err
 	} else if resp != nil {
@@ -822,6 +914,34 @@ func (m *CasfsMount) GetRBEDigest(ctx context.Context, p string) (*RBEPathStat, 
 
 	// Fallback to manual calc
 	return m.calculateRBEDigestFromDisk(p)
+}
+
+// getRBEDigestFromPair takes the Git hash of a regular file, which also stores its content, and makes the digest from
+// that content. A change of the file meanwhile cannot lead to a wrong pair.
+func (m *CasfsMount) getRBEDigestFromPair(ctx context.Context, p string) (*RBEPathStat, error) {
+	stat, err := m.casfs.BackendStat(p)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read hash of %s: %w", p, err)
+	}
+	if stat.IsARI {
+		return nil, fmt.Errorf("%s was replaced by a pointer", p)
+	}
+	if !stat.Mode.IsRegular() {
+		// Only symlinks get a digest here, and no pair.
+		return m.calculateRBEDigestFromDisk(p)
+	}
+	pair, err := m.pairs.makeSized(ctx, bindcas.ABFSHash(stat.Hash), stat.Size)
+	if err != nil {
+		return nil, err
+	}
+	return &RBEPathStat{
+		Path: p,
+		Digest: rbemodel.Digest{
+			SHA256: pair.SHA256.String(),
+			Size:   pair.Size,
+		},
+		Mode: fiModeToRawMode(stat.Mode),
+	}, nil
 }
 
 func (m *CasfsMount) getRBEDigestFromDigestMap(p string) (*RBEPathStat, error) {
@@ -897,7 +1017,8 @@ func (m *CasfsMount) getRBEDigestFromCASFS(p string) (*RBEPathStat, error) {
 }
 
 func (m *CasfsMount) saveLearnedDigest(p, sha256Hex string) {
-	if m.casfs == nil {
+	// The file can change between reading it and asking for its Git hash, which is not good enough for a pair.
+	if m.casfs == nil || m.pairs != nil {
 		return
 	}
 	if dirty, err := m.casfs.Dirty(p); err == nil && !dirty {
@@ -1090,6 +1211,9 @@ func (m *CasfsMount) BackendStatToRBE(ctx context.Context, p string, bStat bindc
 				Mode:   fiModeToRawMode(bStat.Mode),
 			}, nil
 		}
+	}
+	if m.pairs != nil {
+		return m.getRBEDigestFromPair(ctx, p)
 	}
 	if resp, err := m.getRBEDigestFromDigestMap(p); err != nil {
 		return nil, err
