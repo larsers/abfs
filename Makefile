@@ -105,11 +105,11 @@ tap-no-cgo:
 
 rbetap:
 	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbetap" \
-	  -o $(DESTDIR)/rbetap cmd/rbetap/main.go
+	  -o $(DESTDIR)/rbetap ./cmd/rbetap
 
 rbetap-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbetap" \
-	  -o $(DESTDIR)/rbetap-no-cgo cmd/rbetap/main.go
+	  -o $(DESTDIR)/rbetap-no-cgo ./cmd/rbetap
 
 abfs-rbe:
 	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbe" \

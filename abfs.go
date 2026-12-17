@@ -590,7 +590,8 @@ func (a *ABFS) listenUnixSocket(p string) error {
 	}
 	server := daemon.SelfStoppingServer{
 		Server: http.Server{
-			Handler: http.DefaultServeMux,
+			Handler:     http.DefaultServeMux,
+			ConnContext: filesystem.ConnContext,
 		},
 		Done:       make(chan struct{}),
 		SocketPath: p,

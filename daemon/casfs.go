@@ -182,7 +182,8 @@ func (c *casfs) listenUnixSocket(p string) error {
 	}
 	server := SelfStoppingServer{
 		Server: http.Server{
-			Handler: http.DefaultServeMux,
+			Handler:     http.DefaultServeMux,
+			ConnContext: filesystem.ConnContext,
 		},
 		SocketPath: p,
 		Done:       make(chan struct{}),

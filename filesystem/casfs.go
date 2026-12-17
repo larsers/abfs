@@ -67,6 +67,8 @@ type CasfsMount struct {
 
 	// pairs is nil without MountREAPI.
 	pairs *HashPairs
+	// tapRecords is nil without MountREAPI.
+	tapRecords *TapRecords
 }
 
 func NewCasfsMount(osMounter OsMounter) *CasfsMount {
@@ -92,6 +94,7 @@ func (m *CasfsMount) Mount(ctx context.Context, mountPoint string, mntInfo Mount
 	m.MountInfo = mntInfo
 	if m.MountREAPI {
 		m.pairs = NewHashPairs(store, m.digestMap)
+		m.tapRecords = NewTapRecords()
 	}
 
 	casfs, err := m.osMounter.DoMount(mountPoint, &m.MountInfo, m.Config(), store)

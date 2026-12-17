@@ -97,6 +97,9 @@ type HTTPMount interface {
 	AddDigestMapEntries(entries []binding.DigestEntry)
 	// HashPairs returns nil without MountInfo.MountREAPI.
 	HashPairs() *HashPairs
+	AddTapRecord(ctx context.Context, input *TapRecordInput) (*TapRecordResponse, error)
+	// TapRecords returns nil without MountInfo.MountREAPI.
+	TapRecords() *TapRecords
 }
 
 type MountInfo struct {

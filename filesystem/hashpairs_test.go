@@ -152,6 +152,7 @@ func newREAPIMount(t *testing.T) (*CasfsMount, *lazyCasfs) {
 	m.mountPoint = casfs.mountPoint
 	m.store = store
 	m.pairs = NewHashPairs(store, m.digestMap)
+	m.tapRecords = NewTapRecords()
 	return m, casfs
 }
 
