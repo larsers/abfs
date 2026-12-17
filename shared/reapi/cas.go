@@ -15,6 +15,7 @@
 package reapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -35,6 +36,8 @@ import (
 	"github.com/google/abfs/shared/remote"
 )
 
+// A ByteStream read holds a buffer of this size and a decoder until the client has read all of it. It takes nothing from
+// the read budget, like the reads of ABFS clients, so that many clients can stream at once.
 const readChunkSize = 256 << 10
 
 var readBufferPool = sync.Pool{
@@ -114,7 +117,7 @@ func (s *Server) openBlob(ctx context.Context, name entities.Hash, d blobDigest)
 	objType, size, err := objects.ReadHeader(reader)
 	if err != nil {
 		_ = reader.Close()
-		return nil, fmt.Errorf("failed to read the header of %s: %w", d.hash, err)
+		return nil, contentError(d, err)
 	}
 	if objType != string(entities.ObjectTypeBlob) || size != d.size {
 		_ = reader.Close()
@@ -149,7 +152,7 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 	defer entities.CloseErrCheck(reader, &retErr)
 
 	if _, err := io.CopyN(io.Discard, reader, req.ReadOffset); err != nil {
-		return toStatus(fmt.Errorf("failed to skip to offset %d of %s: %w", req.ReadOffset, d.hash, err))
+		return toStatus(contentError(d, err))
 	}
 	left := d.size - req.ReadOffset
 	if req.ReadLimit > 0 {
@@ -160,12 +163,84 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 	for left > 0 {
 		buf := (*bufPtr)[:min(left, readChunkSize)]
 		if _, err := io.ReadFull(reader, buf); err != nil {
-			return toStatus(fmt.Errorf("failed to read %s: %w", d.hash, err))
+			return toStatus(contentError(d, err))
 		}
 		if err := stream.Send(&bytestream.ReadResponse{Data: buf}); err != nil {
 			return err
 		}
 		left -= int64(len(buf))
+	}
+	return nil
+}
+
+// readBlob returns the content of a blob that is known to fit in memory.
+func (s *Server) readBlob(ctx context.Context, name entities.Hash, d blobDigest) (_ []byte, retErr error) {
+	if d.isEmpty() {
+		return nil, nil
+	}
+	reader, err := s.openBlob(ctx, name, d)
+	if err != nil {
+		return nil, err
+	}
+	defer entities.CloseErrCheck(reader, &retErr)
+	data := make([]byte, d.size)
+	if _, err := io.ReadFull(reader, data); err != nil {
+		return nil, contentError(d, err)
+	}
+	return data, nil
+}
+
+// contentError wraps an error from reading the content of d. Content that is lost must not look like a missing blob:
+// FindMissingBlobs still reports the blob as present, so the client would never upload it again.
+func contentError(d blobDigest, err error) error {
+	if !entities.IsNotExist(err) && status.Code(err) == codes.NotFound {
+		return status.Errorf(codes.DataLoss, "failed to read %s: %v", d.hash, err)
+	}
+	return fmt.Errorf("failed to read %s: %w", d.hash, err)
+}
+
+func uploadCost(d blobDigest) int64 {
+	if d.size > smallUploadSize {
+		return largeUploadCost
+	}
+	return smallUploadCost
+}
+
+// putBlob stores the content of d. The reader must return an error in place of io.EOF if the content is not the blob.
+func (s *Server) putBlob(ctx context.Context, d blobDigest, content io.Reader) error {
+	if d.isSHA256() {
+		return s.putSHA256Blob(ctx, d, content)
+	}
+	return s.putObject(ctx, d, entities.NewHash(d.hash), content)
+}
+
+// putBytes stores a blob that is in memory. The caller must have checked that data has the digest d.
+func (s *Server) putBytes(ctx context.Context, d blobDigest, data []byte) error {
+	var name entities.Hash
+	if d.isSHA256() {
+		name = objects.HashBlobBytes(data)
+	} else {
+		name = entities.NewHash(d.hash)
+	}
+	return s.putObject(ctx, d, name, bytes.NewReader(data))
+}
+
+// putObject stores the content of d under its name in ABFS and adds d to the index if its hash is not that name.
+func (s *Server) putObject(ctx context.Context, d blobDigest, name entities.Hash, content io.Reader) error {
+	putCtx := ctx
+	if d.size >= minChunkSize {
+		// Remote execution stores each large file whole and once more in chunks. The database would hold the first part of
+		// the file and of every chunk, which is most of the content of a chunk.
+		putCtx = remote.WithBulkContent(ctx)
+	}
+	if err := s.server.PutObject(putCtx, name, remote.NewBlobReader(io.NopCloser(content), d.size)); err != nil {
+		return err
+	}
+	if !d.isSHA256() {
+		return nil
+	}
+	if err := s.index.StoreSHA256(ctx, entities.NewSHA256(d.hash), IndexedBlob{Hash: name, Size: d.size}); err != nil {
+		return fmt.Errorf("failed to store the SHA-256 hash of %s: %w", name, err)
 	}
 	return nil
 }
@@ -184,22 +259,16 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	if err != nil {
 		return err
 	}
-	cost := int64(smallUploadCost)
-	if d.size > smallUploadSize {
-		cost = largeUploadCost
-	}
+	cost := uploadCost(d)
 	if err := s.uploads.Acquire(ctx, cost); err != nil {
 		return status.FromContextError(err).Err()
 	}
 	defer s.uploads.Release(cost)
 
 	upload := newUploadReader(stream, first, d)
+	defer upload.stop()
 	if !d.isEmpty() {
-		if d.isSHA256() {
-			err = s.putSHA256Blob(ctx, d, upload)
-		} else {
-			err = s.server.PutObject(ctx, entities.NewHash(d.hash), remote.NewBlobReader(io.NopCloser(upload), d.size))
-		}
+		err = s.putBlob(ctx, d, upload)
 		// The reader knows why a bad upload failed; the store only sees a failed read.
 		if uploadErr := upload.failure(); uploadErr != nil {
 			return uploadErr
@@ -216,11 +285,19 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: d.size})
 }
 
+// States of the stream of an uploadReader.
+const (
+	recvIdle int32 = iota
+	recvBusy
+	recvStopped
+)
+
 // uploadReader reads the content of an upload and returns io.EOF only if it is the blob that the client named.
 type uploadReader struct {
 	stream bytestream.ByteStream_WriteServer
 	name   string
 	digest blobDigest
+	recv   atomic.Int32
 	// The compressor can still read in its goroutine when PutObject has returned.
 	mu       sync.Mutex
 	hasher   hash.Hash
@@ -237,6 +314,21 @@ func newUploadReader(stream bytestream.ByteStream_WriteServer, first *bytestream
 		r.fail(err)
 	}
 	return r
+}
+
+// stop makes the reader fail where it would wait for another message. Write calls it before it returns, because the
+// compressor can still read then, and a stream must not be read after its handler returned. A Recv that is in progress
+// at that time ends when gRPC cancels the stream.
+func (r *uploadReader) stop() {
+	r.recv.Store(recvStopped)
+}
+
+func (r *uploadReader) receive() (*bytestream.WriteRequest, error) {
+	if !r.recv.CompareAndSwap(recvIdle, recvBusy) {
+		return nil, status.Errorf(codes.Aborted, "the upload of %s has ended", r.digest.hash)
+	}
+	defer r.recv.CompareAndSwap(recvBusy, recvIdle)
+	return r.stream.Recv()
 }
 
 func (r *uploadReader) fail(err error) {
@@ -288,7 +380,7 @@ func (r *uploadReader) Read(p []byte) (int, error) {
 			r.fail(io.EOF)
 			break
 		}
-		req, err := r.stream.Recv()
+		req, err := r.receive()
 		if errors.Is(err, io.EOF) {
 			err = status.Errorf(codes.InvalidArgument, "upload of %s ended before finish_write", r.digest.hash)
 		}

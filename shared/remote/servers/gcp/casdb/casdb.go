@@ -53,13 +53,14 @@ const (
 )
 
 type CASDB struct {
-	dbClient     *spanner.Client
-	btClient     *bigtable.Client
-	mapsTable    *bigtable.Table
-	objectsTable *bigtable.Table
-	sha256Table  *bigtable.Table
-	headersSem   chan struct{}
-	gc           bool
+	dbClient          *spanner.Client
+	btClient          *bigtable.Client
+	mapsTable         *bigtable.Table
+	objectsTable      *bigtable.Table
+	sha256Table       *bigtable.Table
+	chunkMappingTable *bigtable.Table
+	headersSem        chan struct{}
+	gc                bool
 }
 
 // Options are the settings of New other than the names of the database and
@@ -127,12 +128,13 @@ func New(ctx context.Context, spannerDB, projectID, btInstance string, o Options
 	}
 
 	cas := &CASDB{
-		dbClient:     client,
-		btClient:     btClient,
-		mapsTable:    mapsTable,
-		objectsTable: objectsTable,
-		sha256Table:  btClient.Open(SHA256Table),
-		headersSem:   make(chan struct{}, semSize),
+		dbClient:          client,
+		btClient:          btClient,
+		mapsTable:         mapsTable,
+		objectsTable:      objectsTable,
+		sha256Table:       btClient.Open(SHA256Table),
+		chunkMappingTable: btClient.Open(ChunkMappingTable),
+		headersSem:        make(chan struct{}, semSize),
 	}
 	return cas, nil
 }

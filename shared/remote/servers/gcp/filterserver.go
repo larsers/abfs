@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/gorilla/mux"
 	"google.golang.org/grpc/peer"
 
@@ -35,6 +36,7 @@ type FilterServer struct {
 
 var _ remote.RemoteCloser = (*FilterServer)(nil)
 var _ reapi.SHA256Index = (*FilterServer)(nil)
+var _ reapi.ChunkIndex = (*FilterServer)(nil)
 
 func NewFilterServer(server remote.RemoteCloser, clientFilter *regexp.Regexp) *FilterServer {
 	return &FilterServer{
@@ -218,4 +220,28 @@ func (s *FilterServer) StoreSHA256(ctx context.Context, hash entities.SHA256, bl
 		return errors.New("not implemented")
 	}
 	return index.StoreSHA256(ctx, hash, blob)
+}
+
+// LookupChunks implements reapi.ChunkIndex.
+func (s *FilterServer) LookupChunks(ctx context.Context, function re.DigestFunction_Value, hash string) ([]*re.Digest, error) {
+	if err := s.validate(ctx); err != nil {
+		return nil, err
+	}
+	index, ok := s.server.(reapi.ChunkIndex)
+	if !ok {
+		return nil, errors.New("not implemented")
+	}
+	return index.LookupChunks(ctx, function, hash)
+}
+
+// StoreChunks implements reapi.ChunkIndex.
+func (s *FilterServer) StoreChunks(ctx context.Context, function re.DigestFunction_Value, hash string, chunks []*re.Digest) error {
+	if err := s.validate(ctx); err != nil {
+		return err
+	}
+	index, ok := s.server.(reapi.ChunkIndex)
+	if !ok {
+		return errors.New("not implemented")
+	}
+	return index.StoreChunks(ctx, function, hash, chunks)
 }

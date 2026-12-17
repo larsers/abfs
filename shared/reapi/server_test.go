@@ -101,10 +101,29 @@ func (x *memoryIndex) size() int {
 	return len(x.blobs)
 }
 
+type memoryChunks struct {
+	mu      sync.Mutex
+	entries map[string][]*re.Digest
+}
+
+func (x *memoryChunks) LookupChunks(ctx context.Context, function re.DigestFunction_Value, hash string) ([]*re.Digest, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.entries[function.String()+hash], nil
+}
+
+func (x *memoryChunks) StoreChunks(ctx context.Context, function re.DigestFunction_Value, hash string, chunks []*re.Digest) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.entries[function.String()+hash] = chunks
+	return nil
+}
+
 type testEnv struct {
 	// function is the digest function of the client.
 	function re.DigestFunction_Value
 	index    *memoryIndex
+	chunks   *memoryChunks
 	abfs     remote.RemoteProvider
 	reapi    *Server
 	cas      re.ContentAddressableStorageClient
@@ -133,7 +152,8 @@ func newTestEnv(t *testing.T, function re.DigestFunction_Value, server remote.Re
 		memory = &memoryIndex{blobs: make(map[entities.SHA256]IndexedBlob)}
 		index = memory
 	}
-	s := New(server, index)
+	chunks := &memoryChunks{entries: make(map[string][]*re.Digest)}
+	s := New(server, index, chunks)
 	s.Register(g)
 	go func() { _ = g.Serve(lis) }()
 	t.Cleanup(g.Stop)
@@ -145,6 +165,7 @@ func newTestEnv(t *testing.T, function re.DigestFunction_Value, server remote.Re
 	return &testEnv{
 		function: function,
 		index:    memory,
+		chunks:   chunks,
 		abfs:     server,
 		reapi:    s,
 		cas:      re.NewContentAddressableStorageClient(conn),
@@ -296,10 +317,14 @@ func (e *testEnv) resultCount(t *testing.T, action *re.Digest) int {
 
 // uploadsIdle tells whether weight of the upload budget is free and no upload waits for it.
 func (e *testEnv) uploadsIdle(weight int64) bool {
-	if !e.reapi.uploads.TryAcquire(weight) {
+	return isIdle(e.reapi.uploads, weight)
+}
+
+func isIdle(budget *semaphore.Weighted, weight int64) bool {
+	if !budget.TryAcquire(weight) {
 		return false
 	}
-	e.reapi.uploads.Release(weight)
+	budget.Release(weight)
 	return true
 }
 
@@ -328,6 +353,11 @@ func TestGetCapabilities(t *testing.T) {
 		require.Equal(t, tt.want, caps.CacheCapabilities.DigestFunctions)
 		require.True(t, caps.CacheCapabilities.ActionCacheUpdateCapabilities.UpdateEnabled)
 		require.False(t, caps.GetExecutionCapabilities().GetExecEnabled())
+		require.True(t, caps.CacheCapabilities.SplitBlobSupport)
+		require.True(t, caps.CacheCapabilities.SpliceBlobSupport)
+		require.EqualValues(t, minChunkSize, caps.CacheCapabilities.RepMaxCdcParams.MinChunkSizeBytes)
+		require.Zero(t, caps.CacheCapabilities.RepMaxCdcParams.HorizonSizeBytes)
+		require.EqualValues(t, 13, caps.HighApiVersion.Minor)
 	}
 }
 
@@ -583,6 +613,144 @@ func TestWrite_BackendFails(t *testing.T) {
 	})
 }
 
+// recvStream is a Write stream with one message, or two if second is set: the Recv of the second closes waiting and
+// returns it when release is closed. Each later Recv waits for the end of the stream. late counts the Recv calls that
+// start after returned is set.
+type recvStream struct {
+	bytestream.ByteStream_WriteServer
+	ctx      context.Context
+	first    *bytestream.WriteRequest
+	second   *bytestream.WriteRequest
+	waiting  chan struct{}
+	release  chan struct{}
+	calls    atomic.Int32
+	returned atomic.Bool
+	late     atomic.Int32
+}
+
+func (s *recvStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *recvStream) Recv() (*bytestream.WriteRequest, error) {
+	if s.returned.Load() {
+		s.late.Add(1)
+	}
+	switch s.calls.Add(1) {
+	case 1:
+		return s.first, nil
+	case 2:
+		if s.second != nil {
+			close(s.waiting)
+			select {
+			case <-s.release:
+				return s.second, nil
+			case <-s.ctx.Done():
+			}
+		}
+	}
+	<-s.ctx.Done()
+	return nil, status.FromContextError(s.ctx.Err()).Err()
+}
+
+// partialStore reads uploads until fail is closed and then fails. The read of the object held waits for the end of its
+// context and closes holding when it starts. late counts the reads that start or end after returned is set.
+type partialStore struct {
+	remote.RemoteProvider
+	fail     <-chan struct{}
+	held     entities.Hash
+	holding  chan struct{}
+	returned atomic.Bool
+	late     atomic.Int32
+}
+
+func (s *partialStore) GetObject(ctx context.Context, key entities.Hash) (remote.ContentReadCloser, error) {
+	if s.returned.Load() {
+		s.late.Add(1)
+	}
+	if key != s.held {
+		return s.RemoteProvider.GetObject(ctx, key)
+	}
+	close(s.holding)
+	<-ctx.Done()
+	if s.returned.Load() {
+		s.late.Add(1)
+	}
+	return nil, ctx.Err()
+}
+
+func (s *partialStore) PutObject(ctx context.Context, key entities.Hash, reader remote.ContentReadCloser) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, reader)
+	}()
+	<-s.fail
+	// Closing the reader ends a read in progress.
+	_ = reader.Close()
+	<-done
+	return status.Error(codes.Unavailable, "backend is down")
+}
+
+// The store reads the first message of an upload and fails while the compressor waits for the next one. That message
+// arrives as Write returns. The compressor may take it, but must not start another Recv on the stream.
+func TestWrite_NoRecvAfterReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	content := bytes.Repeat([]byte("a"), 200<<10)
+	d := gitDigest(content)
+	stream := &recvStream{
+		ctx:     ctx,
+		first:   &bytestream.WriteRequest{ResourceName: writeName(d), Data: content[:1024]},
+		second:  &bytestream.WriteRequest{WriteOffset: 1024},
+		waiting: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := New(&partialStore{RemoteProvider: inmemory.New(), fail: stream.waiting}, nil, nil)
+	requireCode(t, codes.Unavailable, s.Write(stream))
+	stream.returned.Store(true)
+	require.True(t, isIdle(s.uploads, maxUploadMemory))
+	close(stream.release)
+	require.Never(t, func() bool { return stream.late.Load() > 0 }, 100*time.Millisecond, time.Millisecond)
+}
+
+func TestUploadReader_Stop(t *testing.T) {
+	content := []byte("content")
+	d := blobDigest{function: gitSHA1, hash: gitDigest(content).Hash, size: int64(len(content))}
+	buf := make([]byte, 100)
+
+	// Data that the reader has is still returned, but no new Recv starts.
+	stream := &recvStream{ctx: context.Background()}
+	stream.calls.Store(1)
+	r := newUploadReader(stream, &bytestream.WriteRequest{ResourceName: "name", Data: content[:3]}, d)
+	r.stop()
+	n, err := r.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	_, err = r.Read(buf)
+	requireCode(t, codes.Aborted, err)
+	require.Equal(t, int32(1), stream.calls.Load())
+
+	// A Recv in progress does not hold up stop and ends with the stream.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream = &recvStream{ctx: ctx}
+	stream.calls.Store(1)
+	r = newUploadReader(stream, &bytestream.WriteRequest{ResourceName: "name"}, d)
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Read(buf)
+		done <- err
+	}()
+	requireEventually(t, func() bool { return stream.calls.Load() == 2 })
+	r.stop()
+	cancel()
+	requireCode(t, codes.Canceled, <-done)
+	_, err = r.Read(buf)
+	requireCode(t, codes.Canceled, err)
+	require.Equal(t, int32(2), stream.calls.Load())
+}
+
 func TestWrite_Concurrent(t *testing.T) {
 	forEachServer(t, func(t *testing.T, e *testEnv) {
 		content := bytes.Repeat([]byte("concurrent"), 200_000)
@@ -699,6 +867,45 @@ func TestActionResult_Unreadable(t *testing.T) {
 		require.True(t, proto.Equal(want, got), "%v", got)
 	}
 	require.Equal(t, 4, e.resultCount(t, action))
+}
+
+// damagedServer returns content in place of the object damaged.
+type damagedServer struct {
+	remote.RemoteProvider
+	damaged entities.Hash
+	content []byte
+}
+
+func (s *damagedServer) GetObject(ctx context.Context, key entities.Hash) (remote.ContentReadCloser, error) {
+	if key == s.damaged {
+		return remote.NewReaderFromBytes(s.content), nil
+	}
+	return s.RemoteProvider.GetObject(ctx, key)
+}
+
+func TestActionResult_DamagedHeader(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"bad size", "result x\x00"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &damagedServer{RemoteProvider: inmemory.New(), content: []byte(tt.content)}
+			e := newTestEnv(t, gitSHA1, server)
+			action := e.digestOf([]byte("action"))
+			server.damaged = e.storeResult(t, action, time.Now().Add(time.Hour), nil)
+			_, err := e.get("inst", action)
+			requireCode(t, codes.NotFound, err)
+
+			want := &re.ActionResult{StdoutRaw: []byte("output")}
+			require.NoError(t, e.update(action, want))
+			got, err := e.get("inst", action)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(want, got), "%v", got)
+		})
+	}
 }
 
 type failingGetServer struct {

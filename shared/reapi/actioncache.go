@@ -17,6 +17,7 @@ package reapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/remote"
 )
 
@@ -67,17 +69,14 @@ func (s *Server) newestResult(ctx context.Context, key entities.Hash) (*binding.
 	var newest *binding.REAPIActionResult
 	var newestParsed *re.ActionResult
 	for _, hash := range hashes {
-		content, err := remote.FetchBlob(ctx, s.server, hash)
+		stored, parsed, err := s.readResult(ctx, hash)
 		if err != nil {
 			if entities.IsNotExist(err) {
 				continue
 			}
 			return nil, nil, fmt.Errorf("failed to fetch action result %s: %w", hash, err)
 		}
-		// A result that cannot be read must not hide the others or block an update that replaces it.
-		stored, parsed, err := decodeResult(hash, content)
-		if err != nil {
-			log.Printf("Skipping action result %s: %v", hash, err)
+		if stored == nil {
 			continue
 		}
 		if newest == nil || stored.Received.After(newest.Received) ||
@@ -86,6 +85,45 @@ func (s *Server) newestResult(ctx context.Context, key entities.Hash) (*binding.
 		}
 	}
 	return newest, newestParsed, nil
+}
+
+// readResult returns a stored result as stored and parsed, or nil if it cannot be read. Its content counts against the
+// read budget until it is parsed.
+func (s *Server) readResult(ctx context.Context, hash entities.Hash) (_ *binding.REAPIActionResult, _ *re.ActionResult, retErr error) {
+	reader, err := s.server.GetObject(ctx, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer entities.CloseErrCheck(reader, &retErr)
+	// A result that cannot be read must not hide the others or block an update that replaces it.
+	objType, size, err := objects.ReadHeader(reader)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, entities.ErrObjectParse) {
+		log.Printf("Skipping action result %s: %v", hash, err)
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if size > maxReadMemory {
+		log.Printf("Skipping action result %s: it has %d bytes", hash, size)
+		return nil, nil, nil
+	}
+	if err := s.readBudget.Acquire(ctx, size); err != nil {
+		return nil, nil, status.FromContextError(err).Err()
+	}
+	defer s.readBudget.Release(size)
+	var content bytes.Buffer
+	// Writes to a buffer never fail.
+	_ = objects.WriteHeader(&content, objType, size)
+	if _, err := io.Copy(&content, io.LimitReader(reader, size)); err != nil {
+		return nil, nil, err
+	}
+	stored, parsed, err := decodeResult(hash, content.Bytes())
+	if err != nil {
+		log.Printf("Skipping action result %s: %v", hash, err)
+		return nil, nil, nil
+	}
+	return stored, parsed, nil
 }
 
 func decodeResult(hash entities.Hash, content []byte) (*binding.REAPIActionResult, *re.ActionResult, error) {
@@ -256,7 +294,7 @@ func (s *Server) resultBlobs(ctx context.Context, function re.DigestFunction_Val
 	return blobs, nil
 }
 
-func (s *Server) fetchTree(ctx context.Context, path string, name entities.Hash, d blobDigest) (_ *re.Tree, retErr error) {
+func (s *Server) fetchTree(ctx context.Context, path string, name entities.Hash, d blobDigest) (*re.Tree, error) {
 	tree := &re.Tree{}
 	if d.isEmpty() {
 		return tree, nil
@@ -264,15 +302,14 @@ func (s *Server) fetchTree(ctx context.Context, path string, name entities.Hash,
 	if d.size > maxTreeSize {
 		return nil, status.Errorf(codes.InvalidArgument, "tree of %s has %d bytes, the limit is %d", path, d.size, maxTreeSize)
 	}
-	reader, err := s.openBlob(ctx, name, d)
+	if err := s.readBudget.Acquire(ctx, d.size); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer s.readBudget.Release(d.size)
+	content, err := s.readBlob(ctx, name, d)
 	if entities.IsNotExist(err) {
 		return nil, status.Errorf(codes.FailedPrecondition, "tree %s of %s is missing", d.hash, path)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to read the tree of %s: %w", path, err)
-	}
-	defer entities.CloseErrCheck(reader, &retErr)
-	content, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the tree of %s: %w", path, err)
 	}

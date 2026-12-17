@@ -39,8 +39,12 @@ var bigtableTables = []struct {
 	{"chunks", []string{"data"}},
 }
 
-// sha256Table is separate because only a server that uses the index needs it.
-var sha256Table = tableFamilies{casdb.SHA256Table, []string{casdb.SHA256Family}}
+// reapiTables are separate because only a server with the Remote Execution API
+// cache needs them.
+var reapiTables = []tableFamilies{
+	{casdb.SHA256Table, []string{casdb.SHA256Family}},
+	{casdb.ChunkMappingTable, []string{casdb.ChunkMappingFamily}},
+}
 
 type SetupOpts struct {
 	ProjectID  string
@@ -131,8 +135,8 @@ func (s *GCPServer) checkResources(ctx context.Context, opts *NewServerOpts) err
 		return err
 	}
 	tables := slices.Clone(bigtableTables)
-	if opts.SHA256Index {
-		tables = append(tables, sha256Table)
+	if opts.REAPI {
+		tables = append(tables, reapiTables...)
 	}
 	for _, table := range tables {
 		if _, err := s.casdb.BTClient().Open(table.name).ReadRow(ctx, "abfs-setup-check"); err != nil {

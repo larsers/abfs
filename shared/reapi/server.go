@@ -19,10 +19,12 @@ package reapi
 
 import (
 	"context"
+	"errors"
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/bazelbuild/remote-apis/build/bazel/semver"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -36,11 +38,14 @@ import (
 const (
 	// An upload holds the window and tables of its compressor whatever its size, and for a larger blob a backend can
 	// allocate a whole write buffer before it knows how much is coming. So an upload is charged one of two fixed costs
-	// and not its size. Uploads wait when they would cost more than maxUploadMemory together.
+	// and not its size. Uploads wait when they would cost more than maxUploadMemory together. Cuts and the reads that hold
+	// a whole blob in memory have budgets of their own, so that they never hold up an upload.
 	smallUploadSize = 1 << 20
 	smallUploadCost = 4 << 20
 	largeUploadCost = 16 << 20
 	maxUploadMemory = 2 << 30
+	maxCutMemory    = 1 << 30
+	maxReadMemory   = 1 << 30
 )
 
 // Server implements the REAPI services. It keeps no state of its own: every answer comes from the ABFS server, whose
@@ -50,18 +55,26 @@ type Server struct {
 	re.UnimplementedContentAddressableStorageServer
 	re.UnimplementedActionCacheServer
 	bytestream.UnimplementedByteStreamServer
-	server  remote.RemoteProvider
-	index   SHA256Index
-	uploads *semaphore.Weighted
+	server     remote.RemoteProvider
+	index      SHA256Index
+	chunks     ChunkIndex
+	uploads    *semaphore.Weighted
+	cutBudget  *semaphore.Weighted
+	readBudget *semaphore.Weighted
+	cuts       singleflight.Group
 }
 
 // New creates a Server on top of server, which should be the provider that the ABFS service uses, so that the same
-// access checks apply. Without an index, which can be nil, the server supports only Git SHA-1.
-func New(server remote.RemoteProvider, index SHA256Index) *Server {
+// access checks apply. Both indexes can be nil: without index the server supports only Git SHA-1, and without chunks it
+// does not cut large blobs.
+func New(server remote.RemoteProvider, index SHA256Index, chunks ChunkIndex) *Server {
 	return &Server{
-		server:  remote.NewCompressingProvider(server),
-		index:   index,
-		uploads: semaphore.NewWeighted(maxUploadMemory),
+		server:     &closingProvider{remote.NewCompressingProvider(server)},
+		index:      index,
+		chunks:     chunks,
+		uploads:    semaphore.NewWeighted(maxUploadMemory),
+		cutBudget:  semaphore.NewWeighted(maxCutMemory),
+		readBudget: semaphore.NewWeighted(maxReadMemory),
 	}
 }
 
@@ -82,15 +95,49 @@ func (s *Server) Register(g *grpc.Server) {
 
 // GetCapabilities implements CapabilitiesServer.
 func (s *Server) GetCapabilities(ctx context.Context, req *re.GetCapabilitiesRequest) (*re.ServerCapabilities, error) {
-	return &re.ServerCapabilities{
+	caps := &re.ServerCapabilities{
 		CacheCapabilities: &re.CacheCapabilities{
 			DigestFunctions:               s.digestFunctions(),
 			ActionCacheUpdateCapabilities: &re.ActionCacheUpdateCapabilities{UpdateEnabled: true},
+			MaxBatchTotalSizeBytes:        maxBatchSize,
 			SymlinkAbsolutePathStrategy:   re.SymlinkAbsolutePathStrategy_ALLOWED,
 		},
 		LowApiVersion:  &semver.SemVer{Major: 2, Minor: 0},
 		HighApiVersion: &semver.SemVer{Major: 2, Minor: 11},
-	}, nil
+	}
+	if s.chunks != nil {
+		caps.CacheCapabilities.SplitBlobSupport = true
+		caps.CacheCapabilities.SpliceBlobSupport = true
+		// Without a horizon, every cut is at a multiple of the minimum size.
+		caps.CacheCapabilities.RepMaxCdcParams = &re.RepMaxCdcParams{MinChunkSizeBytes: minChunkSize}
+		// The first version with GetChunkMapping and RegisterChunkMapping.
+		caps.HighApiVersion.Minor = 13
+	}
+	return caps, nil
+}
+
+// closingProvider closes the reader of the store with the decoded one, which a CompressingProvider leaves open.
+type closingProvider struct {
+	*remote.CompressingProvider
+}
+
+// GetObject implements remote.RemoteProvider.
+func (p *closingProvider) GetObject(ctx context.Context, key entities.Hash) (remote.ContentReadCloser, error) {
+	stored, err := p.RemoteProvider.GetObject(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := remote.DecodeToRaw(stored)
+	if err != nil {
+		_ = stored.Close()
+		return nil, err
+	}
+	if decoded == stored {
+		return stored, nil
+	}
+	return remote.NewContentReaderWithCustomClose(decoded, func() error {
+		return errors.Join(decoded.Close(), stored.Close())
+	}), nil
 }
 
 // toStatus maps the errors of the ABFS server as the ABFS service does.

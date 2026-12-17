@@ -206,6 +206,7 @@ type GCPServer struct {
 	casdb                 *casdb.CASDB
 	addObject             func(ctx context.Context, hdr *ObjectHeader, content *ObjectContent) error
 	depot                 *depot.MasterDepot
+	bulkDepot             *depot.MasterDepot
 	gcEdges               *gc.EdgeWriter
 	storage               *storage.Client
 	storeLinks            bool
@@ -263,8 +264,9 @@ type NewServerOpts struct {
 	// GCReadOnly, with GC, writes no rescues, touches or heartbeat, so that the
 	// reads of the collector's own commands do not count as a use.
 	GCReadOnly bool
-	// SHA256Index makes New check that the table of the SHA-256 index exists.
-	SHA256Index bool
+	// REAPI makes New check that the tables that only the Remote Execution API
+	// cache uses exist.
+	REAPI bool
 }
 
 func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
@@ -576,7 +578,11 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	origReader := io.TeeReader(reader, validator)
 
 	namePrefix := fmt.Sprintf("%s-%s", key, uuid.New().String())
-	content, err := s.depot.Store(ctx, namePrefix, origReader)
+	master := s.depot
+	if remote.BulkContent(ctx) {
+		master = s.bulkDepot
+	}
+	content, err := master.Store(ctx, namePrefix, origReader)
 	if err != nil {
 		return err
 	}
@@ -938,14 +944,17 @@ func (s *GCPServer) setMasterDepot(ctx context.Context, bucketName string, clien
 	}
 	s.storage = bucketCli
 
-	writeDepots := []depot.Depot{
-		depot.NewInlineDepot("inline", 32*1024, true),
-		depot.NewBigtableDepot("bigtable", 1*1024*1024, btCli, "chunks"),
+	inline := depot.NewInlineDepot("inline", 32*1024, true)
+	buckets := []depot.Depot{
 		depot.NewBucketDepot("bucket", 10*1024*1024, bucketCli, bucketName),
 		depot.NewBucketDepot("bucket", 1000*1024*1024, bucketCli, bucketName),
 	}
+	writeDepots := []depot.Depot{inline, depot.NewBigtableDepot("bigtable", 1*1024*1024, btCli, "chunks")}
 
-	s.depot = depot.NewMasterDepot(writeDepots)
+	s.depot = depot.NewMasterDepot(append(writeDepots, buckets...))
+	// Only for writes: s.depot reads and removes what it stores, because it has
+	// the same depots.
+	s.bulkDepot = depot.NewMasterDepot(append([]depot.Depot{inline}, buckets...))
 	return nil
 }
 

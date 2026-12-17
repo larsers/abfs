@@ -111,6 +111,20 @@ func DeferMapUse(ctx context.Context, record func(to Hash)) bool {
 	return ok
 }
 
+type bulkContentKey struct{}
+
+// WithBulkContent returns a context whose PutObject calls store content that is too large to keep next to the metadata
+// in bulk storage from its first byte. A server without such a distinction ignores it.
+func WithBulkContent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bulkContentKey{}, true)
+}
+
+// BulkContent reports whether ctx comes from WithBulkContent.
+func BulkContent(ctx context.Context) bool {
+	bulk, _ := ctx.Value(bulkContentKey{}).(bool)
+	return bulk
+}
+
 type RemoteCloser interface {
 	RemoteProvider
 	io.Closer

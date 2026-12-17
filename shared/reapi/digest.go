@@ -16,6 +16,7 @@ package reapi
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"hash"
 	"slices"
 	"strconv"
@@ -56,6 +57,17 @@ func (d blobDigest) newHasher() hash.Hash {
 		return sha256.New()
 	}
 	return newGitBlobHasher(d.size)
+}
+
+// hashOf returns the hash of data, which must have the size of d.
+func (d blobDigest) hashOf(data []byte) string {
+	hasher := d.newHasher()
+	hasher.Write(data)
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+func (d blobDigest) proto() *re.Digest {
+	return &re.Digest{Hash: d.hash, SizeBytes: d.size}
 }
 
 func newGitBlobHasher(size int64) hash.Hash {

@@ -125,7 +125,7 @@ func (c *gcpCmd) run(ctx context.Context) error {
 		GC:                    c.gc,
 		CacheTTL:              c.cacheTTL,
 		GCTouchInterval:       c.gcTouchInterval,
-		SHA256Index:           c.reapiEnabled,
+		REAPI:                 c.reapiEnabled,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create the ABFS GCP server: %w", err)

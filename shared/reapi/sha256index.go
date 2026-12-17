@@ -25,7 +25,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/remote"
 )
 
 // IndexedBlob is the name and size of a blob in ABFS.
@@ -103,14 +102,7 @@ func (s *Server) putSHA256Blob(ctx context.Context, d blobDigest, upload io.Read
 		content = file
 	}
 
-	blob := IndexedBlob{Hash: entities.Hash(hasher.Sum(nil)), Size: d.size}
-	if err := s.server.PutObject(ctx, blob.Hash, remote.NewBlobReader(io.NopCloser(content), d.size)); err != nil {
-		return err
-	}
-	if err := s.index.StoreSHA256(ctx, entities.NewSHA256(d.hash), blob); err != nil {
-		return fmt.Errorf("failed to store the SHA-256 hash of %s: %w", blob.Hash, err)
-	}
-	return nil
+	return s.putObject(ctx, d, entities.Hash(hasher.Sum(nil)), content)
 }
 
 // createUnlinkedTemp returns a temporary file without a name, so that nothing is left behind even if the server is killed.

@@ -182,6 +182,7 @@ With `--reapi-enabled`, the server also holds results and blobs of [Remote Execu
 
 * A result that a newer one replaced is no longer returned, so it expires.
 * Blobs that no result names, such as actions and their inputs, are kept only for `--grace` after their last use.
+* The chunks of a large file are blobs of their own and live by their own last use. The file doesn't keep them, and they don't keep the file. If a chunk is gone, the server cuts the file again when a client asks for its chunks.
 * A client can rely on an answer that a blob is present for about 82 hours at the defaults: the hold of 88 hours minus the cache TTL of the servers. Bazel relies on it for 3 hours. If you set its `--experimental_remote_cache_ttl`, keep it at a few hours, far below the hold.
 * `gc undo` restores every result that its delete records hold. A result that a newer one had replaced can then be the only one of its action and is returned again; build the action once without the cache to replace it.
 

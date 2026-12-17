@@ -4,7 +4,7 @@ The ABFS server can serve the cache services of the [Remote Execution API](https
 
 ## Start the server
 
-First run `abfs server gcp init`, also on an existing database. It creates the Bigtable table that the cache needs. Then add `--reapi-enabled` to your server command. It is off by default.
+First run `abfs server gcp init`, also on an existing database. It creates the Bigtable tables that the cache needs. Then add `--reapi-enabled` to your server command. It is off by default.
 
 ```sh
 PROJECT=
@@ -16,9 +16,13 @@ abfs server --port 50051 --reapi-enabled gcp --project $PROJECT --instance $INST
 
 The cache uses the same port, TLS setup and access checks as the ABFS service. See the [GCP server doc](GCP_SERVER.md) for the other server flags.
 
+### Memory
+
+On top of what the server needs for ABFS clients, the cache has three memory budgets: 2 GiB for uploads, 1 GiB to cut large files and 1 GiB for reads that hold a whole blob in memory. A batch read counts twice the size of its blobs, because gRPC copies them for the response, and an action result or an output directory tree counts its size. Requests above these limits wait. Decoders are not counted, as for the reads of ABFS clients: each read of a stored blob holds about 3 MiB for its decoder while it runs. A ByteStream read takes nothing from the budgets and holds its decoder for as long as the client reads, so size the server memory for the number of downloads that run at once.
+
 ### Local disk
 
-The server keeps each SHA-256 upload above 1 MiB in a temporary file until it is complete. Give the server enough local disk for all large uploads that run at the same time, up to 128 per server. The files go to the directory in `TMPDIR`, or to `/tmp`. Make sure that this directory is on a disk and not in memory.
+The server keeps each upload that Bazel sends by SHA-256 in a temporary file until it is complete, if it is above 1 MiB. Files that Buildbarn stores in chunks need no temporary file. Give the server enough local disk for all large uploads that run at the same time, up to 128 per server. The files go to the directory in `TMPDIR`, or to `/tmp`. Make sure that this directory is on a disk and not in memory.
 
 ## Run Bazel
 
@@ -66,9 +70,29 @@ Bazel 9.3.3 has these limits with Git SHA-1:
 
 * It crashes when it uploads an output directory (`declare_directory`) that was built locally.
 * It crashes when it has to hash a file above 2 GB itself. This doesn't happen when its output base is on the ABFS mount, which you set with the startup option `--output_user_root`.
-* It can download a cached file above 2 GB only with `--remote_verify_downloads=false`.
+* It can't download a cached file above 2 GB to a local disk. If its output base is on the ABFS mount, it can with `--remote_verify_downloads=false`.
 
 Use SHA-256 if one of them affects your build.
+
+## Remote execution with Buildbarn
+
+[Buildbarn](https://github.com/buildbarn) can run the build steps and keep all its data in ABFS. Use the address of the ABFS server for `chunkStorage`, `chunkMappingStorage` and the action cache in the configuration of its scheduler and workers. Bazel uses ABFS as its `--remote_cache` and the Buildbarn scheduler as its `--remote_executor`.
+
+Buildbarn moves files of about 4 MB (4,063,232 bytes) or more in chunks of about 2 MB:
+
+* When a worker stores a large output, the server joins the chunks. ABFS clients and Bazel see one file.
+* When a worker reads a large file that has no chunks yet, the server cuts it. The first read of such a file takes longer.
+
+The chunks are a second copy of the file. The [garbage collector](GCP_GC.md#root-classes) removes them some time after their last use. Without it they stay, so plan storage for two copies of each large file that a build step reads or writes.
+
+Recommended settings:
+
+* Set `cdcParameterCache` next to `chunkStorage` in the configuration of Buildbarn. Without it, Buildbarn asks the server for its capabilities each time it reads a file.
+* Set `chunkMappingCache` and `chunkCache` in the same place, above all for workers with a virtual build directory (FUSE or NFS). Without them, such a worker asks the server for the list of chunks and for a whole chunk each time a build step reads a part of a large file.
+* Keep the entries of `chunkMappingCache` for minutes. The garbage collector can remove chunks that Buildbarn still remembers after days.
+* `chunkCache` holds up to about 4 MB per entry in memory. Choose its `cacheSize`, the number of entries, to fit the worker.
+* Set `--remote_retries=20` in Bazel. By default, Bazel gives up after about 3 seconds, and a restart of the ABFS server fails the build. With 20 retries, the build survives about a minute without the server.
+* Leave `--experimental_remote_cache_chunking` off in Bazel. Bazel 9.3.3 uses older calls for it that the server doesn't have, and uploads of large files then fail.
 
 ## Access
 
@@ -88,7 +112,8 @@ The server refuses:
 * Results with a nonzero exit code
 * Digests other than SHA-256 and Git SHA-1
 * Compressed blobs, so leave cache compression off in Bazel
+* Lists of more than 100,000 chunks, so a Buildbarn worker can't store an output above about 200 GB
 
-The in-memory and file-based servers support only Git SHA-1.
+The in-memory and file-based servers support only Git SHA-1 and don't work with Buildbarn, because they don't cut files.
 
 The server is only the cache and doesn't run build actions.

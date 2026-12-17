@@ -47,10 +47,12 @@ func newTestCASDBWithBigtable(t *testing.T) *CASDB {
 	require.NoError(t, adm.CreateColumnFamily(ctx, "maps", "cf"))
 	require.NoError(t, adm.CreateTable(ctx, SHA256Table))
 	require.NoError(t, adm.CreateColumnFamily(ctx, SHA256Table, SHA256Family))
+	require.NoError(t, adm.CreateTable(ctx, ChunkMappingTable))
+	require.NoError(t, adm.CreateColumnFamily(ctx, ChunkMappingTable, ChunkMappingFamily))
 
 	client, err := bigtable.NewClient(ctx, "test-proj", "test-bt", option.WithGRPCConn(conn))
 	require.NoError(t, err)
-	return &CASDB{btClient: client, mapsTable: client.Open("maps"), sha256Table: client.Open(SHA256Table)}
+	return &CASDB{btClient: client, mapsTable: client.Open("maps"), sha256Table: client.Open(SHA256Table), chunkMappingTable: client.Open(ChunkMappingTable)}
 }
 
 func TestMapResults_InsertionOrder(t *testing.T) {

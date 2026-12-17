@@ -15,15 +15,19 @@
 package gcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigtable"
+	"cloud.google.com/go/storage"
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/bytestream"
@@ -33,7 +37,9 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/reapi"
+	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
+	"github.com/google/abfs/shared/remote/servers/gcp/depot"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
@@ -96,7 +102,7 @@ func TestREAPI_StoresResultWithGC(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
 	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
-	r := reapi.New(s, nil)
+	r := reapi.New(s, nil, nil)
 	action := digestOf("action")
 	want, treeContent := outputDirectory(t, "file", "nested")
 	tree, file, nested := putBlob(t, s, treeContent), putBlob(t, s, "file"), putBlob(t, s, "nested")
@@ -133,7 +139,7 @@ func TestREAPI_FindMissingBlobsTouches(t *testing.T) {
 	// A new touch period, so that every object is touched again.
 	now += 3600
 
-	resp, err := reapi.New(s, nil).FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{
+	resp, err := reapi.New(s, nil, nil).FindMissingBlobs(context.Background(), &re.FindMissingBlobsRequest{
 		BlobDigests:    []*re.Digest{digestOf("present"), digestOf("absent"), digestOf("condemned")},
 		DigestFunction: gitSHA1,
 	})
@@ -157,7 +163,7 @@ func TestREAPI_TouchesOnlyTheReturnedMapRow(t *testing.T) {
 	s.gcHooks.toucher.Close()
 	fake := &fakeToucher{}
 	s.gcHooks.toucher = fake
-	r := reapi.New(s, nil)
+	r := reapi.New(s, nil, nil)
 	action := digestOf("action")
 	key := reapiKey(t, action).Hash
 	stored := func() []entities.Hash {
@@ -231,7 +237,7 @@ func TestDeleteGC_REAPIResult(t *testing.T) {
 	require.Len(rows, 5)
 	require.Equal(result.String(), rows[4], "the result came back before what it links")
 	f.requirePresent(all...)
-	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil), action)))
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil, nil), action)))
 	res = f.run(nil)
 	require.Equal(&collector.MapCounts{Rows: 1, Live: 1}, res.Report.Maps[collector.MapREAPI])
 	requireReachable(t, res, true, all...)
@@ -255,7 +261,7 @@ func TestDeleteGC_ReplacedREAPIResultExpires(t *testing.T) {
 
 	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
 	t.Cleanup(f.s.stopGCHooks)
-	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil), action)))
+	require.True(proto.Equal(want, getResult(t, reapi.New(f.s, nil, nil), action)))
 	// Closing it writes the touches.
 	f.s.gcHooks.toucher.Close()
 
@@ -311,7 +317,7 @@ func TestDeleteGC_SHA256Blob(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
 	f := newDeleteFixture(t)
-	r := reapi.New(f.s, f.s)
+	r := reapi.New(f.s, f.s, f.s)
 	content := "indexed blob"
 	sum := sha256.Sum256([]byte(content))
 	digest := &re.Digest{Hash: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content))}
@@ -344,4 +350,128 @@ func TestDeleteGC_SHA256Blob(t *testing.T) {
 	upload()
 	f.requirePresent(blob)
 	require.Zero(missing())
+}
+
+// mappingStream is the server side of a GetChunkMapping call.
+type mappingStream struct {
+	re.ContentAddressableStorage_GetChunkMappingServer
+	chunks []*re.Digest
+}
+
+func (s *mappingStream) Context() context.Context { return context.Background() }
+
+func (s *mappingStream) Send(resp *re.GetChunkMappingResponse) error {
+	s.chunks = append(s.chunks, resp.ChunkDigests...)
+	return nil
+}
+
+// A file does not keep its chunks. When the collector has deleted them, the
+// server cuts the file again.
+func TestDeleteGC_ChunksOfLiveFile(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	r := reapi.New(f.s, f.s, f.s)
+	caps, err := r.GetCapabilities(ctx, &re.GetCapabilitiesRequest{})
+	require.NoError(err)
+	size := int(caps.CacheCapabilities.RepMaxCdcParams.MinChunkSizeBytes)
+	content := make([]byte, 2*size)
+	_, err = rand.Read(content)
+	require.NoError(err)
+	digest := digestOf(string(content))
+	mapping := func() []*re.Digest {
+		stream := &mappingStream{}
+		require.NoError(r.GetChunkMapping(&re.GetChunkMappingRequest{BlobDigest: digest, DigestFunction: gitSHA1}, stream))
+		return stream.chunks
+	}
+
+	file := f.blob(string(content), f.old)
+	f.ref("platform/a", "refs/heads/main", f.tree(f.old, file), f.old)
+	// The cut finds these chunks and stores only their list.
+	chunks := []entities.Hash{f.blob(string(content[:size]), f.old), f.blob(string(content[size:]), f.old)}
+	require.Len(mapping(), 2)
+	_, err = f.condemn(nil)
+	require.NoError(err)
+	f.age()
+	f.deletes(nil)
+	f.requireGone(chunks...)
+	f.requirePresent(file)
+	listed, err := f.s.LookupChunks(ctx, gitSHA1, digest.Hash)
+	require.NoError(err)
+	require.Len(listed, 2, "the list stays")
+
+	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+	var joined []byte
+	for i, d := range mapping() {
+		require.Equal(chunks[i].String(), d.Hash)
+		read, err := r.BatchReadBlobs(ctx, &re.BatchReadBlobsRequest{Digests: []*re.Digest{d}, DigestFunction: gitSHA1})
+		require.NoError(err)
+		require.Zero(read.Responses[0].Status.Code, read.Responses[0].Status.Message)
+		joined = append(joined, read.Responses[0].Data...)
+	}
+	require.True(bytes.Equal(content, joined))
+	f.requirePresent(chunks...)
+}
+
+// A large file and its chunks have no part in Bigtable, but the same content
+// from an ABFS client has one. Both can be read and removed in the same way.
+func TestREAPI_LargeBlobsSkipBigtable(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	s := newEmulatorServer(t, nil)
+	r := reapi.New(s, s, s)
+	caps, err := r.GetCapabilities(ctx, &re.GetCapabilitiesRequest{})
+	require.NoError(err)
+	size := int(caps.CacheCapabilities.RepMaxCdcParams.MinChunkSizeBytes)
+	depots := func(name entities.Hash) []string {
+		content, err := s.casdb.GetContent(ctx, name)
+		require.NoError(err)
+		var parts []depot.Chunk
+		require.NoError(json.Unmarshal([]byte(content.Content), &parts))
+		names := make([]string, len(parts))
+		for i, p := range parts {
+			names[i] = p.Depot
+		}
+		return names
+	}
+	upload := func(content []byte) entities.Hash {
+		d := digestOf(string(content))
+		resp, err := r.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+			Requests:       []*re.BatchUpdateBlobsRequest_Request{{Digest: d, Data: content}},
+			DigestFunction: gitSHA1,
+		})
+		require.NoError(err)
+		require.Zero(resp.Responses[0].Status.Code, resp.Responses[0].Status.Message)
+		read, err := r.BatchReadBlobs(ctx, &re.BatchReadBlobsRequest{Digests: []*re.Digest{d}, DigestFunction: gitSHA1})
+		require.NoError(err)
+		require.True(bytes.Equal(content, read.Responses[0].Data))
+		return entities.NewHash(d.Hash)
+	}
+	// Random content does not shrink.
+	content := make([]byte, 4*size)
+	_, err = rand.Read(content)
+	require.NoError(err)
+
+	chunk := upload(content[:size])
+	require.Equal([]string{"bucket"}, depots(chunk))
+	require.Equal([]string{"bigtable", "bucket"}, depots(upload(content[size:2*size-1])), "smaller than a chunk")
+	require.Equal([]string{"inline"}, depots(upload(make([]byte, size))), "shrinks to a few bytes")
+	fromClient := objects.HashBlobBytes(content[2*size : 3*size])
+	require.NoError(s.PutObject(ctx, fromClient, remote.NewBlobReaderFromBytes(content[2*size:3*size])))
+	require.Equal([]string{"bigtable", "bucket"}, depots(fromClient))
+	file := digestOf(string(content))
+	require.NoError(r.Write(&uploadStream{req: &bytestream.WriteRequest{
+		ResourceName: fmt.Sprintf("uploads/u/blobs/gitsha1/%s/%d", file.Hash, file.SizeBytes), Data: content, FinishWrite: true,
+	}}))
+	require.Equal([]string{"bucket"}, depots(entities.NewHash(file.Hash)))
+
+	stored, err := s.casdb.GetContent(ctx, chunk)
+	require.NoError(err)
+	require.NoError(s.depot.Remove(ctx, stored.Content))
+	reader, err := s.depot.Load(ctx, stored.Content)
+	require.NoError(err)
+	defer reader.Close()
+	_, err = io.ReadAll(reader)
+	require.ErrorIs(err, storage.ErrObjectNotExist)
 }

@@ -102,6 +102,7 @@ func createTestServer(t *testing.T, master *depot.MasterDepot) *GCPServer {
 		headers:       make([]*lru.Cache[entities.Hash, CachedHeader], 256),
 		content:       make([]*lru.Cache[entities.Hash, contentEntry], 256),
 		depot:         master,
+		bulkDepot:     master,
 		storeLinks:    false,
 		validateHash:  true,
 		validateLinks: true,

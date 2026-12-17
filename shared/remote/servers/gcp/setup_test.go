@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,11 +28,13 @@ import (
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
@@ -190,9 +193,9 @@ func TestSetup_AddsGCResourcesToExistingDeployment(t *testing.T) {
 	require.NoError(s.Close())
 }
 
-// Only a server that uses the SHA-256 index needs its table, which init adds to
-// a database of an earlier version.
-func TestNew_SHA256Table(t *testing.T) {
+// Only a server with the Remote Execution API cache needs the tables of its
+// indexes, which init adds to a database of an earlier version.
+func TestNew_REAPITables(t *testing.T) {
 	require := require.New(t)
 	ctx := context.Background()
 	newEmulatorBigtableWith(t, bigtableTables)
@@ -205,24 +208,42 @@ func TestNew_SHA256Table(t *testing.T) {
 	require.NoError(err)
 	require.NoError(s.Close())
 
-	opts.SHA256Index = true
-	_, err = New(ctx, opts)
-	require.ErrorContains(err, "Bigtable table sha256")
-	require.ErrorContains(err, "abfs server gcp init")
+	opts.REAPI = true
+	adm, err := bigtable.NewAdminClient(ctx, emulatorProject, emulatorBigtable)
+	require.NoError(err)
+	defer adm.Close()
+	for _, table := range reapiTables {
+		_, err = New(ctx, opts)
+		require.ErrorContains(err, "Bigtable table "+table.name)
+		require.ErrorContains(err, "abfs server gcp init")
+		require.NoError(adm.CreateTable(ctx, table.name))
+	}
 
 	require.NoError(Setup(ctx, o))
 	hash := entities.SHA256(sha256.Sum256([]byte("content")))
 	want := []reapi.IndexedBlob{{Hash: objects.HashBlobBytes([]byte("content")), Size: 7}}
+	chunk := &re.Digest{Hash: "chunk", SizeBytes: 7}
+	const function = re.DigestFunction_SHA256
 	for i := range 2 {
 		s, err = New(ctx, opts)
 		require.NoError(err)
 		index := NewFilterServer(s, nil)
 		if i == 0 {
 			require.NoError(index.StoreSHA256(ctx, hash, want[0]))
+			require.NoError(index.StoreChunks(ctx, function, "blob", []*re.Digest{chunk}))
 		}
 		got, err := index.LookupSHA256(ctx, []entities.SHA256{hash})
 		require.NoError(err)
 		require.Equal(want, got)
+		chunks, err := index.LookupChunks(ctx, function, "blob")
+		require.NoError(err)
+		require.Len(chunks, 1)
+		require.True(proto.Equal(chunk, chunks[0]), "%v", chunks[0])
+
+		refusing := NewFilterServer(s, regexp.MustCompile(""))
+		_, err = refusing.LookupChunks(ctx, function, "blob")
+		require.ErrorContains(err, "cannot serve")
+		require.ErrorContains(refusing.StoreChunks(ctx, function, "blob", nil), "cannot serve")
 		require.NoError(s.Close())
 		require.NoError(Setup(ctx, o))
 	}

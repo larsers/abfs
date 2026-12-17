@@ -36,7 +36,7 @@ var gcBigtableTables = []tableFamilies{
 }
 
 func serverTables(withGC bool) []tableFamilies {
-	tables := append(slices.Clone(bigtableTables), sha256Table)
+	tables := slices.Concat(bigtableTables, reapiTables)
 	if !withGC {
 		return tables
 	}
