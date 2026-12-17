@@ -261,6 +261,7 @@ func (c *mountCmd) workspaceMount(ctx context.Context) error {
 		ManifestServerPassword: c.manifestServerPassword,
 		IsSnapshot:             c.isSnapshot,
 		FallbackToGit:          c.fallbackToGit,
+		Debug:                  c.debug,
 	})
 	mountRepoCmd.ConfigProvider = c.ConfigProvider
 	mountRepoCmd.StoreProvider = c.StoreProvider
