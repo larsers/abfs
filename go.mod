@@ -29,7 +29,7 @@ require (
 	cloud.google.com/go/spanner v1.96.2
 	cloud.google.com/go/storage v1.66.0
 	github.com/DataDog/zstd v1.5.7
-	github.com/bazelbuild/remote-apis v0.0.0-20260216160025-715b73f3f9e4
+	github.com/bazelbuild/remote-apis v0.0.0-20261215222534-034bc9824afe
 	github.com/bazelbuild/remote-apis-sdks v0.0.0-20260610142741-7ffd493e6686
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/dgraph-io/badger/v4 v4.9.6
