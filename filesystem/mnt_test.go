@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -583,4 +584,75 @@ func TestHTTP_DigestMapEndpoints(t *testing.T) {
 	val2 := m.digestMap.Get(blob2.String())
 	require.False(t, val2.IsZero())
 	require.Equal(t, sha2, val2)
+}
+
+func TestHTTP_SetRBEDigests(t *testing.T) {
+	const good = `{"path":"good.txt","sha256":"abc","size":10,"mode":33188}`
+
+	tests := []struct {
+		name     string
+		body     string
+		wantCode int
+		wantErrs map[string]string
+		wantGood bool
+	}{
+		{
+			name:     "all good",
+			body:     `{"digests":[` + good + `,{"path":"other.txt","sha256":"def","size":5,"mode":33188}]}`,
+			wantCode: http.StatusOK,
+			wantGood: true,
+		},
+		{
+			// The key is the path as sent, not the cleaned one.
+			name:     "one bad file",
+			body:     `{"digests":[{"path":"./some//dir","sha256":"def","size":5,"mode":33188},` + good + `]}`,
+			wantCode: http.StatusOK,
+			wantErrs: map[string]string{"./some//dir": "cannot overwrite existing directory some/dir with file"},
+			wantGood: true,
+		},
+		{
+			name:     "missing path and sha256",
+			body:     `{"digests":[{"sha256":"def","size":5,"mode":33188},{"path":"nosha.txt","mode":33188},` + good + `]}`,
+			wantCode: http.StatusOK,
+			wantErrs: map[string]string{"": "path is required", "nosha.txt": "sha256 is required"},
+			wantGood: true,
+		},
+		{
+			name:     "bad json",
+			body:     `{"digests":`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "empty list",
+			body:     `{"digests":[]}`,
+			wantCode: http.StatusBadRequest,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "some/dir"), 0755))
+			mockFs := &mockCasfs{mountPoint: tempDir}
+			m := &CasfsMount{casfs: mockFs, mountPoint: tempDir}
+			router := CreateHTTP(m, newFakeCasStore()).CreateRouter("/mnt")
+
+			r := httptest.NewRequest(http.MethodPost, "/mnt/set-rbe-digests", strings.NewReader(tt.body))
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			require.Equal(t, tt.wantCode, w.Code)
+
+			if tt.wantErrs != nil {
+				var errs map[string]string
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errs))
+				require.Equal(t, tt.wantErrs, errs)
+			} else if tt.wantCode == http.StatusOK {
+				require.Empty(t, w.Body.Bytes())
+			}
+			if tt.wantGood {
+				require.Contains(t, mockFs.mknodModes, "good.txt")
+			} else {
+				require.Empty(t, mockFs.mknodModes)
+			}
+		})
+	}
 }
