@@ -127,11 +127,22 @@ func (s *Server) openBlob(ctx context.Context, name entities.Hash, d blobDigest)
 }
 
 // Read implements ByteStreamServer.
-func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_ReadServer) (retErr error) {
-	d, err := s.parseReadResource(req.ResourceName)
+func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_ReadServer) error {
+	d, err := s.digestFunctions().parseReadResource(req.ResourceName)
 	if err != nil {
 		return err
 	}
+	return sendBlob(stream, req, d, func() (io.ReadCloser, error) {
+		names, err := s.resolve(stream.Context(), []blobDigest{d})
+		if err != nil {
+			return nil, err
+		}
+		return s.openBlob(stream.Context(), names[0], d)
+	})
+}
+
+// sendBlob answers a read with the part of d that the client asks for. It does not open an empty blob.
+func sendBlob(stream bytestream.ByteStream_ReadServer, req *bytestream.ReadRequest, d blobDigest, open func() (io.ReadCloser, error)) (retErr error) {
 	if req.ReadOffset < 0 || req.ReadOffset > d.size {
 		return status.Errorf(codes.OutOfRange, "read offset %d is outside of blob %s of %d bytes", req.ReadOffset, d.hash, d.size)
 	}
@@ -141,11 +152,7 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 	if d.isEmpty() {
 		return nil
 	}
-	names, err := s.resolve(stream.Context(), []blobDigest{d})
-	if err != nil {
-		return toStatus(err)
-	}
-	reader, err := s.openBlob(stream.Context(), names[0], d)
+	reader, err := open()
 	if err != nil {
 		return toStatus(err)
 	}
@@ -255,7 +262,7 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	if err != nil {
 		return err
 	}
-	d, err := s.parseWriteResource(first.ResourceName)
+	d, err := s.digestFunctions().parseWriteResource(first.ResourceName)
 	if err != nil {
 		return err
 	}
@@ -265,10 +272,17 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	}
 	defer s.uploads.Release(cost)
 
+	return receiveUpload(stream, first, d, func(content io.Reader) error {
+		return s.putBlob(ctx, d, content)
+	})
+}
+
+// receiveUpload passes the content of an upload to store and answers the client.
+func receiveUpload(stream bytestream.ByteStream_WriteServer, first *bytestream.WriteRequest, d blobDigest, store func(content io.Reader) error) error {
 	upload := newUploadReader(stream, first, d)
 	defer upload.stop()
 	if !d.isEmpty() {
-		err = s.putBlob(ctx, d, upload)
+		err := store(upload)
 		// The reader knows why a bad upload failed; the store only sees a failed read.
 		if uploadErr := upload.failure(); uploadErr != nil {
 			return uploadErr

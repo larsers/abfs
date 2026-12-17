@@ -99,7 +99,7 @@ func (s *Server) BatchUpdateBlobs(ctx context.Context, req *re.BatchUpdateBlobsR
 			return nil, errBatchTooLarge()
 		}
 		left -= size
-		d, err := s.checkUpdate(req.DigestFunction, r)
+		d, err := s.digestFunctions().checkUpdate(req.DigestFunction, r)
 		resp.Responses[i] = &re.BatchUpdateBlobsResponse_Response{Digest: r.GetDigest(), Status: batchStatus(err)}
 		if err == nil {
 			digests = append(digests, d)
@@ -124,8 +124,8 @@ func (s *Server) BatchUpdateBlobs(ctx context.Context, req *re.BatchUpdateBlobsR
 }
 
 // checkUpdate returns the digest of an upload if its data is that blob.
-func (s *Server) checkUpdate(function re.DigestFunction_Value, r *re.BatchUpdateBlobsRequest_Request) (blobDigest, error) {
-	d, err := s.parseDigest(function, r.GetDigest())
+func (f digestFunctions) checkUpdate(function re.DigestFunction_Value, r *re.BatchUpdateBlobsRequest_Request) (blobDigest, error) {
+	d, err := f.parseDigest(function, r.GetDigest())
 	if err != nil {
 		return blobDigest{}, err
 	}

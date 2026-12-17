@@ -77,22 +77,24 @@ func newGitBlobHasher(size int64) hash.Hash {
 	return hasher
 }
 
-// digestFunctions returns the functions that the server supports.
-func (s *Server) digestFunctions() []re.DigestFunction_Value {
+// digestFunctions are the functions that a server supports.
+type digestFunctions []re.DigestFunction_Value
+
+func (s *Server) digestFunctions() digestFunctions {
 	if s.index == nil {
-		return []re.DigestFunction_Value{re.DigestFunction_GITSHA1}
+		return digestFunctions{re.DigestFunction_GITSHA1}
 	}
-	return []re.DigestFunction_Value{re.DigestFunction_SHA256, re.DigestFunction_GITSHA1}
+	return digestFunctions{re.DigestFunction_SHA256, re.DigestFunction_GITSHA1}
 }
 
 // newBlobDigest checks a digest. Without a function, the length of the hash tells that it is SHA-256. A hash of 40 digits
 // then means plain SHA-1, which the server does not support.
-func (s *Server) newBlobDigest(function re.DigestFunction_Value, hash string, size int64) (blobDigest, error) {
+func (f digestFunctions) newBlobDigest(function re.DigestFunction_Value, hash string, size int64) (blobDigest, error) {
 	if function == re.DigestFunction_UNKNOWN && len(hash) == entities.SHA256HexSize {
 		function = re.DigestFunction_SHA256
 	}
-	if !slices.Contains(s.digestFunctions(), function) {
-		return blobDigest{}, status.Errorf(codes.InvalidArgument, "unsupported digest function %s of hash %q, use one of %v", function, hash, s.digestFunctions())
+	if !slices.Contains(f, function) {
+		return blobDigest{}, status.Errorf(codes.InvalidArgument, "unsupported digest function %s of hash %q, use one of %v", function, hash, f)
 	}
 	isHash := entities.IsHash
 	if function == re.DigestFunction_SHA256 {
@@ -108,14 +110,18 @@ func (s *Server) newBlobDigest(function re.DigestFunction_Value, hash string, si
 }
 
 func (s *Server) parseDigest(function re.DigestFunction_Value, d *re.Digest) (blobDigest, error) {
+	return s.digestFunctions().parseDigest(function, d)
+}
+
+func (f digestFunctions) parseDigest(function re.DigestFunction_Value, d *re.Digest) (blobDigest, error) {
 	if d == nil {
 		return blobDigest{}, status.Error(codes.InvalidArgument, "missing digest")
 	}
-	return s.newBlobDigest(function, d.Hash, d.SizeBytes)
+	return f.newBlobDigest(function, d.Hash, d.SizeBytes)
 }
 
 // parseReadResource parses {instance_name}/blobs/{digest_function/}{hash}/{size}.
-func (s *Server) parseReadResource(name string) (blobDigest, error) {
+func (f digestFunctions) parseReadResource(name string) (blobDigest, error) {
 	segments := strings.Split(name, "/")
 	if slices.Contains(segments, "compressed-blobs") {
 		return blobDigest{}, status.Errorf(codes.Unimplemented, "compressed blobs are not supported: %q", name)
@@ -124,7 +130,7 @@ func (s *Server) parseReadResource(name string) (blobDigest, error) {
 	if i < 0 {
 		return blobDigest{}, status.Errorf(codes.InvalidArgument, "invalid resource name %q", name)
 	}
-	d, rest, err := s.parseBlobPath(name, segments[i+1:])
+	d, rest, err := f.parseBlobPath(name, segments[i+1:])
 	if err != nil {
 		return blobDigest{}, err
 	}
@@ -135,7 +141,7 @@ func (s *Server) parseReadResource(name string) (blobDigest, error) {
 }
 
 // parseWriteResource parses {instance_name}/uploads/{uuid}/blobs/{digest_function/}{hash}/{size}{/optional_metadata}.
-func (s *Server) parseWriteResource(name string) (blobDigest, error) {
+func (f digestFunctions) parseWriteResource(name string) (blobDigest, error) {
 	segments := strings.Split(name, "/")
 	i := slices.Index(segments, "uploads")
 	if i < 0 || len(segments) < i+3 {
@@ -148,13 +154,13 @@ func (s *Server) parseWriteResource(name string) (blobDigest, error) {
 	default:
 		return blobDigest{}, status.Errorf(codes.InvalidArgument, "invalid resource name %q", name)
 	}
-	d, _, err := s.parseBlobPath(name, segments[i+3:])
+	d, _, err := f.parseBlobPath(name, segments[i+3:])
 	return d, err
 }
 
 // parseBlobPath parses the segments {digest_function/}{hash}/{size} and returns the ones after them. Names with a SHA-256
 // hash have no function.
-func (s *Server) parseBlobPath(name string, segments []string) (blobDigest, []string, error) {
+func (f digestFunctions) parseBlobPath(name string, segments []string) (blobDigest, []string, error) {
 	function := re.DigestFunction_UNKNOWN
 	if len(segments) > 0 && segments[0] == "gitsha1" {
 		function = re.DigestFunction_GITSHA1
@@ -167,6 +173,6 @@ func (s *Server) parseBlobPath(name string, segments []string) (blobDigest, []st
 	if err != nil {
 		return blobDigest{}, nil, status.Errorf(codes.InvalidArgument, "invalid digest in resource name %q", name)
 	}
-	d, err := s.newBlobDigest(function, segments[0], size)
+	d, err := f.newBlobDigest(function, segments[0], size)
 	return d, segments[2:], err
 }
