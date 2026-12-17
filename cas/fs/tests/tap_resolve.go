@@ -266,3 +266,82 @@ func (t *tapTest) FileRenameDirResolved(mntRoot, workspace string) error {
 	return nil
 
 }
+
+func (t *tapTest) HardLinkResolved(mntRoot, workspace string) error {
+	err := t.CtrlTapTest(workspace)
+	if err != nil {
+		return err
+	}
+
+	name := "test_file"
+	link := "link_file"
+
+	c := exec.Command("/bin/sh", "-c", fmt.Sprintf("echo file > %s", name))
+	if err := t.RunNonTapCmdAndResolve(workspace, c); err != nil {
+		return err
+	}
+	res, err := t.RunResolvedCmd(workspace, []string{"ln", name, link})
+	if err != nil {
+		return err
+	}
+	if len(res.Deletes) != 0 {
+		return fmt.Errorf("unexpected delete count %d", len(res.Deletes))
+	}
+	if len(res.Writes) != 1 {
+		return fmt.Errorf("unexpected write count %d", len(res.Writes))
+	}
+	if len(res.Reads) != 1 {
+		return fmt.Errorf("unexpected read count %d", len(res.Reads))
+	}
+	read, exists := res.Reads[tapName(mntRoot, workspace, name)]
+	if !exists {
+		return fmt.Errorf("expected read file %s not found", name)
+	}
+	write, exists := res.Writes[tapName(mntRoot, workspace, link)]
+	if !exists {
+		return fmt.Errorf("expected write file %s not found", link)
+	}
+	if write.Hash.IsEmptyFile() {
+		return fmt.Errorf("unexpected empty file hash")
+	}
+	if write.Hash.String() != read.Hash.String() {
+		return fmt.Errorf("expected link hash %s got %s", read.Hash, write.Hash)
+	}
+	return nil
+}
+
+func (t *tapTest) FileCreateHardLinkResolved(mntRoot, workspace string) error {
+	err := t.CtrlTapTest(workspace)
+	if err != nil {
+		return err
+	}
+
+	name := "test_file"
+	link := "link_file"
+
+	cmd := []string{"/bin/sh", "-c", fmt.Sprintf("echo file > %s; ln %s %s", name, name, link)}
+	res, err := t.RunResolvedCmd(workspace, cmd)
+	if err != nil {
+		return err
+	}
+	if len(res.Deletes) != 0 {
+		return fmt.Errorf("unexpected delete count %d", len(res.Deletes))
+	}
+	if len(res.Writes) != 2 {
+		return fmt.Errorf("unexpected write count %d", len(res.Writes))
+	}
+	// The command wrote the source itself, so it is not a read
+	if len(res.Reads) != 0 {
+		return fmt.Errorf("unexpected read count %d", len(res.Reads))
+	}
+	for _, n := range []string{name, link} {
+		hs, exists := res.Writes[tapName(mntRoot, workspace, n)]
+		if !exists {
+			return fmt.Errorf("expected write file %s not found", n)
+		}
+		if hs.Hash.IsEmptyFile() {
+			return fmt.Errorf("unexpected empty file hash for %s", n)
+		}
+	}
+	return nil
+}

@@ -141,10 +141,10 @@ func RunTapCmd(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int
 	return tapResult, nil
 }
 
-func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
-	out := fs.NewTapCmdResolvedResult()
+// resolveHandler returns an event handler that adds reads and deletes to out
+// and tracks the written paths in tracker.
+func resolveHandler(out *fs.TapCmdResolvedResult, tracker *fs.TapTrack) func(t *fs.TapFSEntry) {
 	filterMap := make(map[string]struct{})
-	tracker := fs.NewTapTrack()
 
 	updateRead := func(t *fs.TapFSEntry) {
 		// Check if path already exists as a write
@@ -173,7 +173,7 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 		out.Deletes[path] = struct{}{}
 	}
 
-	eventHandler := func(t *fs.TapFSEntry) {
+	return func(t *fs.TapFSEntry) {
 		switch t.Type {
 		// Read events
 		case fs.TapFSOpenRead, fs.TapFSStat, fs.TapFSSymlinkRead, fs.TapFSReadDir:
@@ -191,6 +191,12 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 			filterMap[t.AuxPath] = struct{}{}
 			filterMap[t.Path] = struct{}{}
 			out.Deletes[t.AuxPath] = struct{}{}
+		case fs.TapFSLink:
+			// The hash and mode are those of the source, AuxPath
+			source := *t
+			source.Path = t.AuxPath
+			updateRead(&source)
+			updateWrite(t)
 
 		case fs.TapFSAttrChange:
 			// Add a read record and a write record
@@ -198,8 +204,13 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 			updateWrite(t)
 		}
 	}
+}
 
-	info, err := RunTap(cmd, hasher, tapPath, pidInfo, eventHandler)
+func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
+	out := fs.NewTapCmdResolvedResult()
+	tracker := fs.NewTapTrack()
+
+	info, err := RunTap(cmd, hasher, tapPath, pidInfo, resolveHandler(out, tracker))
 	if err != nil {
 		return nil, err
 	}
