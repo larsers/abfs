@@ -433,11 +433,11 @@ func (a *HTTP) handleSetRBEDigests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Errors of single files are reported by path with status 200, so that the
+	// client can still use the other files of the batch.
 	errs := a.mnt.SetRBEDigests(r.Context(), goCount, input.Digests)
 	if len(errs) > 0 {
-		w.WriteHeader(http.StatusInternalServerError)
 		WriteJson(w, errs)
-		return
 	}
 }
 

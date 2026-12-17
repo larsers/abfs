@@ -983,7 +983,7 @@ func (m *CasfsMount) SetRBEDigests(ctx context.Context, goCount int64, items []R
 
 	setItem := func(item RBEPathStat) (string, error) {
 		if item.Path == "" {
-			return "<empty>", errors.New("path is required")
+			return item.Path, errors.New("path is required")
 		}
 		if item.SHA256 == "" {
 			return item.Path, errors.New("sha256 is required")
