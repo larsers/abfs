@@ -16,12 +16,28 @@ package abfs
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/google/abfs/manifest"
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/google/abfs/casgit"
+	"github.com/google/abfs/daemon"
+	"github.com/google/abfs/filesystem"
+	"github.com/google/abfs/manifest"
+	"github.com/google/abfs/shared/entities"
 )
 
 func TestSplitNestedProjects(t *testing.T) {
@@ -148,4 +164,65 @@ func TestTryOptimizedGitFallback(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, mockGit.cloneCalled)
 	assert.Equal(t, "", mockGit.lastOpts.Branch)
+}
+
+// anyMount gives the embedded field another name than the method Mount.
+type anyMount = filesystem.Mount
+
+// tapMount keeps one set of tap records and answers each record that it gets with no reads. Other calls fail.
+type tapMount struct {
+	anyMount
+	taps *filesystem.TapRecords
+}
+
+func (tapMount) Config() *entities.FSConfig           { return &entities.FSConfig{} }
+func (m tapMount) TapRecords() *filesystem.TapRecords { return m.taps }
+func (tapMount) HashPairs() *filesystem.HashPairs     { return &filesystem.HashPairs{} }
+
+func (tapMount) AddTapRecord(ctx context.Context, input *filesystem.TapRecordInput) (*filesystem.TapRecordResponse, error) {
+	return &filesystem.TapRecordResponse{}, nil
+}
+
+type fakeStore struct{ entities.CASStore }
+
+// tapRoutes gives each test run its own path in http.DefaultServeMux, which the socket of the mount serves.
+var tapRoutes atomic.Int32
+
+// A step of a client of the REAPI socket gets fewer reads through the socket of the mount. That needs the process of
+// each connection of the socket. Without it, every step gets all reads and the mount stores no result.
+func TestListenUnixSocket_TapRecordOfClient(t *testing.T) {
+	dir := t.TempDir()
+	mnt := tapMount{taps: filesystem.NewTapRecords()}
+	stop, err := daemon.StartREAPI(context.Background(), filesystem.MountInfo{CacheDir: t.TempDir()}, dir, mnt, fakeStore{})
+	require.NoError(t, err)
+	defer stop()
+	// The test process is the client, and it also sends the record.
+	conn, err := grpc.NewClient("unix:"+filepath.Join(dir, entities.REAPISocketFileName), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = re.NewCapabilitiesClient(conn).GetCapabilities(ctx, &re.GetCapabilitiesRequest{}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+
+	prefix := fmt.Sprintf("/tap-test-%d", tapRoutes.Add(1))
+	http.Handle(prefix+"/", filesystem.CreateHTTP(mnt, fakeStore{}).CreateRouter(prefix))
+	socket := filepath.Join(dir, entities.ABFSSocketFileName)
+	go func() { _ = (&ABFS{}).listenUnixSocket(socket) }()
+	// The server stops when its socket is removed.
+	defer func() { _ = os.Remove(socket) }()
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socket)
+	}}}
+	var resp *http.Response
+	require.Eventually(t, func() bool {
+		resp, err = client.Post("http://unix"+prefix+"/tap-record", "application/json", strings.NewReader(`{"id":"step","outDir":"out"}`))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var got filesystem.TapRecordResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+	require.False(t, got.All)
 }

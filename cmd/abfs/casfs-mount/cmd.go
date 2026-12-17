@@ -104,6 +104,10 @@ func (c *casfsMountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	}
 	c.mountPoint = mntPt
 
+	if err := daemon.REAPILookupCheck(c.Config, c.Cacheman); err != nil {
+		return clierr.CLIErr("%v", err)
+	}
+
 	if !c.useDaemon || isDaemon() {
 		return c.runForeground(ctx)
 	}
@@ -156,6 +160,7 @@ func (c *casfsMountCmd) runForeground(ctx context.Context) (retErr error) {
 		FetchTimeout:   c.Config.FetchTimeout,
 		PartialClone:   c.Config.PartialClone,
 		RemoteReadOnly: c.Config.RemoteReadOnly,
+		MountREAPI:     c.Config.MountREAPI,
 	}
 
 	casfsMntOpts := &daemon.CASFSMountOpts{

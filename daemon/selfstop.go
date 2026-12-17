@@ -37,36 +37,41 @@ type SelfStoppingServer struct {
 	needShutdown bool
 }
 
-func (s *SelfStoppingServer) WatchSocket(ctx context.Context) (retErr error) {
+func (s *SelfStoppingServer) WatchSocket(ctx context.Context) error {
+	return watchSocket(s.SocketPath, s.Done, func() error { return s.Shutdown(ctx) })
+}
+
+// watchSocket calls stop if the socket file is removed before done is closed.
+func watchSocket(socketPath string, done <-chan struct{}, stop func() error) (retErr error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
 	defer entities.CloseErrCheck(watcher, &retErr)
 
-	if err := watcher.Add(s.SocketPath); err != nil {
+	if err := watcher.Add(socketPath); err != nil {
 		return err
 	}
 
 	for {
 		select {
-		case <-s.Done:
+		case <-done:
 			return nil
 		case event, ok := <-watcher.Events:
 			if !ok {
-				return fmt.Errorf("events channel closed for %v", s.SocketPath)
+				return fmt.Errorf("events channel closed for %v", socketPath)
 			}
 
 			// Another process unlinking the file can show up as Chmod.
 			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Chmod) {
 				if _, err := os.Stat(event.Name); err != nil && entities.IsNotExist(err) {
-					log.Printf("Socket file %q was removed. Shutting down this server.", s.SocketPath)
-					return s.Shutdown(ctx)
+					log.Printf("Socket file %q was removed. Shutting down this server.", socketPath)
+					return stop()
 				}
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
-				return fmt.Errorf("errors channel closed for %v", s.SocketPath)
+				return fmt.Errorf("errors channel closed for %v", socketPath)
 			}
 			return err
 		}

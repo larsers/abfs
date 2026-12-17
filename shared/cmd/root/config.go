@@ -62,6 +62,7 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.NoObjectCompression, "no-object-compression", "", "Disable object compression (override config)")
 	optflags.OptString(fl, &c.RBEInstance, "rbe-instance", "", "RBE instance name (override config)")
 	optflags.OptString(fl, &c.RBERemote, "rbe-remote", "", "RBE remote address (override config)")
+	optflags.OptBool(fl, &c.MountREAPI, "mount-reapi", "", "Let Siso use ABFS as its cache through the mount, not together with --rbe-remote (override config)")
 
 	// Server GC keep-alive flags
 	optflags.OptBool(fl, &c.GCKeepAlive, "gc-keepalive", "", "Keep what this client uses from the server GC: live mounts, workspace snapshots, and local writes until the server confirms them (override config)")

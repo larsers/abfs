@@ -56,6 +56,7 @@ type Config struct {
 	RBEAsCAS            bool          `yaml:"rbe-as-cas,omitempty" json:",omitempty" desc:"Use RBE as primary remote CAS client"`
 	RBEInstance         string        `yaml:"rbe-instance,omitempty" json:",omitempty" desc:"RBE instance name (required if rbe-as-cas is true)"`
 	RBERemote           string        `yaml:"rbe-remote,omitempty" json:",omitempty" desc:"RBE remote address (required if rbe-as-cas is true)"`
+	MountREAPI          bool          `yaml:"mount-reapi,omitempty" json:",omitempty" desc:"Let Siso use ABFS as its cache through the mount (not together with rbe-remote)"`
 	AutoSetup           bool          `yaml:"auto-setup,omitempty" json:",omitempty" desc:"Automatically run setup when mounting"`
 	WriteToConfig       bool          `yaml:"write-to-config,omitempty" json:",omitempty" desc:"Persist command-line flags to config file"`
 	ForceWorkspaces     bool          `yaml:"force-workspaces,omitempty" json:",omitempty" desc:"Force workspace mode"`
@@ -139,6 +140,7 @@ type ConfigOptional struct {
 	RBEAsCAS            *bool          `yaml:"rbe-as-cas,omitempty" json:",omitempty"`
 	RBEInstance         *string        `yaml:"rbe-instance,omitempty" json:",omitempty"`
 	RBERemote           *string        `yaml:"rbe-remote,omitempty" json:",omitempty"`
+	MountREAPI          *bool          `yaml:"mount-reapi,omitempty" json:",omitempty"`
 	AutoSetup           *bool          `yaml:"auto-setup,omitempty" json:",omitempty"`
 	WriteToConfig       *bool          `yaml:"write-to-config,omitempty" json:",omitempty"`
 	ForceWorkspaces     *bool          `yaml:"force-workspaces,omitempty" json:",omitempty"`

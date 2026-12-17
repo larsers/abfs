@@ -25,6 +25,9 @@ import (
 
 const ABFSSocketFileName = ".abfs.sock"
 
+// REAPISocketFileName is the socket in the root of a mount with mount-reapi, on which Siso uses ABFS as its cache.
+const REAPISocketFileName = ".abfs-reapi.sock"
+
 type EntryType int
 
 const (

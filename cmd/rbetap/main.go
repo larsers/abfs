@@ -199,9 +199,12 @@ func main() {
 			os.Stderr.WriteString(resolvedTapResult.Stderr)
 		}
 
-		client := newMountClient(socketPath)
-		client.Timeout = tapRecordTimeout
-		reads := sisoReads(client, stepID(tapOutput), outDirInMount(entities.OutDir, absDir, absMountPoint), resolvedTapResult)
+		reads := resolvedTapResult.Reads
+		if hasREAPISocket(absMountPoint) {
+			client := newMountClient(socketPath)
+			client.Timeout = tapRecordTimeout
+			reads = sisoReads(client, stepID(tapOutput), outDirInMount(entities.OutDir, absDir, absMountPoint), resolvedTapResult)
+		}
 
 		tapData := formatSisoTapData(reads, resolvedTapResult.Writes, resolvedTapResult.Deletes, absDir)
 		var buf []byte

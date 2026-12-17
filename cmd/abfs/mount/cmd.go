@@ -110,7 +110,7 @@ func (c *mountCmd) Spec() cmd.CmdSpec {
 
 func (c *mountCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVar(&c.foreground, "foreground", false, "Run the command in foreground")
-	fl.BoolVar(&c.debug, "debug", false, "Enable writing the debug messages for the file-system operations")
+	fl.BoolVar(&c.debug, "debug", false, "Enable writing the debug messages for the file-system operations, and for cached results that do not match with --mount-reapi")
 	fl.BoolVar(&c.logHttp, "log-http", false, "Log all the HTTP calls")
 	fl.StringSliceVar(&c.logPathStrs, "log-path", nil, "Write all the logs that match the given pattern")
 	fl.StringVarP(&c.manFile, "file", "f", "", "A pinned manifest file (like path to default.xml)")
@@ -332,6 +332,7 @@ func (c *mountCmd) runForeground(ctx context.Context) (retErr error) {
 			FetchTimeout:   c.Config.FetchTimeout,
 			PartialClone:   c.Config.PartialClone,
 			RemoteReadOnly: c.Config.RemoteReadOnly,
+			MountREAPI:     c.Config.MountREAPI,
 		},
 		MountPoint:   c.mountPoint,
 		MountDetails: details,
@@ -392,6 +393,9 @@ func (c *mountCmd) modeMatchingCheck() error {
 	}
 	if cachemanConfig.RemoteReadOnly != config.RemoteReadOnly {
 		return clierr.CLIErr("Mount and Cacheman config mismatch: remote-read-only")
+	}
+	if err := daemon.REAPILookupCheck(config, c.Cacheman); err != nil {
+		return clierr.CLIErr("%v", err)
 	}
 
 	return nil

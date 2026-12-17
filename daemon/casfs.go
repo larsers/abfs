@@ -25,16 +25,19 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
 
 	"github.com/google/abfs/binding"
+	"github.com/google/abfs/daemon/sisocache"
 	"github.com/google/abfs/filesystem"
 	"github.com/google/abfs/filesystem/factory"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cacheman/client"
+	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/workspaces"
@@ -142,6 +145,14 @@ func (c *casfs) Serve(ctx context.Context) error {
 	router.HandleFunc("/chroot/{path:.*}", c.handleChroot).Methods("POST")
 	router.HandleFunc("/provider-ping", c.handleProviderPing).Methods("POST")
 
+	if c.MountREAPI {
+		stop, err := StartREAPI(ctx, c.MountInfo, c.mountPoint, c.mnt, c.store)
+		if err != nil {
+			return err
+		}
+		c.addCleanup(stop)
+	}
+
 	if c.socket != "" {
 		go func() {
 			err := c.listenUnixSocket(path.Join(c.mountPoint, c.socket))
@@ -195,6 +206,73 @@ func (c *casfs) listenUnixSocket(p string) error {
 		}
 	})
 	return server.Serve(unixListener)
+}
+
+// REAPILookupCheck returns an error when config has mount-reapi on and cacheman does not know
+// the objects of REAPI lookup results. Such a cacheman retries their push forever, which stops
+// its idle GC and fails every wait.
+func REAPILookupCheck(config *instance.Config, cacheman CachemanFeatures) error {
+	if config == nil || !config.MountREAPI {
+		return nil
+	}
+	features, err := cacheman.Features()
+	if err != nil {
+		return fmt.Errorf("failed to read the cacheman features for mount-reapi: %w", err)
+	}
+	if !slices.Contains(features, protocol.FeatureREAPILookupObjects) {
+		return errors.New("mount-reapi needs a cacheman as new as abfs; restart cacheman")
+	}
+	return nil
+}
+
+// StartREAPI serves Siso on a socket of its own in a mount with MountREAPI. The caller calls stop before it unmounts.
+func StartREAPI(ctx context.Context, info filesystem.MountInfo, mountPoint string, mnt filesystem.Mount, store entities.CASStore) (stop func(), err error) {
+	cfg := mnt.Config()
+	server, err := sisocache.New(sisocache.Options{
+		MountPoint: mountPoint,
+		CacheDir:   info.CacheDir,
+		Mount:      mnt,
+		Store:      store,
+		Debug:      cfg != nil && cfg.Debug,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the REAPI server: %w", err)
+	}
+	p := path.Join(mountPoint, entities.REAPISocketFileName)
+	if len(p) >= maxUnixSocketPathLength {
+		log.Print(boostMsg("WARNING: unix socket path length likely too long"))
+	}
+	// A client can connect as soon as the mount is there.
+	listener, err := net.Listen("unix", p)
+	if err != nil {
+		server.Stop()
+		return nil, fmt.Errorf("failed to open the REAPI socket: %w", err)
+	}
+	go func() {
+		err := serveREAPISocket(server, listener, p)
+		if ctx.Err() == nil && err != nil {
+			log.Print(boostMsg(fmt.Sprintf("ERROR: serveREAPISocket failed: %s", err)))
+		}
+	}()
+	return func() {
+		log.Printf("Shutdown REAPI server %s...", p)
+		server.Stop()
+	}, nil
+}
+
+func serveREAPISocket(server *sisocache.Server, listener net.Listener, p string) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		err := watchSocket(p, done, func() error {
+			server.Stop()
+			return nil
+		})
+		if err != nil {
+			log.Printf("WatchSocket error: %v", err)
+		}
+	}()
+	return server.Serve(listener)
 }
 
 // Wait for hash attribute available on given directory

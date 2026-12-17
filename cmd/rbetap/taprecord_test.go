@@ -54,6 +54,15 @@ func TestOutDirInMount(t *testing.T) {
 	}
 }
 
+func TestHasREAPISocket(t *testing.T) {
+	dir := t.TempDir()
+	require.False(t, hasREAPISocket(dir))
+	listener, err := net.Listen("unix", filepath.Join(dir, entities.REAPISocketFileName))
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	require.True(t, hasREAPISocket(dir))
+}
+
 func TestSisoReads(t *testing.T) {
 	hash := entities.EmptyFileHash
 	stat := bindcas.CASBackendStat{Hash: bindcas.CASHash(&hash), Mode: 0644}

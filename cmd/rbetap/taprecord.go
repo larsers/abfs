@@ -16,6 +16,7 @@ package main
 
 import (
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -53,6 +54,12 @@ func outDirInMount(outDir string, roots ...string) string {
 		}
 	}
 	return outDir
+}
+
+// hasREAPISocket reports whether the mount serves Siso. Only such a mount takes tap records.
+func hasREAPISocket(mountPoint string) bool {
+	_, err := os.Lstat(filepath.Join(mountPoint, entities.REAPISocketFileName))
+	return err == nil
 }
 
 // sisoReads sends the result of a step to the mount and returns the reads that Siso should see. Without an answer, as
