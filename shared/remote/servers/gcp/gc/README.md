@@ -156,7 +156,7 @@ Which objects a cycle may delete (those whose list has passed its hold) is not a
 * The cluster count: conditional writes sent to different clusters can both succeed, so delete mode needs an instance with one cluster.
 * The conditional write probe: a delete of the cell `abfsgc:condemned` of the absent row `abfs-setup-check`. The server runs the same probe at start; it retries it on a transient error and stops when Bigtable refuses it or it still fails.
 * The servers' versions, link validation, and timing settings are read twice, before the deletes and on the second read of step 6.
-* The client cache checks (`live_mounts`) apply when `--delete-types` allows `blob`, `tree`, `eval-request`, or `eval-response`.
+* The client cache checks (`live_mounts`) apply when `--delete-types` allows `blob`, `tree`, `eval-request`, `eval-response`, `reapi-lookup-key`, or `reapi-lookup-result`. Only servers create `reapi-action-key` and `reapi-action-result`, so no client cache holds the only copy of one.
 * A crash, an out-of-memory kill, a preemption, a pause of a VM, or a lost touch of a server refuses no deletes.
 
 ### Objects written during the scan
@@ -329,6 +329,8 @@ When a call finds an object (`Headers`, `GetObject`, the existence check of `Put
 * Each server writes at most one touch per object in each touch interval of 36 hours, so an object in use has a touch younger than the interval. The `abfsgc` row of an upload and the touch of a rescue, both written before the call answers, count as the touch of their period, so the next hit in that period writes none. The periods count from the server start, shifted for each object by an offset taken from its key, so the periods of different objects end at different times and their next touches spread over the interval.
 * `MapResults` also writes the cell of each map row it returns again, with the same limit, so the timestamp of a map row is the time it was last used. Map results therefore come back in the order of their last use, oldest first, instead of the order they were added. ninjago tries the newest result first, so builds are not affected.
 * A REAPI lookup reads all results of an action and returns the one a server received last. `MapResults` then touches and rescues the request and all results as for any other call, but writes the cell only of the row whose result the lookup returns. So the row of a replaced result expires `--retention` after its last use. Until that row is deleted, lookups keep touching the replaced result, which keeps its blobs too.
+* The rows of a `reapi-lookup-key` are touched like eval rows: a client gets all results of the key and picks one itself, so each call that reaches a server counts as a use of all of them. A row whose result no longer matches any client therefore stays as long as clients ask for its key.
+* The edges of a `reapi-lookup-result` are its key and its outputs. The files that the step only read are not edges, because a client compares their hashes and never fetches them.
 * Each server remembers the last touch of up to 4,000,000 map rows, so that it rewrites each at most once per touch interval. A server that returns more distinct rows per touch period touches a row again once it was forgotten, so its map row touches follow the rate of `MapResults` calls rather than the period. The memory grows with the rows returned, about 225 bytes per row and 900 MB when full.
 
 Touches wait in a buffer of 100,000, and four workers write them in batches of up to 1,000, at least once a second:
@@ -359,7 +361,7 @@ A call that answers that objects are present (`Headers`, `GetObject` before it r
 Each server writes its row in the Spanner table `AbfsGcServers` before it serves and then every 5 minutes. The row holds:
 
 * an ID made of the host name and a random suffix, logged at start;
-* the version of the GC rules the server follows (version 5 in this release), and `GcEnabled`, always true;
+* the version of the GC rules the server follows (version 6 in this release), and `GcEnabled`, always true;
 * its touch interval, cache TTL, and heartbeat interval;
 * `LinkValidation`, false with `--no-link-validation`;
 * `LastSeen`, the commit time;
@@ -419,7 +421,7 @@ For a trial on a small store, servers at `--cache-ttl 5m --gc-touch-interval 30m
 
 Mounts and pins:
 
-* A mount is kept alive only by a client with `gc-keepalive`. Mounts of clients without it, or of older clients, and mounts in remote read-only mode, which write no mount ref, are protected only by the refs they were mounted from and, for a mount that wrote its ref, until it was unmounted or for 14 days after it started, whichever comes first. What they loaded can be deleted once those refs move and `--grace` has passed. A mount without keep-alive writes its mount ref only when it starts, so after it ended without `abfs unmount`, deletes of blobs, trees, and eval objects wait up to 14 days.
+* A mount is kept alive only by a client with `gc-keepalive`. Mounts of clients without it, or of older clients, and mounts in remote read-only mode, which write no mount ref, are protected only by the refs they were mounted from and, for a mount that wrote its ref, until it was unmounted or for 14 days after it started, whichever comes first. What they loaded can be deleted once those refs move and `--grace` has passed. A mount without keep-alive writes its mount ref only when it starts, so after it ended without `abfs unmount`, deletes of blobs, trees, eval objects, and REAPI lookup objects wait up to 14 days.
 * A mount without a pin keeps only its mount details through its mount ref, so the commits and trees it reads are kept only while the branch reaches them or within `--grace`. A force push or a deleted branch can leave them unreachable. The report counts these mounts in `live_mounts.without_pinned_manifest`.
 * The pin does not follow the checkouts: a branch that moves between the pin and `repo sync`, and a later `repo sync` in the workspace, check out commits that only their branch keeps.
 * The pin of a mount holds the revisions of the projects in its manifest, not the commit of the manifest project itself. When the manifest branch is force-pushed, the manifest commit the mount checked out is kept only by the manifest branch and by `--grace`.

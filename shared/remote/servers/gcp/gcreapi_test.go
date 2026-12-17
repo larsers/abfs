@@ -288,6 +288,93 @@ func TestDeleteGC_ReplacedREAPIResultExpires(t *testing.T) {
 	f.requirePresent(key, newest, newestOut)
 }
 
+// lookupResult returns a result of key with one output. It read another file
+// that its messages do not name.
+func lookupResult(key entities.Hash, output, read string) *binding.REAPILookupResult {
+	return &binding.REAPILookupResult{
+		Key:          key,
+		Action:       []byte("action of " + output),
+		ActionResult: []byte("result of " + output),
+		ExtraReads:   entities.Patch{{Path: "in/file", Mode: entities.FileModeRegular, Hash: objects.HashBlobBytes([]byte(read))}},
+		Outputs:      []binding.REAPIOutput{{SHA256: sha256.Sum256([]byte(output)), Hash: objects.HashBlobBytes([]byte(output)), Size: int64(len(output))}},
+	}
+}
+
+// The server wants the key and the outputs of a lookup result before the
+// result, but not the files that the step only read.
+func TestREAPILookup_StoresResultWithGC(t *testing.T) {
+	require := require.New(t)
+	s := newGCHooksServer(t, &NewServerOpts{GCTouchInterval: time.Hour})
+	key := putObject(t, s, &binding.REAPILookupKey{DigestFunction: "SHA256", LookupKey: "step"})
+	result := lookupResult(key, "output", "read")
+	require.NoError(result.Encode())
+	output := result.Outputs[0].Hash
+	var linkErr *remote.ErrObjectLinkValidation
+	require.ErrorAs(putRaw(s, result.Hash, result.Encoded), &linkErr)
+	require.Equal([]entities.Hash{output}, linkErr.MissingLinks)
+	putBlob(t, s, "output")
+	require.NoError(putRaw(s, result.Hash, result.Encoded))
+
+	row := readGCRow(t, s, key)
+	require.NotNil(row)
+	require.Equal(string(binding.ObjectTypeREAPILookupKey), row.Type)
+	require.Empty(row.Edges)
+	row = readGCRow(t, s, result.Hash)
+	require.NotNil(row)
+	require.Equal(string(binding.ObjectTypeREAPILookupResult), row.Type)
+	require.ElementsMatch([]entities.Hash{key, output}, row.Edges)
+}
+
+// Of two results of one lookup key, only the one whose map row was not used for
+// the map retention is deleted, with its output. An undo brings both back. A
+// file that a step only read is not kept by its result.
+func TestDeleteGC_REAPILookupResults(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	// The undo restores only chunks of the depots of the server.
+	require.NoError(f.s.setMasterDepot(ctx, f.bucket, false))
+	t.Cleanup(func() { _ = f.s.storage.Close() })
+	key := f.object(&binding.REAPILookupKey{DigestFunction: "SHA256", LookupKey: "step"}, f.old)
+	store := func(output, read string, used time.Time) (result, out, in entities.Hash) {
+		out, in = f.blob(output, f.old), f.blob(read, f.old)
+		result = f.object(lookupResult(key, output, read), f.old)
+		f.mapRow(key, result, used)
+		return result, out, in
+	}
+	unused, unusedOut, unusedIn := store("unused", "read by unused", f.old)
+	used, usedOut, usedIn := store("used", "read by used", f.now)
+
+	res, err := f.condemn(nil)
+	require.NoError(err)
+	require.Equal(&collector.MapCounts{Rows: 2, Live: 1, Expired: 1}, res.Report.Maps[collector.MapREAPI])
+	requireReachable(t, res, true, key, used, usedOut)
+	requireReachable(t, res, false, unused, unusedOut, unusedIn, usedIn)
+	f.age()
+	res = f.deletes(nil)
+	require.Equal(int64(1), res.Report.Delete.Step.MapRowsDeleted)
+	require.Equal(int64(4), res.Report.Delete.Step.Deleted)
+	f.requireGone(unused, unusedOut, unusedIn, usedIn)
+	f.requirePresent(key, used, usedOut)
+	results, err := f.s.casdb.MapResults(ctx, key)
+	require.NoError(err)
+	require.Equal([]entities.Hash{used}, results)
+
+	rep, _ := f.undo(2, 2)
+	require.Equal(int64(4), rep.Restored)
+	require.Equal(int64(1), rep.MapRowsRestored)
+	require.Zero(rep.NotRestored())
+	f.requirePresent(unused, unusedOut)
+	results, err = f.s.casdb.MapResults(ctx, key)
+	require.NoError(err)
+	require.ElementsMatch([]entities.Hash{used, unused}, results)
+	want := lookupResult(key, "unused", "read by unused")
+	require.NoError(want.Encode())
+	got, err := remote.FetchObject[binding.REAPILookupResult](ctx, remote.NewCompressingProvider(f.s), unused)
+	require.NoError(err)
+	require.Equal(want, got)
+}
+
 // uploadStream is the server side of a ByteStream upload with one message.
 type uploadStream struct {
 	bytestream.ByteStream_WriteServer

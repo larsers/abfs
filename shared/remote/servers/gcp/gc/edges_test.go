@@ -213,6 +213,24 @@ func TestEdges_REAPI(t *testing.T) {
 	requireEdges(t, typ, obj, []Hash{key.Hash, testHash("tree"), testHash("file")}, 0)
 }
 
+func TestEdges_REAPILookup(t *testing.T) {
+	key := &binding.REAPILookupKey{DigestFunction: "SHA256", LookupKey: "step", Environment: testHash("environment")}
+	typ, obj := decoded(t, key)
+	edges, malformed, err := Edges(typ, obj)
+	require.NoError(t, err)
+	require.Empty(t, edges)
+	require.Zero(t, malformed)
+
+	result := &binding.REAPILookupResult{
+		Key:        key.Hash,
+		Action:     []byte("action"),
+		ExtraReads: entities.Patch{{Path: "in/file", Mode: entities.FileModeRegular, Hash: testHash("input")}},
+		Outputs:    []binding.REAPIOutput{{SHA256: entities.SHA256{1}, Hash: testHash("tree")}, {SHA256: entities.SHA256{2}, Hash: testHash("file")}},
+	}
+	typ, obj = decoded(t, result)
+	requireEdges(t, typ, obj, []Hash{key.Hash, testHash("tree"), testHash("file")}, 0)
+}
+
 func TestEdges_DeepTreeKeepsOnlyNestedDeepTrees(t *testing.T) {
 	tree := &gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: []*entities.DeepEntry{
 		{Mode: entities.FileModeDir, Hash: testHash("root")},

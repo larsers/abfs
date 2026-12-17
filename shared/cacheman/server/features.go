@@ -20,8 +20,9 @@ import (
 
 // features returns the optional features this cacheman implements.
 func (c *CacheMan) features() []string {
+	var features []string
 	if _, ok := c.checkedIndex(); ok {
-		return []string{protocol.FeatureGCLocalWriteCheck}
+		features = append(features, protocol.FeatureGCLocalWriteCheck)
 	}
-	return nil
+	return append(features, protocol.FeatureREAPILookupObjects)
 }

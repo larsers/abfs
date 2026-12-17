@@ -121,7 +121,7 @@ const (
 	MapPusher MapClass = "pusher"
 	// MapLFS rows are permanent.
 	MapLFS MapClass = "lfs"
-	// MapREAPI rows (results of Remote Execution API actions) expire as eval rows do.
+	// MapREAPI rows (results of Remote Execution API actions and lookups) expire as eval rows do.
 	MapREAPI MapClass = "reapi"
 	// MapOther rows, such as those of build requests, are kept.
 	MapOther MapClass = "other"
@@ -138,11 +138,12 @@ func (c MapClass) expires() bool {
 }
 
 var (
-	evalRequestType  = typeIndex[string(binding.ObjectTypeEvalRequest)]
-	deepTreeReqType  = typeIndex[string(objects.ObjectTypeDeepTreeRequest)]
-	digestMapReqType = typeIndex[string(binding.ObjectTypeDigestMapRequest)]
-	lfsRequestType   = typeIndex[string(binding.ObjectTypeLFSRequest)]
-	reapiKeyType     = typeIndex[string(binding.ObjectTypeREAPIActionKey)]
+	evalRequestType    = typeIndex[string(binding.ObjectTypeEvalRequest)]
+	deepTreeReqType    = typeIndex[string(objects.ObjectTypeDeepTreeRequest)]
+	digestMapReqType   = typeIndex[string(binding.ObjectTypeDigestMapRequest)]
+	lfsRequestType     = typeIndex[string(binding.ObjectTypeLFSRequest)]
+	reapiActionKeyType = typeIndex[string(binding.ObjectTypeREAPIActionKey)]
+	reapiLookupKeyType = typeIndex[string(binding.ObjectTypeREAPILookupKey)]
 )
 
 func (g *graph) mapClass(r *mapRow) MapClass {
@@ -156,7 +157,7 @@ func (g *graph) mapClass(r *mapRow) MapClass {
 		return MapPusher
 	case lfsRequestType:
 		return MapLFS
-	case reapiKeyType:
+	case reapiActionKeyType, reapiLookupKeyType:
 		return MapREAPI
 	}
 	return MapOther

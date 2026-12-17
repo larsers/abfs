@@ -41,15 +41,16 @@ func TestCacheman_LocalWriteCheckFeature(t *testing.T) {
 	}
 
 	c := newCheckCacheman(t, newCheckRemote(), checkOpts{gcKeepAlive: false})
-	require.Empty(t, features(t, c))
+	require.Equal(t, []string{protocol.FeatureREAPILookupObjects}, features(t, c))
 
 	c = newCheckCacheman(t, newCheckRemote(), checkOpts{gcKeepAlive: true})
 	c.startLocalWriteCheck(ctx)
-	require.Equal(t, []string{protocol.FeatureGCLocalWriteCheck}, features(t, c))
+	both := []string{protocol.FeatureGCLocalWriteCheck, protocol.FeatureREAPILookupObjects}
+	require.Equal(t, both, features(t, c))
 
 	// A reload that turns gc-keepalive off keeps the check until the next start.
 	off := *c.config
 	off.GCKeepAlive = false
 	c.applyLocalWriteCheck(&off)
-	require.Equal(t, []string{protocol.FeatureGCLocalWriteCheck}, features(t, c))
+	require.Equal(t, both, features(t, c))
 }

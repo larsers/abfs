@@ -126,7 +126,7 @@ func TestDeleteBlockers(t *testing.T) {
 			s := stoppedServer("srv-0-old", c.ev.snapshot.Add(-2*time.Hour))
 			s.Version = gc.ExtractorVersion - 1
 			c.addServer(s)
-		}, []string{"server srv-0-old: follows the GC rules of version 4, older than version 5 of this collector"}, nil},
+		}, []string{"server srv-0-old: follows the GC rules of version 5, older than version 6 of this collector"}, nil},
 		{"server of an older version before the window", func(c *deleteCase) {
 			s := stoppedServer("srv-0-old", c.ev.snapshot.Add(-73*time.Hour))
 			s.Version = gc.ExtractorVersion - 1
@@ -182,16 +182,16 @@ func TestDeleteBlockers(t *testing.T) {
 		{"ref removal failed", func(c *deleteCase) { c.ev.refRemovalErr = errors.New("aborted") }, []string{"the removal of expired refs failed: aborted"}, nil},
 
 		// Client caches.
-		{"live mount without keep-alive, blobs allowed", liveMounts("without_keepalive", 1), []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree or eval object they wrote, for example details d1 of u@host-a; set gc-keepalive"}, nil},
+		{"live mount without keep-alive, blobs allowed", liveMounts("without_keepalive", 1), []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree, eval or REAPI lookup object they wrote, for example details d1 of u@host-a; set gc-keepalive"}, nil},
 		{"live mount without keep-alive, accepted", func(c *deleteCase) {
 			liveMounts("without_keepalive", 1)(c)
 			c.o.AcceptMountsWithoutKeepAlive = true
-		}, nil, []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree or eval object they wrote, for example details d1 of u@host-a"}},
+		}, nil, []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree, eval or REAPI lookup object they wrote, for example details d1 of u@host-a"}},
 		{"live mount without keep-alive, accepted, after a map row loss", func(c *deleteCase) {
 			liveMounts("without_keepalive", 1)(c)
 			c.o.AcceptMountsWithoutKeepAlive = true
 			c.ev.servers.servers[2].MapRowLossTime = c.ev.snapshot.Add(-time.Hour)
-		}, nil, []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree or eval object they wrote, for example details d1 of u@host-a"}},
+		}, nil, []string{"1 live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree, eval or REAPI lookup object they wrote, for example details d1 of u@host-a"}},
 		{"live mount without keep-alive, commits only", func(c *deleteCase) {
 			liveMounts("without_keepalive", 1)(c)
 			c.o.Types = []string{"commit"}
@@ -200,6 +200,18 @@ func TestDeleteBlockers(t *testing.T) {
 			liveMounts("without_keepalive", 1)(c)
 			c.o.Types = []string{"commit", "eval-response"}
 		}, []string{"1 live mounts run without the GC keep-alive"}, nil},
+		{"live mount without keep-alive, REAPI lookup keys allowed", func(c *deleteCase) {
+			liveMounts("without_keepalive", 1)(c)
+			c.o.Types = []string{"commit", "reapi-lookup-key"}
+		}, []string{"1 live mounts run without the GC keep-alive"}, nil},
+		{"live mount without keep-alive, REAPI lookup results allowed", func(c *deleteCase) {
+			liveMounts("without_keepalive", 1)(c)
+			c.o.Types = []string{"commit", "reapi-lookup-result"}
+		}, []string{"1 live mounts run without the GC keep-alive"}, nil},
+		{"live mount without keep-alive, REAPI action objects only", func(c *deleteCase) {
+			liveMounts("without_keepalive", 1)(c)
+			c.o.Types = []string{"reapi-action-key", "reapi-action-result"}
+		}, nil, nil},
 		{"keep-alive mount without the local write check, blobs allowed", liveMounts("without_local_write_check", 1), []string{"1 live mounts with the GC keep-alive run with a cacheman that does not keep locally written content"}, nil},
 		{"keep-alive mount without the local write check, commits only", func(c *deleteCase) {
 			liveMounts("without_local_write_check", 1)(c)
@@ -289,7 +301,7 @@ func TestCheckServersAgain(t *testing.T) {
 	require.Equal(t, []string{"the second read of the GC servers failed: unavailable"}, reasons)
 
 	// A server of an older version seen only by the second read refuses.
-	require.Equal(t, []string{"server srv-2-cc: follows the GC rules of version 4, older than version 5 of this collector", "replica srv-2-cc: follows the GC rules of version 4, older than version 5 of this collector"},
+	require.Equal(t, []string{"server srv-2-cc: follows the GC rules of version 5, older than version 6 of this collector", "replica srv-2-cc: follows the GC rules of version 5, older than version 6 of this collector"},
 		check(evidence(func(e *serverEvidence) { e.servers[2].Version = gc.ExtractorVersion - 1 })))
 
 	// The live hosts are counted again.
