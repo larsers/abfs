@@ -89,6 +89,12 @@ func TestTapResolved_FileCreateRenameResolved(t *testing.T) {
 func TestTapResolved_FileRenameDirResolved(t *testing.T) {
 	require.NoError(t, env.tap.FileRenameDirResolved(env.rootDir, env.TapTestNextPath()))
 }
+func TestTapResolved_HardLink(t *testing.T) {
+	require.NoError(t, env.tap.HardLinkResolved(env.rootDir, env.TapTestNextPath()))
+}
+func TestTapResolved_FileCreateHardLink(t *testing.T) {
+	require.NoError(t, env.tap.FileCreateHardLinkResolved(env.rootDir, env.TapTestNextPath()))
+}
 func TestTap_ARITapRead(t *testing.T) {
 	if !env.SupportsARI() {
 		t.Skip("Skipping ARI test in FUSE mode")
