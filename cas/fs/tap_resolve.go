@@ -21,18 +21,46 @@ import (
 	"path/filepath"
 )
 
+// TapReadKind is what a command used of a path that it read. rbetap sends the values to the mount, which can be of another
+// version, so they must not change.
+type TapReadKind int
+
+const (
+	TapReadContent    TapReadKind = 0
+	TapReadAttributes TapReadKind = 1
+	TapReadListing    TapReadKind = 2
+)
+
+// TapRead is the state of a path when the command first read it.
+type TapRead struct {
+	BackendStat
+	Kind TapReadKind
+	// Dirty marks content with local changes at one of the events. It has no hash if it had them when it was opened.
+	Dirty bool
+	// Changed marks a path that the command found in another state later, without a change of its own.
+	Changed bool
+	// ModeUnknown marks a path whose first event was a change of its attributes, which has the mode after the change.
+	ModeUnknown bool
+	// LaterDirty marks a path without local changes that had some at a later read of the command.
+	LaterDirty bool
+}
+
 type TapCmdResolvedResult struct {
 	Reads   map[string]BackendStat
 	Writes  map[string]BackendStat
 	Deletes map[string]struct{}
+	// TapReads are the reads of everything that the command did not write before. Unlike in Reads, later events do not
+	// replace the state that the command used.
+	TapReads map[string]*TapRead `json:"-"`
 	TapInfo
 }
 
 func NewTapCmdResolvedResult() *TapCmdResolvedResult {
 	return &TapCmdResolvedResult{
-		Reads:   make(map[string]BackendStat),
-		Writes:  make(map[string]BackendStat),
-		Deletes: make(map[string]struct{}),
+		Reads:    make(map[string]BackendStat),
+		Writes:   make(map[string]BackendStat),
+		Deletes:  make(map[string]struct{}),
+		TapReads: make(map[string]*TapRead),
 	}
 
 }

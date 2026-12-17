@@ -17,10 +17,13 @@ package tests
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/google/abfs/cas/fs"
 )
@@ -342,6 +345,80 @@ func (t *tapTest) FileCreateHardLinkResolved(mntRoot, workspace string) error {
 		if hs.Hash.IsEmptyFile() {
 			return fmt.Errorf("unexpected empty file hash for %s", n)
 		}
+	}
+	return nil
+}
+
+// DirtyReadResolved reads a file with local changes before and after looking at its attributes.
+func (t *tapTest) DirtyReadResolved(mntRoot, workspace string) error {
+	if err := t.CtrlTapTest(workspace); err != nil {
+		return err
+	}
+	name := filepath.Join(workspace, "test_file")
+	if err := os.WriteFile(name, []byte("test_data"), 0644); err != nil {
+		return err
+	}
+
+	// File times have the resolution of a kernel tick.
+	time.Sleep(20 * time.Millisecond)
+
+	cmd := exec.Command("/bin/sh", "-c", "stat test_file; cat test_file; stat test_file")
+	cmd.Dir = workspace
+	res, err := t.fs.TapResolved(cmd)
+	if err != nil {
+		return err
+	}
+	read, ok := res.TapReads[tapName(mntRoot, workspace, "test_file")]
+	if !ok {
+		return fmt.Errorf("read is missing in %v", res.TapReads)
+	}
+	if read.Kind != fs.TapReadContent || !read.Dirty || read.Changed || !read.Hash.IsZero() {
+		return fmt.Errorf("unexpected read %+v", read)
+	}
+
+	// Taking the hash must not look like a change of the file, but writing it must.
+	if _, err := t.fs.BackendStat(name); err != nil {
+		return err
+	}
+	if err := expectChangedSince(name, res.StartTime, false); err != nil {
+		return err
+	}
+	if err := os.WriteFile(name, []byte("new_data"), 0644); err != nil {
+		return err
+	}
+	return expectChangedSince(name, res.StartTime, true)
+}
+
+// RenameOverResolved checks that a file that replaces another one shows the time of the rename.
+func (t *tapTest) RenameOverResolved(workspace string) error {
+	if err := t.CtrlTapTest(workspace); err != nil {
+		return err
+	}
+	name, other := filepath.Join(workspace, "test_file"), filepath.Join(workspace, "other_file")
+	for _, p := range []string{name, other} {
+		if err := os.WriteFile(p, []byte(p), 0644); err != nil {
+			return err
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	res, err := t.fs.TapResolved(exec.Command("cat", name))
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(other, name); err != nil {
+		return err
+	}
+	return expectChangedSince(name, res.StartTime, true)
+}
+
+func expectChangedSince(name string, start time.Time, want bool) error {
+	fi, err := os.Lstat(name)
+	if err != nil {
+		return err
+	}
+	ctime := time.Unix(fi.Sys().(*syscall.Stat_t).Ctim.Unix())
+	if changed := !fi.ModTime().Before(start) || !ctime.Before(start); changed != want {
+		return fmt.Errorf("file changed=%t since the command started at %s: mtime=%s ctime=%s", changed, start, fi.ModTime(), ctime)
 	}
 	return nil
 }

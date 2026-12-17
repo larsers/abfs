@@ -88,6 +88,7 @@ type TapInfo struct {
 	ExitCode     int
 	Rusage       *syscall.Rusage
 	Timestamp    time.Time
+	StartTime    time.Time `json:"-"` // Just before the start, from the clock that the kernel uses for file times
 	RunDuration  float64
 	HashDuration float64
 	Stdout       string
