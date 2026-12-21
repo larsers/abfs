@@ -521,6 +521,50 @@ func TestDryRunGC_UnmountEndsMount(t *testing.T) {
 	}}, r.LiveMounts)
 }
 
+// Cacheman uploads the logs and the failed steps of a build beside its record,
+// and leaves out what is lost or too big. The collector keeps them as long as
+// the record, and what was left out is only an edge to nothing.
+func TestDryRunGC_BuildKeepsItsFailedSteps(t *testing.T) {
+	require := require.New(t)
+	f := newGCFixture(t)
+	env := f.object(&binding.EnvVars{Vars: map[string]string{"PATH": "/bin"}}, f.old)
+	leftOut := objects.HashBlobBytes([]byte("never stored"))
+	build := func(name string, updated time.Time) []entities.Hash {
+		ninjaLog, input, output := f.blob(name+" log", f.old), f.blob(name+" input", f.old), f.blob(name+" output", f.old)
+		req := f.object(&binding.EvalRequest{
+			Version:    binding.CurrentEvalRequestVersion,
+			Command:    name,
+			EnvVars:    env,
+			InputPatch: entities.Patch{{Path: "input", Mode: entities.FileModeRegular, Hash: input}},
+		}, f.old)
+		resp := f.object(&binding.EvalResponse{
+			Version:     binding.CurrentEvalResponseVersion,
+			EvalRequest: req,
+			ExitCode:    1,
+			WritePatch:  entities.Patch{{Path: "output", Mode: entities.FileModeRegular, Hash: output}},
+		}, f.old)
+		record := f.object(&binding.BuildInfo{
+			Version:        binding.CurrentBuildInfoVersion,
+			BuildStartData: binding.BuildStartData{BuildID: name},
+			NinjaLog:       ninjaLog.String(),
+			NinjaRunInfo: []binding.NinjaRunInfo{{NinjaStats: &binding.NinjaStats{Failures: []binding.NinjaFailure{
+				{Req: req.String(), Resp: resp.String()},
+				{Resp: leftOut.String()},
+			}}}},
+		}, f.old)
+		f.ref(entities.ABFSMetaProject, "refs/abfs/build/user/u/"+name, record, updated)
+		return []entities.Hash{record, ninjaLog, req, resp, input, output}
+	}
+	kept := build("recent", f.now.Add(-time.Hour))
+	expired := build("expired", f.old)
+
+	res := f.run(nil)
+	requireReachable(t, res, true, kept...)
+	requireReachable(t, res, false, expired...)
+	require.ElementsMatch([]string{kept[0].String() + ">" + leftOut.String(), expired[0].String() + ">" + leftOut.String()}, res.Report.Edges.DanglingSample)
+	require.Equal(&collector.RootCounts{Roots: 1}, res.Report.Roots[string(collector.RefBuild)])
+}
+
 // Mount details or pinned manifests that are missing or cannot be read,
 // touches of objects without a gc row and map rows with malformed keys are
 // counted and do not stop the run. A missing object is counted apart from a

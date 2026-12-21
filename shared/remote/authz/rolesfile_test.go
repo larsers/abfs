@@ -170,6 +170,35 @@ func TestRolesFileReload(t *testing.T) {
 	require.Zero(f.Caller(kim).Roles)
 }
 
+// The kubelet writes a ConfigMap into a new directory and then replaces the link to it.
+func TestRolesFileReload_ConfigMap(t *testing.T) {
+	require := require.New(t)
+	logs := captureLog(t)
+	dir := t.TempDir()
+	write := func(version, content string) {
+		require.NoError(os.Mkdir(filepath.Join(dir, version), 0755))
+		require.NoError(os.WriteFile(filepath.Join(dir, version, "roles.yaml"), []byte(content), 0600))
+		require.NoError(os.Symlink(version, filepath.Join(dir, "..data_tmp")))
+		require.NoError(os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")))
+	}
+	write("..1", "writer:\n  - user:kim@example.com\n")
+	path := filepath.Join(dir, "roles.yaml")
+	require.NoError(os.Symlink(filepath.Join("..data", "roles.yaml"), path))
+	f, err := OpenRolesFile(path)
+	require.NoError(err)
+	now := time.Now()
+	f.table.Now = func() time.Time { return now }
+	kim := remote.User{Email: "kim@example.com"}
+	require.Equal(Writer, f.Caller(kim).Roles)
+
+	write("..2", "admin:\n  - user:kim@example.com\n")
+	require.NoError(os.RemoveAll(filepath.Join(dir, "..1")))
+	require.Equal(Writer, f.Caller(kim).Roles)
+	now = now.Add(reload.Interval)
+	require.Equal(Admin, f.Caller(kim).Roles)
+	require.Empty(logs.String())
+}
+
 func TestAuditWarning(t *testing.T) {
 	require := require.New(t)
 	logs := captureLog(t)
