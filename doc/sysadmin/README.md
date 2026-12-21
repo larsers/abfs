@@ -111,7 +111,7 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE file-based --local-d
 
 #### Require authentication
 
-With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
+With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. It can also accept [agents](#accept-google-cloud-agents) and the users of a [company login service](#accept-a-company-login-service). Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
 
 Use this together with TLS. Without TLS, anyone on the network path can read a token and use it until it expires.
 
@@ -138,7 +138,55 @@ If you don't know the values, start the server with `--auth-audience '*'` for a 
 
 The server needs outbound HTTPS access to `www.googleapis.com` to fetch the keys that verify the tokens. If a fetch fails, it logs a warning and uses the previous keys until they are 6 to 7 hours old. After that, calls fail with `identity provider unavailable`, and clients keep retrying file downloads for up to an hour. The clock of the server must be right to within a minute.
 
-The clients and git-pushers need `--auth-type`, and `--auth-audience` for gcpsa, before the `init` or `git-pusher` part of their commands below. To check the token of a client, run `abfs test-client who-am-i` on it.
+The clients and git-pushers need `--auth-type`, and `--auth-audience` for gcpsa, before the `init` or `git-pusher` part of their commands below. To check the token of a client, run `abfs test-client who-am-i` on it. It prints the user, the issuer of the token, and the roles if the server has a [roles file](#give-roles-to-users).
+
+The server logs refused logins with the address of the client and the reason, for example `Refused a login from 10.0.0.7: invalid token: the server does not accept the audience ["https://other.example.com"]`. It logs the first one of a kind and then once a minute how many followed.
+
+##### Accept Google Cloud agents
+
+An agent with an [Agent Identity](https://docs.cloud.google.com/iam/docs/agent-identity-overview) has a SPIFFE ID instead of an email address. To accept the agents of your organization, add their trust domain:
+
+```sh
+--auth-agent-trust-domain agents.global.org-<organization ID>.system.id.goog
+```
+
+For a project without an organization, it is `agents.global.proj-<project number>.system.id.goog`. The server refuses the agents of other trust domains.
+
+* The tokens of agents need an audience from `--auth-audience`.
+* Give agents a role with an `agent:` entry in the [roles file](#give-roles-to-users). Without a roles file, an agent can read and write everything.
+* Agents can't save named workspaces. They mount with `--tmp-ws`.
+* With `--acl-enabled`, agents have no access to refs and can't store build results, whatever the ACLs say.
+* The server doesn't check the certificate that a token of an agent can be bound to. Someone who steals a token can use it until it expires, usually for an hour.
+* The server fetches the keys for these tokens from `sts.googleapis.com`.
+
+##### Accept a company login service
+
+The server can accept people who have no Google account, if they log in at an OpenID Connect service of your company:
+
+```sh
+--auth-oidc issuer=https://login.example.com,client-id=<client ID>,domain=example.com
+```
+
+* `issuer` is the `issuer` value in `<issuer>/.well-known/openid-configuration`, with the same slash at the end or none.
+* `client-id` is the ID that the service gives to ABFS. The server only accepts tokens that were made for this ID. `--auth-audience` has no effect on them, not even `*`.
+* `domain` is an email domain of your company. Repeat `domain=` for each one. The server refuses users of the service with an email in another domain, also in a subdomain.
+
+You can repeat the flag, for example while you move from one service to another. The same email address is the same user in all of them and in Google.
+
+The client of this version can't log in at such a service yet.
+
+At the login service, register an application for ABFS:
+
+* Use a registration of its own, for a public client (a native or desktop application without a secret). Give it no permission for other services.
+* The ID token must have the `email` claim. The server refuses a token whose `email_verified` claim is false.
+* The ID token must be signed with a key pair, for example with RS256. The server doesn't accept a shared secret (HS256).
+* Someone who leaves the company keeps access until their token expires, so let ID tokens expire after about an hour.
+
+Whoever can change email addresses in the login service can act as any user with an email in the listed domains, including an ABFS admin.
+
+Google accounts keep working. For an email in one of the listed domains, the server then only accepts a Google account that belongs to an organization. Otherwise someone who left the company could come back with a private Google account that has the old address.
+
+The server needs outbound HTTPS access to the issuer and to the host in `jwks_uri` of its configuration. On machines without a public address, use Cloud NAT, or set `HTTPS_PROXY` in the environment of the server. The server starts without the service and asks it when the first token comes. While the service is away, only its users are affected. If the settings are wrong, the server refuses the logins and logs the reason.
 
 #### Give roles to users
 
@@ -159,6 +207,15 @@ admin:
   - user:kim@example.com
 ```
 
+An agent that only reads code gets `reader`, and one that builds gets `writer`:
+
+```yaml
+reader:
+  - agent:spiffe://agents.global.org-123456789012.system.id.goog/resources/aiplatform/projects/9876543210/*
+writer:
+  - agent:spiffe://agents.global.org-123456789012.system.id.goog/resources/container/projects/9876543210/locations/europe-west4/clusters/agents/ns/fixer/sa/fixer
+```
+
 | Role | What it allows |
 | --- | --- |
 | `reader` | Read files, build results, git refs and build records, but not the workspaces and snapshots of others |
@@ -169,7 +226,10 @@ admin:
 
 * `user:` is the email of a person or a service account.
 * `domain:` is the domain of a Google Workspace or Cloud Identity organization, without its subdomains. It covers the accounts that the organization manages, which have the domain in the hosted domain (`hd`) claim of their token. It doesn't cover service accounts, or a personal Google account with an email address in the domain. List those with `user:`.
-* A user in several lists has all of these roles.
+
+  An organization with several domains has its primary domain in this claim, also for people with an email address in another one. So `domain:` must name the primary domain. For users of a [company login service](#accept-a-company-login-service), it is the domain of their email address.
+* `agent:` is the SPIFFE ID of an [agent](#accept-google-cloud-agents). With `/*` at the end, it covers all agents below that path. Upper and lower case count. Before you go back to a server version without `agent:` entries, remove them from the file, because that version does not start with them.
+* A user or agent in several lists, or with several matching entries, has all of these roles.
 
 The server reads a changed file within a minute. A file from a Kubernetes ConfigMap [takes longer](GCP_SERVER.md#limit-who-can-use-the-server). Replace the file with a rename, so that the server never reads a half-written one. The server doesn't start with a file that has a mistake. If a mistake gets into the file later, the server logs a warning and keeps using the previous roles.
 

@@ -89,7 +89,7 @@ abfs-server --port 50051 --project <project> --instance <spanner-instance> --buc
 | `--no-link-validation`, `--no-hash-validation` | off | As for the file-based server. `--no-hash-validation` can't be combined with `--roles-file` |
 | `--http-host` | `localhost` | Address of the HTTP server (`--http-port`). Its endpoints, such as `/debug` and `/server/status`, have no authentication, and [roles](#limit-who-can-use-the-server) do not cover them. |
 
-The other flags (`--port`, TLS, `--auth-enabled`, `--auth-audience`, `--roles-file`, `--acl-enabled`, logging) are the same as for the file-based server.
+The other flags (`--port`, TLS, `--auth-enabled`, `--auth-audience`, `--auth-agent-trust-domain`, `--auth-oidc`, `--roles-file`, `--acl-enabled`, logging) are the same as for the file-based server.
 
 In builds that export metrics with OpenTelemetry, `OTEL_METRICS_EXPORTER` chooses where the server's metrics go, as described under Metrics in the [System Admin doc](README.md). Builds whose System Admin doc has no such section serve Prometheus metrics on `/metrics` of the HTTP server.
 
@@ -99,7 +99,7 @@ Several servers can share the same database, tables and bucket. Put them behind 
 
 By default, everyone who reaches the server can read and write everything. Two steps limit that. They work as for the file-based server:
 
-1. `--auth-enabled` with `--auth-audience` refuses calls without a valid Google ID token, see [Require authentication](README.md#require-authentication).
+1. `--auth-enabled` with `--auth-audience` refuses calls without a valid Google ID token, see [Require authentication](README.md#require-authentication). `--auth-agent-trust-domain` also accepts [Google Cloud agents](README.md#accept-google-cloud-agents), and `--auth-oidc` the users of a [company login service](README.md#accept-a-company-login-service).
 2. `--roles-file` refuses users without a role and limits what the others can do, see [Give roles to users](README.md#give-roles-to-users). Follow its steps to try the roles first, because developers, CI jobs and git-pushers need different ones.
 
 ```sh
@@ -112,6 +112,8 @@ abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
 
 * Every server reads its own copy of the roles file. Give all servers behind one address the same file. While you roll it out, a server that doesn't have it yet still accepts every user with a valid token.
 * On Kubernetes, the roles file can come from a [ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically). Mount it as a directory, because a mount with `subPath` never gets a change. After a change, it can take two minutes until the kubelet has written the new file, and one more until the server reads it. Wait for four minutes before anyone mounts again after you turn roles on or off, because a mount keeps the user name that it started with.
+* Upgrade all servers before you add an `agent:` entry to the roles file. An older server does not start with it, and one that is running keeps its previous roles.
+* The servers fetch the keys that verify tokens from `www.googleapis.com`, from `sts.googleapis.com` for agents, and from the company login service. Private Google Access covers the first two. For a login service on the internet, servers without a public address need Cloud NAT, or a proxy in `HTTPS_PROXY`. With `HTTPS_PROXY`, set `NO_PROXY=.googleapis.com` too, so that Google Cloud calls don't go through the proxy.
 * Roles cover the gRPC port only. The endpoints on `--http-port` answer everyone who reaches them, and `/debug` shows internals of the server process. Keep `--http-host` at `localhost`, or use another address only on a trusted network.
 * Roles do not cover direct access to Spanner, Bigtable and the bucket. IAM decides who has that, see [IAM roles](#iam-roles). `abfs server gcp init` and the `abfs server gcp gc` commands work there directly and need no role in the file.
 * After a build, cacheman uploads its logs and its failed steps with their inputs and outputs, up to 1 GiB. This also happens without roles. `abfs cacheman wait` waits for it, so it can take longer after a failed build.
@@ -142,7 +144,7 @@ A server without `--auth-enabled` ignores tokens, so set up the clients and git-
 
    Git-pushers have no cacheman. Restart them with the same settings.
 3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server refuses its uploads, so `abfs cacheman wait` fails too. To keep these uploads, start the servers without `--auth-enabled` until you have done step 2 on the client. Otherwise do step 2 without `abfs cacheman wait`. The server then never gets the cache entries and records that the client queued since step 3. The files stay in the local cache.
-4. Run `abfs test-client who-am-i` on a few clients. It prints the email that the server sees.
+4. Run `abfs test-client who-am-i` on a few clients. It prints the user that the server sees, and the issuer of the token.
 5. Add `--roles-file` with `audit: true`, and go on with the [trial of the roles](README.md#give-roles-to-users).
 
 ## Garbage collection
