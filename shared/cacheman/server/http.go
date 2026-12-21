@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -194,13 +195,21 @@ func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		c.ErrorJSON(w, r, errors.New("cacheman is running in local-only mode"), http.StatusServiceUnavailable)
+		err := errors.New("cacheman is running in local-only mode")
+		if failure := c.clientFailure.Load(); failure != nil {
+			err = fmt.Errorf("remote client not initialized: %w", failure.err)
+		}
+		c.ErrorJSON(w, r, err, http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod)
 	defer cancel()
 
 	if err := c.checkRemoteHealth(ctx); err != nil {
+		if c.HealthStatus() == int32(syscall.ENOKEY) {
+			c.ErrorJSON(w, r, err, http.StatusUnauthorized)
+			return
+		}
 		c.ErrorJSON(w, r, fmt.Errorf("remote connection unhealthy: %w", err), http.StatusServiceUnavailable)
 		return
 	}

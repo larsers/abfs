@@ -33,6 +33,9 @@ import (
 
 var errNoRoute = errors.New("cacheman does not have this route")
 
+// ErrLogin is returned if the login that cacheman uses for the server has ended, is missing or can't be used.
+var ErrLogin = errors.New("cacheman can't log in to the server")
+
 type HttpClient struct {
 	http *http.Client
 }
@@ -146,6 +149,9 @@ func (c *HttpClient) getJSON(path string, result any) error {
 		body, _ := io.ReadAll(resp.Body)
 		var errString string
 		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
+			if resp.StatusCode == http.StatusUnauthorized {
+				return fmt.Errorf("%w: %s", ErrLogin, errString)
+			}
 			return fmt.Errorf("failed %s: %d %s %s", path, resp.StatusCode, resp.Status, errString)
 		}
 		return fmt.Errorf("failed %s: %d %s %s", path, resp.StatusCode, resp.Status, string(body))

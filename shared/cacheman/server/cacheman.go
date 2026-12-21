@@ -136,6 +136,11 @@ type ABFSClient interface {
 type NewARESFunc func(address string, authInfo instance.AuthInfo) (remote.ARESService, error)
 type CheckCredsFunc func(ctx context.Context) error
 
+type clientFailure struct {
+	config *instance.Config
+	err    error
+}
+
 type ARESClient interface {
 	remote.ARESService
 	// Support returns whether remote execution is available
@@ -248,6 +253,8 @@ type CacheMan struct {
 	// and shutdown teardown (Stop). Lock order: maintenanceLock -> index.evictCh.
 	maintenanceLock sync.Mutex
 	remoteSetupLock sync.Mutex
+	// clientFailure is set while the ABFS client can't be created with the current config.
+	clientFailure atomic.Pointer[clientFailure]
 
 	provider       metrics.Provider
 	memGauge       metrics.Gauge
@@ -363,6 +370,7 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 	// Initialize to local only clients and let setupRemote overwrite.
 	c.abfsClient = &localOnlyClient{}
 	c.aresClient = &emptyARES{}
+	c.setCheckCreds(c.checkLogin)
 
 	if err := c.applyLocalConfig(inst.Config, false); err != nil {
 		return nil, err
@@ -799,6 +807,36 @@ func (c *CacheMan) setupRemote(ctx context.Context, config *instance.Config, for
 	c.remoteSetupLock.Lock()
 	defer c.remoteSetupLock.Unlock()
 
+	return c.setupRemoteLocked(ctx, config, force)
+}
+
+// retryFailedClient sets up the remote again once the ABFS client can be created. A full setup replaces
+// dagsync and drops its uploads, so it does not run on every try.
+func (c *CacheMan) retryFailedClient(ctx context.Context) {
+	if c.clientFailure.Load() == nil {
+		return
+	}
+	c.remoteSetupLock.Lock()
+	defer c.remoteSetupLock.Unlock()
+
+	failure := c.clientFailure.Load()
+	if failure == nil {
+		return
+	}
+	abfsClient, err := newABFSClient(failure.config)
+	if err != nil {
+		c.clientFailure.Store(&clientFailure{config: failure.config, err: err})
+		return
+	}
+	if err := abfsClient.Close(); err != nil {
+		c.printer.Printf("Error closing abfs client: %v\n", err)
+	}
+	if err := c.setupRemoteLocked(ctx, failure.config, true); err != nil {
+		c.printer.Printf("Error during remote setup: %v\n", err)
+	}
+}
+
+func (c *CacheMan) setupRemoteLocked(ctx context.Context, config *instance.Config, force bool) error {
 	if !force && !c.isRemoteChanged(config) {
 		return nil
 	}
@@ -809,6 +847,9 @@ func (c *CacheMan) setupRemote(ctx context.Context, config *instance.Config, for
 
 	if err := c.setupABFSClient(config, force); err != nil {
 		c.printer.Printf("Warning: failed to setup ABFS client: %v\n", err)
+		c.clientFailure.Store(&clientFailure{config: config, err: err})
+	} else {
+		c.clientFailure.Store(nil)
 	}
 
 	if err := c.setupRemoteConfig(config, force); err != nil {
@@ -1075,11 +1116,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return nil
 	}
 
-	abfsClient, err := client.NewABFSClient(&client.ABFSClientOpts{
-		Servers:         abfsServers,
-		AuthInfo:        config.GetAuthInfo(),
-		SkipHealthCheck: true,
-	})
+	abfsClient, err := newABFSClient(config)
 	if err != nil {
 		return err
 	}
@@ -1087,6 +1124,14 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 	c.setABFSClient(abfsClient)
 
 	return nil
+}
+
+func newABFSClient(config *instance.Config) (*client.ABFSClient, error) {
+	return client.NewABFSClient(&client.ABFSClientOpts{
+		Servers:         config.EffectiveRemoteServers(),
+		AuthInfo:        config.GetAuthInfo(),
+		SkipHealthCheck: true,
+	})
 }
 
 func (c *CacheMan) setupRemoteConfig(config *instance.Config, force bool) error {
@@ -2002,9 +2047,11 @@ func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
 				default:
 				}
 			}
+			c.retryFailedClient(ctx)
 			_ = c.checkRemoteHealth(ctx)
 			timer.Reset(remoteHealthCheckPeriod)
 		case <-timer.C:
+			c.retryFailedClient(ctx)
 			_ = c.checkRemoteHealth(ctx)
 			timer.Reset(remoteHealthCheckPeriod)
 		}
@@ -2081,12 +2128,18 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 	if c.abfsClient == nil {
 		errs = multierr.Append(errs, errors.New("remote client not initialized"))
 	} else if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		errs = multierr.Append(errs, errors.New("remote client not initialized (running with local-only fallback)"))
+		err := errors.New("remote client not initialized (running with local-only fallback)")
+		if failure := c.clientFailure.Load(); failure != nil {
+			err = fmt.Errorf("remote client not initialized: %w", failure.err)
+		}
+		errs = multierr.Append(errs, err)
 	} else {
 		_, err := c.abfsClient.Version(checkCtx)
-		c.serverReachable.Store(err == nil)
+		wasReachable := c.serverReachable.Swap(err == nil)
 		if err != nil {
 			errs = multierr.Append(errs, err)
+		} else if sync := c.getSync(); sync != nil && !wasReachable {
+			sync.RetryFailed()
 		}
 	}
 
@@ -2131,7 +2184,8 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		if writeErr := os.WriteFile(credsErrTmpFile, []byte(credsMsg), 0644); writeErr == nil {
 			_ = os.Rename(credsErrTmpFile, credsErrFile)
 		}
-		return multierr.Append(errs, credsErr)
+		// remote.err has the other errors, which mostly follow from this one.
+		return credsErr
 	} else {
 		c.setHealthStatusCode(int32(syscall.ENOTCONN), errs.Error())
 		_ = os.Remove(credsErrFile)
@@ -2156,6 +2210,14 @@ func (c *CacheMan) setHealthStatusCode(code int32, msg string) {
 
 func (c *CacheMan) setCheckCreds(f CheckCredsFunc) {
 	c.checkCredsFn = f
+}
+
+// checkLogin is the credentials check for the login at the ABFS server.
+func (c *CacheMan) checkLogin(ctx context.Context) error {
+	if abfsClient, ok := c.remoteClient().(interface{ CheckLogin(context.Context) error }); ok {
+		return abfsClient.CheckLogin(ctx)
+	}
+	return nil
 }
 
 // checkCreds checks the validity of user credentials using the configured checker.

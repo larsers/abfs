@@ -16,7 +16,6 @@ package cacheman
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -58,18 +57,18 @@ func (c *remoteOkCmd) remoteOk(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		if err := c.Cacheman.RemoteOK(); err == nil {
+		err := c.Cacheman.RemoteOK()
+		if err == nil {
 			return nil
-		} else {
-			fmt.Fprintf(os.Stderr, "Remote check failed: %v, retrying...\n", err)
 		}
+		fmt.Fprintf(os.Stderr, "Remote check failed: %v, retrying...\n", err)
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case t := <-ticker.C:
 			if t.Compare(timeoutTime) == 1 {
-				return errors.New("timeout waiting for a successful remote check")
+				return fmt.Errorf("timeout waiting for a successful remote check: %w", err)
 			}
 		}
 	}
