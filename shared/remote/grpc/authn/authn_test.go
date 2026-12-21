@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -525,8 +526,8 @@ func TestBadKeyResponse(t *testing.T) {
 	}{
 		{"status", answerWith(http.StatusInternalServerError, string(good)), "HTTP status 500"},
 		{"not JSON", answerWith(http.StatusOK, "<html>"), "invalid response"},
-		{"no keys", answerWith(http.StatusOK, "{}"), "response has no keys"},
-		{"empty key list", answerWith(http.StatusOK, `{"keys":[]}`), "response has no keys"},
+		{"no keys", answerWith(http.StatusOK, "{}"), "response has no RS256 key"},
+		{"empty key list", answerWith(http.StatusOK, `{"keys":[]}`), "response has no RS256 key"},
 		{"oversized", answerWith(http.StatusOK, string(good)+strings.Repeat(" ", maxKeyBytes)), "larger than"},
 		{"broken key", answerWith(http.StatusOK, `{"keys":[{"kty":"RSA"}]}`), "invalid response"},
 		{"no answer", func(req *http.Request) (*http.Response, error) {
@@ -548,6 +549,39 @@ func TestBadKeyResponse(t *testing.T) {
 				provider.answer = nil
 				time.Sleep(fetchInterval)
 				requireAccepted(t, a, token)
+			})
+		})
+	}
+}
+
+// Google can add a key that go-jose does not support yet. The other keys must still work.
+func TestUnsupportedKeyIsSkipped(t *testing.T) {
+	good, err := io.ReadAll((&fakeProvider{keys: []signingKey{key1}}).serveKeys().Body)
+	require.NoError(t, err)
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ec, err := json.Marshal(jose.JSONWebKey{Key: other.Public(), KeyID: "ec", Algorithm: "ES256"})
+	require.NoError(t, err)
+	for _, tc := range []struct{ name, key string }{
+		{"unknown type", `{"kty":"PQC","kid":"new"}`},
+		{"unknown type and algorithm", `{"kty":"PQC","alg":"PQC-1","kid":"new"}`},
+		{"unknown algorithm of a known type", `{"kty":"EC","alg":"ES256K","crv":"secp256k1","kid":"new"}`},
+		{"unknown curve", `{"kty":"OKP","crv":"Ed448","x":"AA","kid":"new"}`},
+		{"another algorithm", string(ec)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureLog(t)
+				provider := &fakeProvider{answer: answerWith(http.StatusOK, strings.Replace(string(good), `"keys":[`, `"keys":[`+tc.key+",", 1))}
+				a := newAuthenticator([]string{testAudience}, provider)
+				requireAccepted(t, a, newToken(t, key1, nil))
+				require.Empty(t, logs.String())
+
+				// Without a key for the tokens of Google, the old ones stay in use.
+				provider.answer = answerWith(http.StatusOK, `{"keys":[`+tc.key+"]}")
+				time.Sleep(keySetLifetime)
+				requireAccepted(t, a, newToken(t, key1, nil))
+				require.Contains(t, logs.String(), "response has no RS256 key, still using the keys from")
 			})
 		})
 	}

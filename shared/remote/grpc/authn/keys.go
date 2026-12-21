@@ -17,12 +17,14 @@ package authn
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -188,15 +190,52 @@ func (t *keyTransport) fetch(req *http.Request) ([]byte, error) {
 	if len(body) > maxKeyBytes {
 		return nil, fmt.Errorf("response is larger than %d bytes", maxKeyBytes)
 	}
-	// The same type as in go-oidc, which refuses the whole response if it can't decode one key.
-	var keys jose.JSONWebKeySet
-	if err := json.Unmarshal(body, &keys); err != nil {
-		return nil, fmt.Errorf("invalid response: %w", err)
-	}
-	if len(keys.Keys) == 0 {
-		return nil, errors.New("response has no keys")
+	if err := checkKeys(body); err != nil {
+		return nil, err
 	}
 	return body, nil
+}
+
+// goOIDCAlgs are the algorithms of the keys that go-oidc decodes.
+var goOIDCAlgs = []string{
+	oidc.RS256, oidc.RS384, oidc.RS512, oidc.ES256, oidc.ES384, oidc.ES512, oidc.PS256, oidc.PS384, oidc.PS512, oidc.EdDSA,
+}
+
+// checkKeys returns an error if go-oidc can't decode the response, or finds no key in it for a Google
+// ID token. It decodes the keys as go-oidc does: a key with an algorithm or a type that go-jose does
+// not support is skipped, so that Google can add one, and any other key that is wrong is an error.
+func checkKeys(body []byte) error {
+	var response struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return fmt.Errorf("invalid response: %w", err)
+	}
+	usable := false
+	for _, raw := range response.Keys {
+		var header struct {
+			Alg string `json:"alg"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			return fmt.Errorf("invalid response: %w", err)
+		}
+		if header.Alg != "" && !slices.Contains(goOIDCAlgs, header.Alg) {
+			continue
+		}
+		var key jose.JSONWebKey
+		if err := json.Unmarshal(raw, &key); errors.Is(err, jose.ErrUnsupportedKeyType) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("invalid response: %w", err)
+		}
+		if _, ok := key.Key.(*rsa.PublicKey); ok && (header.Alg == "" || header.Alg == oidc.RS256) {
+			usable = true
+		}
+	}
+	if !usable {
+		return errors.New("response has no RS256 key")
+	}
+	return nil
 }
 
 // lastError returns the error of the last fetch, or nil if it succeeded.
