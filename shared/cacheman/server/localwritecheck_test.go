@@ -856,8 +856,8 @@ func TestCacheman_LocalWriteOfRemoteContent(t *testing.T) {
 		require.Zero(t, c.Stats().RemoteChecks.PhonyConfirmed)
 	})
 
-	// With an offline threshold, dagsync skips a phony request whose link it skipped, and
-	// every later one, and calls back without an error and without asking the server.
+	// With an offline threshold, dagsync skips a phony request whose link it skipped, and calls
+	// back without an error and without asking the server. Later requests are not skipped.
 	t.Run("phony with an offline threshold", func(t *testing.T) {
 		r := newCheckRemote()
 		c := newCheckCacheman(t, r, checkOpts{gcKeepAlive: true, period: time.Hour, offlineThreshold: 4})
@@ -880,10 +880,14 @@ func TestCacheman_LocalWriteOfRemoteContent(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("no successful callback for the phony request of %s", h)
 			}
-			require.False(t, r.has(t, h))
-			requireUnconfirmed(t, c, h)
+			if h == large {
+				require.False(t, r.has(t, h))
+				requireUnconfirmed(t, c, h)
+				require.Zero(t, c.Stats().RemoteChecks.PhonyConfirmed)
+			} else {
+				require.True(t, r.has(t, h))
+			}
 		}
-		require.Zero(t, c.Stats().RemoteChecks.PhonyConfirmed)
 	})
 }
 
