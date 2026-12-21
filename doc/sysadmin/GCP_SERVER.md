@@ -111,9 +111,30 @@ abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
 `abfs-server` takes the same flags. Both check them and the roles file before they connect to Google Cloud.
 
 * Every server reads its own copy of the roles file. Give all servers behind one address the same file. While you roll it out, a server that doesn't have it yet still accepts every user with a valid token.
+* On Kubernetes, the roles file can come from a [ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically). Mount it as a directory, because a mount with `subPath` never gets a change. After a change, it can take two minutes until the kubelet has written the new file, and one more until the server reads it. Wait for four minutes before anyone mounts again after you turn roles on or off, because a mount keeps the user name that it started with.
 * Roles cover the gRPC port only. The endpoints on `--http-port` answer everyone who reaches them, and `/debug` shows internals of the server process. Keep `--http-host` at `localhost`, or use another address only on a trusted network.
 * Roles do not cover direct access to Spanner, Bigtable and the bucket. IAM decides who has that, see [IAM roles](#iam-roles). `abfs server gcp init` and the `abfs server gcp gc` commands work there directly and need no role in the file.
+* After a build, cacheman uploads its logs and its failed steps with their inputs and outputs, up to 1 GiB. This also happens without roles. `abfs cacheman wait` waits for it, so it can take longer after a failed build.
 * With garbage collection, a mount or snapshot whose record the server refuses is not known to the collector, see [Known limitations](GCP_GC.md#known-limitations).
+
+### Turn it on for a running system
+
+A server without `--auth-enabled` ignores tokens, so set up the clients and git-pushers first:
+
+1. If the clients connect without TLS, move them to TLS first. Without it, anyone on the network path can read their tokens.
+2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server:
+
+   ```sh
+   abfs cacheman wait -t 600
+   abfs --auth-type gcpsa --auth-audience https://abfs.example.com config -w
+   abfs cacheman restart
+   abfs cacheman remote-ok
+   ```
+
+   Do the same on the git-pushers and restart them.
+3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server gets nothing from it.
+4. Run `abfs test-client who-am-i` on a few clients. It prints the email that the server sees.
+5. Add `--roles-file` with `audit: true`, and go on with the [trial of the roles](README.md#give-roles-to-users).
 
 ## Garbage collection
 

@@ -171,23 +171,24 @@ admin:
 * `domain:` is the domain of a Google Workspace or Cloud Identity organization, without its subdomains. It covers the accounts that the organization manages, which have the domain in the hosted domain (`hd`) claim of their token. It doesn't cover service accounts, or a personal Google account with an email address in the domain. List those with `user:`.
 * A user in several lists has all of these roles.
 
-The server reads a changed file within a minute. Replace the file with a rename, so that the server never reads a half-written one. The server doesn't start with a file that has a mistake. If a mistake gets into the file later, the server logs a warning and keeps using the previous roles.
+The server reads a changed file within a minute. A file from a Kubernetes ConfigMap [takes longer](GCP_SERVER.md#limit-who-can-use-the-server). Replace the file with a rename, so that the server never reads a half-written one. The server doesn't start with a file that has a mistake. If a mistake gets into the file later, the server logs a warning and keeps using the previous roles.
 
 Before you turn this on, note that:
 
 * Developers no longer share build results with each other. They use the results of `ci` builds, and their own stay in their local cache.
 * ARES workers, buildman, and everyone who runs actions on ARES need `ci`.
+* Nobody can write a ref with a slash at the start or the end of its name, or with two slashes in a row, not even an admin.
 * The in-memory server doesn't check the hash of an object, so use roles there only for tests.
 
 **Try it without refusing anything**
 
 1. Put `audit: true` into the file and start the server with `--roles-file`. The server then allows every call, and logs a warning about this at the start and once a day.
-2. Let everyone work as usual, and search the server log for `Would refuse`. The message names the user, the call and the missing role. For each user and missing role, the server logs the first call and then once a minute how many followed.
+2. Let everyone work as usual, and search the server log for `Would refuse`. The message names the user, the call and the missing role. For each user and missing role, the server logs the first call and then once a minute how many followed. The end of the message has the hosted domain of the token.
 
    Lines about workspaces and about mount and build records are normal in the trial, for everyone who mounts. With roles, these belong to the email of a user, but the clients use the OS user name until you remove `audit: true`. For example:
 
    ```
-   Would refuse without audit: true: permission denied on PutRefs of "refs/abfs/mount/user/kim/1766300000000000000" in project "abfs-meta": kim@example.com needs a ref below refs/abfs/mount/user/kim=example.com/, because other names belong to other users
+   Would refuse without audit: true: permission denied on PutRefs of "refs/abfs/mount/user/kim/1766300000000000000" in project "abfs-meta": kim@example.com needs a ref below refs/abfs/mount/user/kim=example.com/, because other names belong to other users (the hosted domain of the token is "example.com")
    ```
 
    The same goes for `needs the role admin to read the workspaces and snapshots of others`. Don't make these users `admin`, because an admin can change everything.
@@ -203,6 +204,8 @@ Before you turn this on, note that:
 
    Upgrade the clients whose version in the first column is older than the one that you installed. If the last column is not `user/` and the name in the third column, the mount used `--ref-prefix`. Change such a job to a prefix that doesn't start with `user/`, such as `ci/nightly`, and give its account the role `ci`.
 3. Add the missing accounts to the file. For example, for `Would refuse without audit: true: permission denied on PutObject: nightly@acme-ci.iam.gserviceaccount.com needs the role writer, ci or pusher`, add `user:nightly@acme-ci.iam.gserviceaccount.com` below `ci`.
+
+   To check a `domain:` entry, let someone from that domain mount who has no `user:` entry. If the log then has `needs the role reader, writer, ci, pusher or admin` for them, the entry does not match. Compare it with the hosted domain in that line. If the token has none, no `domain:` entry can match, so list the account with `user:`.
 4. When only calls are left that you want to refuse, [copy the workspaces](#move-workspaces-to-the-new-names) and remove `audit: true`.
 
 To add an account later, search the log for `Refused` in the same way. Refused calls don't appear in the request log.
@@ -231,7 +234,7 @@ Without roles, and with `audit: true`, a workspace belongs to the OS user name o
    ```
 
    `put-ref` skips a workspace with a space in its name and prints `expected a pair of hash and reference`. Its user can first make a copy with another name with `abfs ws clone`.
-4. Remove `audit: true`. After two minutes, `abfs ws list` shows the copies.
+4. Remove `audit: true`. After two minutes, or four with a ConfigMap, `abfs ws list` shows the copies.
 
 If everyone has the same OS user name, as on many cloud workstations, `abfs ws list` shows the workspaces of all users before the change. Each user then has to tell you which ones are theirs. Copy them one at a time, for example with `OLD=user/feature-a` and `NEW=kim=example.com/feature-a`.
 
@@ -243,7 +246,7 @@ Don't copy again after users have started to work with the new names, because th
 
 If you stop using roles, or put `audit: true` back, the clients use the OS user name again, and users see their workspaces as they were before the copy. The newer work is still there, under the email. To bring it back, make the same copy with `OLD` and `NEW` exchanged. The check then prints the workspaces from before the copy, which the newer ones replace.
 
-On a machine that mounts right after cacheman has started, such as a CI node, wait for `abfs cacheman remote-ok` first. A mount also works without the server, but if cacheman doesn't know the name of the user yet, the mount takes the OS user name and the server refuses its records.
+On a machine that mounts right after cacheman has started, such as a CI node, wait for `abfs cacheman remote-ok` first. A mount also works without the server, but if cacheman doesn't know the name of the user yet and the server doesn't answer within 2 seconds, the mount takes the OS user name and the server refuses its records. Cacheman then logs `The server refused the record`. Unmount and mount again.
 
 ### Configuration
 
@@ -480,7 +483,7 @@ Each client keeps its objects in a local cache directory managed by cacheman. Tw
 abfs --evict-threshold 500GB config -w
 ```
 
-**Local-only objects.** Objects that never reached the server are not evicted, since the client could not get them back. Most build outputs are uploaded together with the cache entry of their step, but some stay local: outputs of failed steps, of steps that run without tapping, and files hashed outside ninja steps. On a server with [roles](#give-roles-to-users), the build outputs of users who can't store build results stay local too. When no mount has been connected to the cache directory for 15 seconds, cacheman removes local-only files that were not written or kept alive in the last hour, except files that a cache entry from the last 8 hours refers to. It waits until pending uploads are done and the server is reachable, and pauses while a mount is connected. A ref or an object that the server refuses, such as a mount record under a name of someone else, stays pending until cacheman restarts, so nothing is removed until then. After cacheman starts it first waits 60 seconds, and it runs once each time the last mount goes away, or once an hour while nothing is mounted. Reading a file does not count as keeping it alive. Set `idle-local-gc: false` to turn this off. Clients in `remote-read-only` mode clean up from the mount every 15 minutes instead, and `local-only` clients are not cleaned up.
+**Local-only objects.** Objects that never reached the server are not evicted, since the client could not get them back. Most build outputs are uploaded together with the cache entry of their step, but some stay local: outputs of failed steps that are too big to upload with the build record, outputs of steps that run without tapping, and files hashed outside ninja steps. On a server with [roles](#give-roles-to-users), the build outputs of users who can't store build results stay local too. When no mount has been connected to the cache directory for 15 seconds, cacheman removes local-only files that were not written or kept alive in the last hour, except files that a cache entry from the last 8 hours refers to. It waits until pending uploads are done and the server is reachable, and pauses while a mount is connected. A ref or an object that the server refuses, such as a mount record under a name of someone else, stays pending until cacheman restarts, so nothing is removed until then. After cacheman starts it first waits 60 seconds, and it runs once each time the last mount goes away, or once an hour while nothing is mounted. Reading a file does not count as keeping it alive. Set `idle-local-gc: false` to turn this off. Clients in `remote-read-only` mode clean up from the mount every 15 minutes instead, and `local-only` clients are not cleaned up.
 
 Limits:
 
