@@ -81,6 +81,9 @@ type userKey struct{}
 type User struct {
 	Email   string
 	Subject string
+	// HostedDomain is the Google Workspace or Cloud Identity domain that manages the account. It is
+	// empty for other accounts, whatever the domain of their email.
+	HostedDomain string
 }
 
 // NewContextWithUser returns a new context with the given user.

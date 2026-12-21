@@ -242,7 +242,7 @@ func (a *authenticator) user(ctx context.Context, token string) (remote.User, er
 
 // check verifies the token and caches the result.
 func (a *authenticator) check(ctx context.Context, token string) checkResult {
-	idToken, email, err := a.verify(ctx, token)
+	idToken, user, err := a.verify(ctx, token)
 	var fetchErr *keyFetchError
 	if errors.As(err, &fetchErr) {
 		// The reason is in the server log.
@@ -251,7 +251,7 @@ func (a *authenticator) check(ctx context.Context, token string) checkResult {
 
 	res, ttl := checkResult{err: err}, invalidCacheTime
 	if err == nil {
-		res.user = remote.User{Email: email, Subject: idToken.Subject}
+		res.user = user
 		ttl = min(time.Until(idToken.Expiry), maxCacheTime)
 	}
 	// An entry with a TTL of zero or less would never expire.
@@ -261,37 +261,38 @@ func (a *authenticator) check(ctx context.Context, token string) checkResult {
 	return res
 }
 
-// verify returns a valid token and its email address. The error is a *keyFetchError if the
-// signature can't be checked now, otherwise a gRPC status.
-func (a *authenticator) verify(ctx context.Context, token string) (*oidc.IDToken, string, error) {
+// verify returns a valid token and its user. The error is a *keyFetchError if the signature can't be
+// checked now, otherwise a gRPC status.
+func (a *authenticator) verify(ctx context.Context, token string) (*oidc.IDToken, remote.User, error) {
 	keys := &callKeySet{keys: a.keys}
 	idToken, err := a.verifyClaims(ctx, token, keys, a.config)
 	if keys.fetchErr != nil {
 		// The token can't be accepted now, but it can still be invalid for another reason.
 		if _, err = a.verifyClaims(ctx, token, nil, a.unsignedConfig); err == nil {
-			return nil, "", keys.fetchErr
+			return nil, remote.User{}, keys.fetchErr
 		}
 	}
 	if err != nil {
-		return nil, "", status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
 	}
 
 	var claims map[string]any
 	if err := idToken.Claims(&claims); err != nil {
-		return nil, "", status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
 	}
 	email, _ := claims["email"].(string)
 	if email == "" {
-		return nil, "", status.Error(codes.Unauthenticated, "missing email claim in token")
+		return nil, remote.User{}, status.Error(codes.Unauthenticated, "missing email claim in token")
 	}
 	if verified, _ := claims["email_verified"].(bool); !verified {
-		return nil, "", status.Errorf(codes.Unauthenticated, "email %q is not verified", email)
+		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "email %q is not verified", email)
 	}
+	hostedDomain, _ := claims["hd"].(string)
 
 	if a.acceptAny {
 		a.logAudiences(idToken.Audience)
 	}
-	return idToken, email, nil
+	return idToken, remote.User{Email: email, Subject: idToken.Subject, HostedDomain: hostedDomain}, nil
 }
 
 func (a *authenticator) verifyClaims(ctx context.Context, token string, keys oidc.KeySet, config *oidc.Config) (*oidc.IDToken, error) {

@@ -222,6 +222,30 @@ func TestClaims(t *testing.T) {
 	}
 }
 
+func TestHostedDomain(t *testing.T) {
+	a := newAuthenticator([]string{testAudience}, &fakeProvider{keys: []signingKey{key1}})
+	for _, tc := range []struct {
+		name string
+		hd   any
+		want string
+	}{
+		{"none", nil, ""},
+		{"set", "example.com", "example.com"},
+		{"not a string", []string{"example.com"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := newToken(t, key1, claims{"hd": tc.hd})
+			// The second result is from the cache.
+			for range 2 {
+				ctx, err := a.authenticate(withToken(token))
+				require.NoError(t, err)
+				user, _ := remote.UserFromContext(ctx)
+				require.Equal(t, tc.want, user.HostedDomain)
+			}
+		})
+	}
+}
+
 func TestMalformedTokens(t *testing.T) {
 	encode := base64.RawURLEncoding.EncodeToString
 	provider := &fakeProvider{keys: []signingKey{key1}}
