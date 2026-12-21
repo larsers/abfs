@@ -17,6 +17,8 @@ package authn
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
@@ -25,6 +27,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,14 +55,15 @@ const (
 	maxKeyAge = 6 * time.Hour
 )
 
-// keyFetchError means that the signing keys of the identity provider are not available.
+// keyFetchError means that the signing keys of an identity provider are not available.
 type keyFetchError struct {
-	err error
+	what string
+	err  error
 }
 
 // Error implements error.
 func (e *keyFetchError) Error() string {
-	return fmt.Sprintf("failed to fetch the signing keys of the identity provider: %v", e.err)
+	return fmt.Sprintf("failed to fetch the %s: %v", e.what, e.err)
 }
 
 // Unwrap returns the reason of the failure.
@@ -67,22 +71,47 @@ func (e *keyFetchError) Unwrap() error {
 	return e.err
 }
 
-// keySet holds the current signing keys. oidc.RemoteKeySet uses a key until it meets one that it
-// does not know, so it is replaced regularly to forget the keys that were withdrawn.
+// providerMetadata says how to check the signatures of an identity provider.
+type providerMetadata struct {
+	keysURL string
+	algs    []string
+}
+
+// fixedMetadata is for a provider whose metadata is known without a request.
+func fixedMetadata(keysURL string, algs ...string) func(context.Context) (providerMetadata, error) {
+	return func(context.Context) (providerMetadata, error) {
+		return providerMetadata{keysURL: keysURL, algs: algs}, nil
+	}
+}
+
+// keySet holds the current signing keys of one identity provider. oidc.RemoteKeySet uses a key until it
+// meets one that it does not know, so it is replaced regularly to forget the keys that were withdrawn.
 type keySet struct {
+	// metadata returns a *keyFetchError if it can't get the metadata now.
+	metadata  func(context.Context) (providerMetadata, error)
 	transport *keyTransport
 
 	mu      sync.Mutex
 	remote  *oidc.RemoteKeySet
+	url     string
 	created time.Time
 }
 
-func (k *keySet) current() *oidc.RemoteKeySet {
+func newKeySet(issuer string, metadata func(context.Context) (providerMetadata, error), base http.RoundTripper, algs ...string) *keySet {
+	return &keySet{metadata: metadata, transport: &keyTransport{
+		base:  base,
+		what:  "signing keys of " + issuer,
+		check: func(body []byte) error { return checkKeys(body, algs...) },
+	}}
+}
+
+func (k *keySet) current(url string) *oidc.RemoteKeySet {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.remote == nil || time.Since(k.created) >= keySetLifetime {
+	if k.remote == nil || k.url != url || time.Since(k.created) >= keySetLifetime {
 		ctx := oidc.ClientContext(context.Background(), &http.Client{Transport: k.transport})
-		k.remote = oidc.NewRemoteKeySet(ctx, googleKeysURL)
+		k.remote = oidc.NewRemoteKeySet(ctx, url)
+		k.url = url
 		k.created = time.Now()
 	}
 	return k.remote
@@ -92,6 +121,7 @@ func (k *keySet) current() *oidc.RemoteKeySet {
 // the error of the key set, so the caller finds it here.
 type callKeySet struct {
 	keys *keySet
+	url  string
 	// fetchErr is set if the signature could not be verified, and the reason may be that the
 	// keys are missing or old.
 	fetchErr *keyFetchError
@@ -101,7 +131,7 @@ var _ oidc.KeySet = (*callKeySet)(nil)
 
 // VerifySignature implements oidc.KeySet.
 func (c *callKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
-	payload, err := c.keys.current().VerifySignature(ctx, jwt)
+	payload, err := c.keys.current(c.url).VerifySignature(ctx, jwt)
 	if err == nil {
 		return payload, nil
 	}
@@ -109,15 +139,19 @@ func (c *callKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, e
 	// RemoteKeySet wraps the errors of getting the keys, such as a key that it can't decode. The
 	// error for a wrong signature has nothing to unwrap.
 	if c.fetchErr == nil && errors.Unwrap(err) != nil {
-		c.fetchErr = &keyFetchError{err}
+		c.fetchErr = &keyFetchError{c.keys.transport.what, err}
 	}
 	return nil, err
 }
 
-// keyTransport fetches the signing keys for oidc.RemoteKeySet. It limits the fetches, and answers
-// with the last good response if one fails.
+// keyTransport fetches the signing keys for oidc.RemoteKeySet, or the document that says where they are.
+// It limits the fetches, and answers with the last good response if one fails.
 type keyTransport struct {
 	base http.RoundTripper
+	// what is the name of the response in the log.
+	what string
+	// check returns an error if the response can't be used.
+	check func(body []byte) error
 
 	// mu is held during a fetch, so that there is only one at a time.
 	mu        sync.Mutex
@@ -129,11 +163,25 @@ type keyTransport struct {
 
 // RoundTrip implements http.RoundTripper.
 func (t *keyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := t.get(req)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}, nil
+}
+
+func (t *keyTransport) get(req *http.Request) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	interval := fetchInterval
-	if !t.hasRecentKeys() {
+	if !t.hasRecentKeys() && !isConfigError(t.err) {
 		interval = retryInterval
 	}
 	if t.attempted.IsZero() || time.Since(t.attempted) >= interval {
@@ -143,19 +191,13 @@ func (t *keyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.err != nil && !t.hasRecentKeys() {
 		return nil, t.err
 	}
-	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Header:        http.Header{"Content-Type": {"application/json"}},
-		Body:          io.NopCloser(bytes.NewReader(t.body)),
-		ContentLength: int64(len(t.body)),
-		Request:       req,
-	}, nil
+	return t.body, nil
 }
 
 func (t *keyTransport) refresh(req *http.Request) {
 	body, err := t.fetch(req)
 	if err != nil {
-		t.err = &keyFetchError{err}
+		t.err = &keyFetchError{t.what, err}
 		if t.hasRecentKeys() {
 			log.Printf("WARNING: %v, still using the keys from %s", t.err, t.fetched.Format(time.RFC3339))
 		} else {
@@ -190,7 +232,7 @@ func (t *keyTransport) fetch(req *http.Request) ([]byte, error) {
 	if len(body) > maxKeyBytes {
 		return nil, fmt.Errorf("response is larger than %d bytes", maxKeyBytes)
 	}
-	if err := checkKeys(body); err != nil {
+	if err := t.check(body); err != nil {
 		return nil, err
 	}
 	return body, nil
@@ -201,10 +243,10 @@ var goOIDCAlgs = []string{
 	oidc.RS256, oidc.RS384, oidc.RS512, oidc.ES256, oidc.ES384, oidc.ES512, oidc.PS256, oidc.PS384, oidc.PS512, oidc.EdDSA,
 }
 
-// checkKeys returns an error if go-oidc can't decode the response, or finds no key in it for a Google
-// ID token. It decodes the keys as go-oidc does: a key with an algorithm or a type that go-jose does
-// not support is skipped, so that Google can add one, and any other key that is wrong is an error.
-func checkKeys(body []byte) error {
+// checkKeys returns an error if go-oidc can't decode the response, or finds no key in it for one of the
+// algorithms. It decodes the keys as go-oidc does: a key with an algorithm or a type that go-jose does
+// not support is skipped, so that a provider can add one, and any other key that is wrong is an error.
+func checkKeys(body []byte, algs ...string) error {
 	var response struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
@@ -228,14 +270,26 @@ func checkKeys(body []byte) error {
 		} else if err != nil {
 			return fmt.Errorf("invalid response: %w", err)
 		}
-		if _, ok := key.Key.(*rsa.PublicKey); ok && (header.Alg == "" || header.Alg == oidc.RS256) {
-			usable = true
-		}
+		usable = usable || slices.ContainsFunc(algs, func(alg string) bool {
+			return (header.Alg == "" || header.Alg == alg) && isKeyFor(alg, key.Key)
+		})
 	}
 	if !usable {
-		return errors.New("response has no RS256 key")
+		return fmt.Errorf("response has no %s key", strings.Join(algs, " or "))
 	}
 	return nil
+}
+
+func isKeyFor(alg string, key any) bool {
+	switch key.(type) {
+	case *rsa.PublicKey:
+		return strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS")
+	case *ecdsa.PublicKey:
+		return strings.HasPrefix(alg, "ES")
+	case ed25519.PublicKey:
+		return alg == oidc.EdDSA
+	}
+	return false
 }
 
 // lastError returns the error of the last fetch, or nil if it succeeded.

@@ -51,7 +51,7 @@ import (
 
 const testAudience = "https://abfs.example"
 
-var testUser = remote.User{Email: "user@example.com", Subject: "1234"}
+var testUser = remote.User{Email: "user@example.com", Subject: "1234", Issuer: googleIssuer}
 
 type signingKey struct {
 	id   string
@@ -184,7 +184,7 @@ func TestClaims(t *testing.T) {
 		{name: "any audience", audiences: []string{"*"}, changes: func(int64) claims { return claims{"aud": other} }},
 		{name: "asterisk in the token", changes: func(int64) claims { return claims{"aud": "*"} }, wantErr: "audience"},
 		{name: "issuer without scheme", changes: func(int64) claims { return claims{"iss": "accounts.google.com"} }},
-		{name: "other issuer", changes: func(int64) claims { return claims{"iss": other} }, wantErr: "different provider"},
+		{name: "other issuer", changes: func(int64) claims { return claims{"iss": other} }, wantErr: "does not accept the issuer"},
 		{name: "expired within the skew", changes: func(now int64) claims { return claims{"exp": now - 60} }},
 		{name: "expired", changes: func(now int64) claims { return claims{"exp": now - 61} }, wantErr: "expired"},
 		{name: "no expiry", changes: func(int64) claims { return claims{"exp": nil} }, wantErr: "expired"},
@@ -433,7 +433,7 @@ func TestOutageBeforeFirstKeys(t *testing.T) {
 		require.Nil(t, a.cache.Get(cacheKey(token)))
 
 		// These are invalid whatever their signature is.
-		requireRefused(t, a, newToken(t, key1, claims{"iss": "https://other.example"}), codes.Unauthenticated, "different provider")
+		requireRefused(t, a, newToken(t, key1, claims{"iss": "https://other.example"}), codes.Unauthenticated, "does not accept the issuer")
 		requireRefused(t, a, newToken(t, key1, claims{"exp": time.Now().Add(-time.Hour).Unix()}), codes.Unauthenticated, "expired")
 		requireRefused(t, a, newToken(t, key1, claims{"aud": "other"}), codes.Unauthenticated, "audience")
 		requireRefused(t, a, "garbage", codes.Unauthenticated, "invalid token")

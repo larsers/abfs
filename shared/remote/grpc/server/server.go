@@ -60,6 +60,9 @@ type GRPCServerOpts struct {
 	// AuthAudiences are the audiences of the ID tokens to accept, needed with AuthEnabled. "*"
 	// accepts a token made for any service.
 	AuthAudiences []string
+	// AuthAgentTrustDomain and AuthLoginServices accept more tokens, see authn.Options.
+	AuthAgentTrustDomain string
+	AuthLoginServices    []authn.LoginService
 	// Roles limits what callers can do. It needs AuthEnabled. Without it they can do everything.
 	Roles *authz.RolesFile
 
@@ -92,7 +95,11 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 
 	needAuth := o.AuthEnabled
 	if needAuth {
-		unaryAuth, streamAuth, err := authn.Interceptors(o.AuthAudiences)
+		unaryAuth, streamAuth, err := authn.Interceptors(authn.Options{
+			Audiences:        o.AuthAudiences,
+			AgentTrustDomain: o.AuthAgentTrustDomain,
+			LoginServices:    o.AuthLoginServices,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to enable authentication: %w", err)
 		}

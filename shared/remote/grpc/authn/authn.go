@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package authn checks the Google ID tokens that clients send to an ABFS gRPC server.
+// Package authn checks the ID tokens that clients send to an ABFS gRPC server.
 package authn
 
 import (
@@ -21,11 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/jellydator/ttlcache/v3"
@@ -33,8 +35,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	"github.com/google/abfs/shared/loglimit"
 	"github.com/google/abfs/shared/remote"
 )
 
@@ -45,13 +49,13 @@ const (
 	// anyAudience accepts a token whatever service it was made for.
 	anyAudience = "*"
 
-	// clockSkew is the difference to allow between the clocks of Google and the server.
+	// clockSkew is the difference to allow between the clocks of an identity provider and the server.
 	clockSkew = time.Minute
 
-	// checkTimeout leaves time for a key fetch that runs into its own timeout.
-	checkTimeout = fetchTimeout + 5*time.Second
+	// checkTimeout leaves time for two fetches that run into their own timeout.
+	checkTimeout = 2*fetchTimeout + 5*time.Second
 
-	// maxTokenSize is several times the size of a Google ID token. gRPC accepts headers of 16 MiB,
+	// maxTokenSize is several times the size of a usual ID token. gRPC accepts headers of 16 MiB,
 	// and the error for an invalid token, which is cached, can contain parts of it.
 	maxTokenSize    = 16 << 10
 	maxCachedTokens = 10000
@@ -62,6 +66,9 @@ const (
 
 	// maxLoggedAudiences bounds the memory and the log, because clients can choose the audience.
 	maxLoggedAudiences = 100
+	// maxLoggedRefusals and maxLoggedReason do the same for refused logins.
+	maxLoggedRefusals = 100
+	maxLoggedReason   = 500
 )
 
 // CheckAudiences returns an error if a server can't be started with this list of audiences.
@@ -80,26 +87,47 @@ func CheckAudiences(audiences []string) error {
 	return nil
 }
 
-// Interceptors returns server interceptors that refuse calls without a valid Google ID token for
-// one of the audiences, and put its user in the context. The audience "*" accepts every audience.
-// Health checks need no token.
-func Interceptors(audiences []string) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor, error) {
-	if err := CheckAudiences(audiences); err != nil {
+// Options say which tokens a server accepts. Google accounts are always among them.
+type Options struct {
+	// Audiences are the audiences to accept in the tokens of Google accounts and agents. "*" accepts
+	// every audience.
+	Audiences []string
+	// AgentTrustDomain is the trust domain of the Google Cloud agents to accept. Empty accepts none.
+	AgentTrustDomain string
+	LoginServices    []LoginService
+}
+
+// Interceptors returns server interceptors that refuse calls without a valid ID token, and put its user
+// in the context. Health checks need no token.
+func Interceptors(o Options) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor, error) {
+	if err := CheckAudiences(o.Audiences); err != nil {
 		return nil, nil, err
 	}
-	a := newAuthenticator(audiences, http.DefaultTransport)
+	a := newAuthenticator(o.Audiences, http.DefaultTransport)
+	if o.AgentTrustDomain != "" {
+		if err := a.addAgents(o.AgentTrustDomain, http.DefaultTransport); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, service := range o.LoginServices {
+		a.addLoginService(service, http.DefaultTransport)
+		// If users have tokens of another issuer, the log of refused logins has the other value.
+		log.Printf("Accepting users of the login service %s with an email in %s", service.Issuer, strings.Join(service.Domains, ", "))
+	}
 	return a.unaryInterceptor, a.streamInterceptor, nil
 }
 
 type authenticator struct {
-	audiences      []string
-	acceptAny      bool
-	keys           *keySet
-	config         *oidc.Config
-	unsignedConfig *oidc.Config
+	audiences []string
+	acceptAny bool
+	// issuers has who can sign tokens, by their iss claim.
+	issuers map[string]*issuer
+	// companyDomains are the email domains of company login services.
+	companyDomains map[string]bool
 
-	cache   *ttlcache.Cache[string, checkResult]
-	flights singleflight.Group
+	cache    *ttlcache.Cache[string, checkResult]
+	flights  singleflight.Group
+	refusals *loglimit.Log
 
 	mu              sync.Mutex
 	loggedAudiences map[string]bool
@@ -112,21 +140,12 @@ type checkResult struct {
 }
 
 func newAuthenticator(audiences []string, transport http.RoundTripper) *authenticator {
-	config := oidc.Config{
-		SupportedSigningAlgs: []string{oidc.RS256},
-		// go-oidc can only check for a single audience.
-		SkipClientIDCheck: true,
-		Now:               func() time.Time { return time.Now().Add(-clockSkew) },
-	}
-	unsignedConfig := config
-	unsignedConfig.InsecureSkipSignatureCheck = true
-
 	a := &authenticator{
 		audiences:      slices.Clone(audiences),
 		acceptAny:      slices.Contains(audiences, anyAudience),
-		keys:           &keySet{transport: &keyTransport{base: transport}},
-		config:         &config,
-		unsignedConfig: &unsignedConfig,
+		issuers:        make(map[string]*issuer),
+		companyDomains: make(map[string]bool),
+		refusals:       loglimit.New(maxLoggedRefusals, "refused for other reasons or from other addresses"),
 		// Get ignores expired entries, and the capacity and maxTokenSize limit the memory, so there
 		// is no need for the goroutine that removes them.
 		cache: ttlcache.New(
@@ -135,6 +154,15 @@ func newAuthenticator(audiences []string, transport http.RoundTripper) *authenti
 		),
 		loggedAudiences: make(map[string]bool),
 	}
+	google := &issuer{
+		url:       googleIssuer,
+		audiences: a.audiences,
+		acceptAny: a.acceptAny,
+		keys:      newKeySet(googleIssuer, fixedMetadata(googleKeysURL, oidc.RS256), transport, oidc.RS256),
+		user:      a.googleUser,
+	}
+	a.issuers[googleIssuer] = google
+	a.issuers[strings.TrimPrefix(googleIssuer, "https://")] = google
 	if a.acceptAny {
 		log.Printf("WARNING: accepting tokens that were made for any other service. List the audiences of your clients instead, each accepted one is logged once")
 	}
@@ -185,10 +213,13 @@ func (s *contextServerStream) Context() context.Context {
 // authenticate returns ctx with the user of the token in its metadata.
 func (a *authenticator) authenticate(ctx context.Context) (context.Context, error) {
 	token, err := bearerToken(ctx)
-	if err != nil {
-		return nil, err
+	var user remote.User
+	if err == nil {
+		user, err = a.user(ctx, token)
 	}
-	user, err := a.user(ctx, token)
+	if status.Code(err) == codes.Unauthenticated {
+		a.logRefusal(ctx, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +279,10 @@ func (a *authenticator) user(ctx context.Context, token string) (remote.User, er
 func (a *authenticator) check(ctx context.Context, token string) checkResult {
 	idToken, user, err := a.verify(ctx, token)
 	var fetchErr *keyFetchError
-	if errors.As(err, &fetchErr) {
+	if errors.As(err, &fetchErr) && isConfigError(fetchErr) {
+		// Clients retry during an outage, and that would not help here.
+		err = status.Error(codes.Unauthenticated, "the server can't use the login service that issued the token, its administrator finds the reason in the server log")
+	} else if fetchErr != nil {
 		// The reason is in the server log.
 		return checkResult{err: status.Error(codes.Unavailable, "identity provider unavailable: the server can't fetch the keys to check the token")}
 	}
@@ -268,13 +302,14 @@ func (a *authenticator) check(ctx context.Context, token string) checkResult {
 // verify returns a valid token and its user. The error is a *keyFetchError if the signature can't be
 // checked now, otherwise a gRPC status.
 func (a *authenticator) verify(ctx context.Context, token string) (*oidc.IDToken, remote.User, error) {
-	keys := &callKeySet{keys: a.keys}
-	idToken, err := a.verifyClaims(ctx, token, keys, a.config)
-	if keys.fetchErr != nil {
-		// The token can't be accepted now, but it can still be invalid for another reason.
-		if _, err = a.verifyClaims(ctx, token, nil, a.unsignedConfig); err == nil {
-			return nil, remote.User{}, keys.fetchErr
-		}
+	i, err := a.issuerOf(token)
+	if err != nil {
+		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+	}
+	idToken, err := i.verify(ctx, token)
+	var fetchErr *keyFetchError
+	if errors.As(err, &fetchErr) {
+		return nil, remote.User{}, fetchErr
 	}
 	if err != nil {
 		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
@@ -284,38 +319,40 @@ func (a *authenticator) verify(ctx context.Context, token string) (*oidc.IDToken
 	if err := idToken.Claims(&claims); err != nil {
 		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
 	}
-	email, _ := claims["email"].(string)
-	if email == "" {
-		return nil, remote.User{}, status.Error(codes.Unauthenticated, "missing email claim in token")
+	user, err := i.user(idToken, claims)
+	if err != nil {
+		return nil, remote.User{}, status.Error(codes.Unauthenticated, err.Error())
 	}
-	if verified, _ := claims["email_verified"].(bool); !verified {
-		return nil, remote.User{}, status.Errorf(codes.Unauthenticated, "email %q is not verified", email)
-	}
-	hostedDomain, _ := claims["hd"].(string)
+	user.Subject = idToken.Subject
+	user.Issuer = i.url
 
-	if a.acceptAny {
+	if i.acceptAny {
 		a.logAudiences(idToken.Audience)
 	}
-	return idToken, remote.User{Email: email, Subject: idToken.Subject, HostedDomain: hostedDomain}, nil
+	return idToken, user, nil
 }
 
-func (a *authenticator) verifyClaims(ctx context.Context, token string, keys oidc.KeySet, config *oidc.Config) (*oidc.IDToken, error) {
-	idToken, err := oidc.NewVerifier(googleIssuer, keys, config).Verify(ctx, token)
-	if err != nil {
-		return nil, err
+// logRefusal logs why a login was refused. The reason has parts of the token that anyone can make up,
+// but never a signature.
+func (a *authenticator) logRefusal(ctx context.Context, err error) {
+	from := "an unknown address"
+	if p, ok := peer.FromContext(ctx); ok {
+		from = p.Addr.String()
+		if host, _, err := net.SplitHostPort(from); err == nil {
+			from = host
+		}
 	}
-	if idToken.IssuedAt.IsZero() {
-		return nil, errors.New("missing iat claim")
+	reason := status.Convert(err).Message()
+	if len(reason) > maxLoggedReason {
+		reason = reason[:maxLoggedReason] + "..."
 	}
-	if ahead := time.Until(idToken.IssuedAt); ahead > clockSkew {
-		return nil, fmt.Errorf("token was issued %s in the future, check the server clock", ahead.Round(time.Second))
-	}
-	if !a.acceptAny && !slices.ContainsFunc(idToken.Audience, func(audience string) bool {
-		return slices.Contains(a.audiences, audience)
-	}) {
-		return nil, fmt.Errorf("the server does not accept the audience %q", idToken.Audience)
-	}
-	return idToken, nil
+	reason = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, reason)
+	a.refusals.Add(fmt.Sprintf("refused from %s: %s", from, reason), fmt.Sprintf("Refused a login from %s: %s", from, reason))
 }
 
 func (a *authenticator) logAudiences(audiences []string) {
