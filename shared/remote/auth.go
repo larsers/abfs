@@ -560,8 +560,8 @@ func (a *ACLEvaluator) getOrLoadSnapshot(ctx context.Context, server, project st
 		return val, nil
 	}
 
-	// Find 'acl' ref latest treehash through CAS.
-	hp := &hashpath.HashPath{Ref: ACLRef}
+	// Find 'acl' ref latest treehash through CAS. A branch with this name is not the ACL.
+	hp := &hashpath.HashPath{Ref: ACLRef, ExactRef: true}
 	bdr, err := a.resolver.ResolveBase(ctx, a.store, hp, server, project)
 	if err != nil {
 		if entities.IsNotExist(err) {

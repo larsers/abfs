@@ -321,3 +321,37 @@ func TestLoadAndSetACLs_ReadError(t *testing.T) {
 	require.NoError(err)
 	require.Equal(before, after, "the grant for main was overwritten")
 }
+
+func TestACLServer_BranchNamedACL(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	kim, err := remote.NewEntity("user:kim@example.com")
+	require.NoError(err)
+	content, err := json.Marshal([]serverProjectACLs{{
+		Server:  "git.example",
+		Project: "platform/other",
+		ACLs:    []aclEntry{{Path: "refs/heads/main", ACL: remote.ACL{Writers: []remote.Entity{kim}}}},
+	}})
+	require.NoError(err)
+	aclFile := filepath.Join(t.TempDir(), "acls.json")
+	require.NoError(os.WriteFile(aclFile, content, 0600))
+	backend := inmemory.New()
+	require.NoError(servers.LoadAndSetACLs(ctx, backend, aclFile))
+	hashes, err := backend.GetRefs(ctx, "git.example", "platform/other", []string{remote.ACLRef})
+	require.NoError(err)
+
+	for ref, allowed := range map[string]bool{"refs/heads/acl": false, "refs/tags/acl": false, "refs/remotes/acl": false, remote.ACLRef: true} {
+		project := "platform/" + ref
+		require.NoError(backend.PutRefs(ctx, "git.example", project, []entities.RefHash{{Ref: ref, Hash: hashes[0]}}))
+		store := remote.NewRemoteStore(remote.NewCompressingCloser(remote.NopCloser{RemoteProvider: backend}))
+		s := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
+		err := s.PutRefs(remote.NewContextWithUser(ctx, remote.User{Email: "kim@example.com"}), "git.example", project,
+			[]entities.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}})
+		if allowed {
+			require.NoError(err, ref)
+			continue
+		}
+		var denied *remote.ErrPermissionDenied
+		require.ErrorAs(err, &denied, ref)
+	}
+}

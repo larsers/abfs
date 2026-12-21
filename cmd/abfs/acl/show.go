@@ -103,8 +103,9 @@ func (c *showCmd) showEvaluation(ctx context.Context) {
 
 func (c *showCmd) fetchAndPrint(ctx context.Context, casStore entities.CASStore, project, path string) {
 	hp := &hashpath.HashPath{
-		Ref:  remote.ACLRef,
-		Path: path,
+		Ref:      remote.ACLRef,
+		Path:     path,
+		ExactRef: true,
 	}
 
 	res, err := hashpath.Resolve(ctx, casStore, hp, c.server, project)
