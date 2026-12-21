@@ -33,6 +33,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/user"
 )
 
 type putRefsCall struct {
@@ -228,4 +229,37 @@ func TestSnapshotCmd_ExecWritesRef(t *testing.T) {
 		require.ErrorContains(t, c.exec(context.Background()), "injected")
 		require.Empty(t, refs.calls)
 	})
+}
+
+// The snapshot ref is below the name that the server allows. A server that is away must not fail the
+// command, which then writes the ref as it does for a server without roles.
+func TestSnapshotCmd_RefUser(t *testing.T) {
+	currUser, err := user.CurrentUser()
+	require.NoError(t, err)
+	h := objects.HashBlobBytes([]byte("snapshot"))
+	for _, tt := range []struct {
+		name, answer string
+		status       int
+		want         string
+	}{
+		{name: "roles", answer: "kim=example.com", status: http.StatusOK, want: "kim=example.com"},
+		{name: "no roles", status: http.StatusOK, want: currUser.Username},
+		{name: "server away", status: http.StatusInternalServerError, want: currUser.Username},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := instance.DefaultConfig(t.TempDir())
+			config.GCKeepAlive = true
+			refs := &fakeRefPutter{}
+			c := &snapshotCmd{
+				wsCmd: &wsCmd{
+					ConfigProvider:   &cmd.ConfigProvider{Config: config},
+					CachemanProvider: &cmd.CachemanProvider{Cacheman: newRefUserCacheman(t, tt.status, tt.answer)},
+				},
+				refs: refs,
+			}
+			c.putRef(h)
+			require.Len(t, refs.calls, 1)
+			require.Equal(t, []entities.RefHash{{Ref: "refs/abfs/snapshot/user/" + tt.want + "/" + h.String(), Hash: h}}, refs.calls[0].refs)
+		})
+	}
 }

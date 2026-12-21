@@ -63,7 +63,7 @@ func (c *CacheMan) refUser(ctx context.Context, offlineOK bool) (string, error) 
 	case current:
 		return last.name, nil
 	case last != nil && last.name != "" && slices.Equal(last.servers, servers):
-		c.printer.Printf("no answer about the name of this user, so the records of a new mount go to the OS user and the server refuses them: %v\n", err)
+		c.printer.Printf("no answer about the name of this user, so the records of a new mount and the ref of a snapshot go to the OS user, and the server refuses them: %v\n", err)
 	}
 	return "", nil
 }

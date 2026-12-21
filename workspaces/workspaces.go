@@ -60,9 +60,10 @@ func userName(localOnly bool, ask func() (string, error)) (string, error) {
 	return currUser.Username, nil
 }
 
-// RecordUserName returns the name for the records of a new mount. A mount has to work while the
-// server is away, so it takes the OS user if there is no answer. That can't harm the records of
-// others: each mount has a ref of its own, and a server with roles refuses it.
+// RecordUserName returns the name for the records of a new mount and for the ref of a snapshot. Both
+// have to work while the server is away, so it takes the OS user if there is no answer. That can't
+// harm the refs of others: each mount and snapshot has a ref of its own, and a server with roles
+// refuses it.
 func RecordUserName(localOnly bool, cacheman *client.Client) (string, error) {
 	return userName(localOnly, func() (string, error) {
 		// Without cacheman there is no answer either.

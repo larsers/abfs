@@ -64,8 +64,8 @@ func (c *snapshotCmd) putRef(h entities.Hash) {
 	putSnapshotRef(c.Config, c.refs, c.recordUserName, h)
 }
 
-// recordUserName is like the name of a mount record, because a snapshot has to work while the server
-// is away too. Cacheman then keeps the write of the ref until the server is back.
+// recordUserName doesn't use the User method of the workspaces, which can wait long for a server that
+// is away. Cacheman keeps the write of the ref until the server is back.
 func (c *snapshotCmd) recordUserName() (string, error) {
 	return workspaces.RecordUserName(c.Config.LocalOnly, c.Cacheman)
 }
