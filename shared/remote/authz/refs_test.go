@@ -20,16 +20,21 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/remote"
 )
+
+const testAgentID = "spiffe://agents.global.org-123.system.id.goog/resources/aiplatform/projects/9/locations/us-central1/reasoningEngines/Fixer"
 
 func TestNeedsToPutRef(t *testing.T) {
 	const (
 		meta    = entities.ABFSMetaProject
 		ownName = "a ref below refs/abfs/ws/user/kim=example.com/, because other names belong to other users"
 	)
-	kim := Caller{Email: "kim@example.com", Roles: Writer}
-	ci := Caller{Email: "build@acme-ci.iam.gserviceaccount.com", Roles: CI}
-	pusher := Caller{Email: "push@example.com", Roles: Pusher}
+	kim := Caller{User: remote.User{Email: "kim@example.com"}, Roles: Writer}
+	ci := Caller{User: remote.User{Email: "build@acme-ci.iam.gserviceaccount.com"}, Roles: CI}
+	agent := Caller{User: remote.User{SPIFFEID: testAgentID}, Roles: Writer}
+	agentName := agent.PersonalName()
+	pusher := Caller{User: remote.User{Email: "push@example.com"}, Roles: Pusher}
 	for _, tc := range []struct {
 		name         string
 		caller       Caller
@@ -41,7 +46,7 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "remove own workspace", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", remove: true},
 		{name: "own snapshot", caller: kim, project: meta, ref: "refs/abfs/snapshot/user/kim=example.com/x"},
 		{name: "service account", caller: ci, project: meta, ref: "refs/abfs/ws/user/build=acme-ci.iam.gserviceaccount.com/x"},
-		{name: "letter case of the email", caller: Caller{Email: "Kim@Example.com", Roles: Writer}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x"},
+		{name: "letter case of the email", caller: Caller{User: remote.User{Email: "Kim@Example.com"}, Roles: Writer}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x"},
 		{name: "letter case of the ref", caller: kim, project: meta, ref: "refs/abfs/ws/user/Kim=example.com/x", want: ownName},
 		{name: "same name in another domain", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.org/x", want: ownName},
 		{name: "name without the domain", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim/x", want: ownName},
@@ -51,10 +56,19 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "workspace of another user as CI", caller: ci, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", want: "a ref below refs/abfs/ws/user/build=acme-ci.iam.gserviceaccount.com/, because other names belong to other users"},
 		{name: "parent part", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.com/../sam=example.com/x", want: needsAdmin},
 		{name: "own name in another project", caller: kim, project: "platform/build", ref: "refs/abfs/ws/user/kim=example.com/x", want: needsAdmin},
-		{name: "email without a name", caller: Caller{Email: "kim/x@example.com", Roles: Writer}, project: meta, ref: "refs/abfs/ws/user/kim/x=example.com/x", want: needsAdmin},
+		{name: "email without a name", caller: Caller{User: remote.User{Email: "kim/x@example.com"}, Roles: Writer}, project: meta, ref: "refs/abfs/ws/user/kim/x=example.com/x", want: needsAdmin},
 		{name: "no email", caller: Caller{Roles: Writer}, project: meta, ref: "refs/abfs/ws/user//x/y", want: needsPlain},
-		{name: "reader", caller: Caller{Email: "kim@example.com", Roles: Reader}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", want: "the role writer or ci"},
-		{name: "old name of a user who is not listed yet", caller: Caller{Email: "kim@example.com"}, project: meta, ref: "refs/abfs/ws/user/kim/x", want: "the role writer or ci"},
+		{name: "reader", caller: Caller{User: remote.User{Email: "kim@example.com"}, Roles: Reader}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", want: "the role writer or ci"},
+		{name: "old name of a user who is not listed yet", caller: Caller{User: remote.User{Email: "kim@example.com"}}, project: meta, ref: "refs/abfs/ws/user/kim/x", want: "the role writer or ci"},
+
+		{name: "workspace of an agent", caller: agent, project: meta, ref: "refs/abfs/ws/user/" + agentName + "/x", want: needsTemporary},
+		{name: "remove a workspace as an agent", caller: agent, project: meta, ref: "refs/abfs/ws/user/" + agentName + "/x", remove: true, want: needsTemporary},
+		{name: "workspace of a user as an agent", caller: agent, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", want: needsTemporary},
+		{name: "workspace as an agent without a role", caller: Caller{User: agent.User}, project: meta, ref: "refs/abfs/ws/user/" + agentName + "/x", want: "the role writer or ci"},
+		{name: "snapshot of an agent", caller: agent, project: meta, ref: "refs/abfs/snapshot/user/" + agentName + "/x"},
+		{name: "record of an agent", caller: agent, project: meta, ref: "refs/abfs/build/user/" + agentName + "/1"},
+		{name: "record of an agent as CI", caller: Caller{User: agent.User, Roles: CI}, project: meta, ref: "refs/abfs/build/user/" + agentName + "/1"},
+		{name: "record of another agent", caller: agent, project: meta, ref: "refs/abfs/build/user/agent.0123456789abcdef/1", want: "a ref below refs/abfs/build/user/" + agentName + "/, because other names belong to other users"},
 
 		{name: "own record", caller: kim, project: meta, ref: "refs/abfs/build/user/kim=example.com/1"},
 		{name: "remove own record", caller: kim, project: meta, ref: "refs/abfs/build/user/kim=example.com/1", remove: true, want: needsAdmin},
@@ -80,8 +94,8 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "empty project", caller: pusher, project: "", ref: "refs/heads/main", want: needsAdmin},
 		{name: "empty ref", caller: pusher, project: "platform/build", ref: "", want: needsAdmin},
 
-		{name: "admin", caller: Caller{Email: "sam@example.com", Roles: Admin}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", remove: true},
-		{name: "slash at the start as admin", caller: Caller{Email: "sam@example.com", Roles: Admin}, project: meta, ref: "/config", want: needsPlain},
+		{name: "admin", caller: Caller{User: remote.User{Email: "sam@example.com"}, Roles: Admin}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", remove: true},
+		{name: "slash at the start as admin", caller: Caller{User: remote.User{Email: "sam@example.com"}, Roles: Admin}, project: meta, ref: "/config", want: needsPlain},
 		{name: "slash at the start", caller: kim, project: meta, ref: "/refs/abfs/build/user/kim=example.com/1", want: needsPlain},
 		{name: "slash at the end", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x/", want: needsPlain},
 		{name: "two slashes", caller: ci, project: meta, ref: "refs/abfs/mount//ci/1", want: needsPlain},
@@ -95,7 +109,7 @@ func TestNeedsToPutRef(t *testing.T) {
 
 func TestNeedsToReadRef(t *testing.T) {
 	const meta = entities.ABFSMetaProject
-	kim := Caller{Email: "kim@example.com", Roles: Reader}
+	kim := Caller{User: remote.User{Email: "kim@example.com"}, Roles: Reader}
 	for _, tc := range []struct {
 		project, ref string
 		want         bool
@@ -118,7 +132,7 @@ func TestNeedsToReadRef(t *testing.T) {
 		{"platform/build", "acl", true},
 	} {
 		require.Equal(t, tc.want, kim.NeedsToReadRef(tc.project, tc.ref) == "", "%q in %q", tc.ref, tc.project)
-		admin := Caller{Email: "admin@example.com", Roles: Admin}
+		admin := Caller{User: remote.User{Email: "admin@example.com"}, Roles: Admin}
 		require.Empty(t, admin.NeedsToReadRef(tc.project, tc.ref))
 	}
 }
@@ -141,7 +155,7 @@ func TestWriteImpliesRead(t *testing.T) {
 	}
 	writable := 0
 	for roles := range AnyRole + 1 {
-		caller := Caller{Email: "kim@example.com", Roles: roles}
+		caller := Caller{User: remote.User{Email: "kim@example.com"}, Roles: roles}
 		for _, r := range refs {
 			for _, remove := range []bool{false, true} {
 				if caller.NeedsToPutRef(r.project, r.ref, remove) == "" {

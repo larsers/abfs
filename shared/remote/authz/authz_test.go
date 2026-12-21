@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/google/abfs/shared/remote"
 )
 
 func TestPersonalName(t *testing.T) {
@@ -37,4 +39,12 @@ func TestPersonalName(t *testing.T) {
 	} {
 		require.Equal(t, want, PersonalName(email), "%q", email)
 	}
+}
+
+func TestPersonalName_Agent(t *testing.T) {
+	// The first 16 digits that sha256sum prints for the ID. A change would orphan the refs of agents.
+	agent := Caller{User: remote.User{SPIFFEID: testAgentID}}
+	require.Equal(t, "agent.39cb90b985234d08", agent.PersonalName())
+	require.Empty(t, Caller{}.PersonalName())
+	require.Equal(t, "kim=example.com", Caller{User: remote.User{Email: "Kim@example.com"}}.PersonalName())
 }

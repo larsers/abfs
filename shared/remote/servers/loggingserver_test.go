@@ -34,4 +34,9 @@ func TestLoggingServer_FullEmail(t *testing.T) {
 	_, err := s.Version(ctx)
 	require.NoError(t, err)
 	require.Contains(t, logs.String(), "(kim@example.com)")
+
+	const id = "spiffe://agents.global.org-123.system.id.goog/resources/x"
+	_, err = s.Version(remote.NewContextWithUser(context.Background(), remote.User{SPIFFEID: id}))
+	require.NoError(t, err)
+	require.Contains(t, logs.String(), "("+id+")")
 }

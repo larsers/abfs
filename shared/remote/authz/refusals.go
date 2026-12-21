@@ -16,65 +16,31 @@ package authz
 
 import (
 	"fmt"
-	"log"
-	"sync"
-	"time"
+
+	"github.com/google/abfs/shared/loglimit"
 )
 
-const (
-	refusalLogInterval = time.Minute
-	// maxRefusalKeys bounds the memory, because anyone with a Google account can be refused.
-	maxRefusalKeys = 1000
-)
+// maxRefusalKeys bounds the memory, because anyone with a Google account can be refused.
+const maxRefusalKeys = 1000
 
-// refusalLog logs the first refused call of a user, and then once a minute how many followed. One
-// build can send 100,000 cache entries that its user may not write.
-type refusalLog struct {
-	mu sync.Mutex
-	// counts has the calls since the last message. An entry is removed after a minute without calls.
-	counts map[refusalKey]int
+// newRefusalLog returns the log for refused calls. One build can send 100,000 cache entries that its
+// user may not write.
+func newRefusalLog() *loglimit.Log {
+	return loglimit.New(maxRefusalKeys, "for which another user needs a role")
 }
 
-type refusalKey struct {
-	email, needs string
-}
-
-// otherRefusals counts the calls for which there is no room in the map.
-var otherRefusals = refusalKey{"another user", "a role"}
-
-func (l *refusalLog) add(caller Caller, needs string, err error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	key := refusalKey{caller.Email, needs}
-	if _, ok := l.counts[key]; !ok && len(l.counts) >= maxRefusalKeys {
-		key = otherRefusals
+func (c Caller) logRefusal(needs string, err error) {
+	message := "Refused: "
+	if c.Audit {
+		message = "Would refuse without audit: true: "
 	}
-	if _, ok := l.counts[key]; ok {
-		l.counts[key]++
-		return
+	message += err.Error()
+	switch {
+	case c.SPIFFEID != "":
+	case c.HostedDomain != "":
+		message += fmt.Sprintf(" (the hosted domain of the token is %q)", c.HostedDomain)
+	default:
+		message += " (the token has no hosted domain)"
 	}
-	l.counts[key] = 0
-	domain := "the token has no hosted domain"
-	if caller.HostedDomain != "" {
-		domain = fmt.Sprintf("the hosted domain of the token is %q", caller.HostedDomain)
-	}
-	if caller.Audit {
-		log.Printf("Would refuse without audit: true: %v (%s)", err, domain)
-	} else {
-		log.Printf("Refused: %v (%s)", err, domain)
-	}
-	time.AfterFunc(refusalLogInterval, func() { l.logCount(key) })
-}
-
-func (l *refusalLog) logCount(key refusalKey) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	count := l.counts[key]
-	if count == 0 {
-		delete(l.counts, key)
-		return
-	}
-	l.counts[key] = 0
-	log.Printf("%d more calls in the last minute for which %s needs %s", count, key.email, key.needs)
-	time.AfterFunc(refusalLogInterval, func() { l.logCount(key) })
+	c.refusals.Add(fmt.Sprintf("for which %s needs %s", c.Name(), needs), message)
 }

@@ -29,6 +29,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/google/abfs/shared/loglimit"
 	"github.com/google/abfs/shared/reload"
 	"github.com/google/abfs/shared/remote"
 )
@@ -44,12 +45,12 @@ var (
 	emailAddress = regexp.MustCompile(`^[!-?A-~]+@` + domainPattern + `$`)
 )
 
-// RolesFile gives roles to users. It reads a changed file again at most once a minute.
+// RolesFile gives roles to users and agents. It reads a changed file again at most once a minute.
 type RolesFile struct {
 	path  string
 	table *reload.Reloader[*roleTable]
 
-	refusals *refusalLog
+	refusals *loglimit.Log
 
 	mu         sync.Mutex
 	auditLogAt time.Time
@@ -60,6 +61,28 @@ type roleTable struct {
 	audit   bool
 	users   map[string]Roles
 	domains map[string]Roles
+	// agents has SPIFFE IDs. One that ends with a slash is for every ID that starts with it.
+	agents map[string]Roles
+}
+
+func (t *roleTable) roles(user remote.User) Roles {
+	if id := user.SPIFFEID; id != "" {
+		roles := t.agents[id]
+		for i := range len(id) {
+			if id[i] == '/' {
+				roles |= t.agents[id[:i+1]]
+			}
+		}
+		return roles
+	}
+	if user.Email == "" {
+		return 0
+	}
+	roles := t.users[lowerASCII(user.Email)]
+	if user.HostedDomain != "" {
+		roles |= t.domains[lowerASCII(user.HostedDomain)]
+	}
+	return roles
 }
 
 // OpenRolesFile reads the file. The error names the line that is wrong.
@@ -79,20 +102,16 @@ func OpenRolesFile(path string) (*RolesFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &RolesFile{path: path, table: table, refusals: &refusalLog{counts: make(map[refusalKey]int)}}
+	f := &RolesFile{path: path, table: table, refusals: newRefusalLog()}
 	f.logAudit(table.Get().audit)
 	return f, nil
 }
 
-// Caller returns what the file says now about a user.
+// Caller returns what the file says now about a user or agent.
 func (f *RolesFile) Caller(user remote.User) Caller {
 	table := f.table.Get()
 	f.logAudit(table.audit)
-	roles := table.users[lowerASCII(user.Email)]
-	if user.HostedDomain != "" {
-		roles |= table.domains[lowerASCII(user.HostedDomain)]
-	}
-	return Caller{Email: user.Email, HostedDomain: user.HostedDomain, Roles: roles, Audit: table.audit, refusals: f.refusals}
+	return Caller{User: user, Roles: table.roles(user), Audit: table.audit, refusals: f.refusals}
 }
 
 func (f *RolesFile) logAudit(audit bool) {
@@ -131,26 +150,33 @@ func parseRoles(content []byte) (*roleTable, error) {
 		return nil, errors.New("there is something after the end of the first YAML document")
 	}
 
-	t := &roleTable{audit: file.Audit, users: make(map[string]Roles), domains: make(map[string]Roles)}
+	t := &roleTable{audit: file.Audit, users: make(map[string]Roles), domains: make(map[string]Roles), agents: make(map[string]Roles)}
 	for _, list := range []struct {
 		role    Roles
 		entries []yaml.Node
 	}{{Reader, file.Reader}, {Writer, file.Writer}, {CI, file.CI}, {Pusher, file.Pusher}, {Admin, file.Admin}} {
 		for _, entry := range list.entries {
 			kind, name, _ := strings.Cut(entry.Value, ":")
-			name = lowerASCII(name)
+			lower := lowerASCII(name)
+			below, isPattern := strings.CutSuffix(name, "/*")
 			switch {
-			case kind == "user" && emailAddress.MatchString(name):
-				t.users[name] |= list.role
-			case kind == "domain" && domainName.MatchString(name):
-				t.domains[name] |= list.role
+			case kind == "user" && emailAddress.MatchString(lower):
+				t.users[lower] |= list.role
+			case kind == "domain" && domainName.MatchString(lower):
+				t.domains[lower] |= list.role
+			case kind == "agent" && isPattern && remote.IsSPIFFEID(below+"/x"):
+				t.agents[below+"/"] |= list.role
+			case kind == "agent" && remote.IsSPIFFEID(name):
+				t.agents[name] |= list.role
+			case kind == "agent":
+				return nil, fmt.Errorf("line %d: invalid entry %q, write agent:spiffe://<trust domain>/<path>, with /* at the end for all agents below the path", entry.Line, entry.Value)
 			default:
-				return nil, fmt.Errorf("line %d: invalid entry %q, write user:<email> or domain:<domain> without spaces", entry.Line, entry.Value)
+				return nil, fmt.Errorf("line %d: invalid entry %q, write user:<email>, domain:<domain> or agent:<SPIFFE ID> without spaces", entry.Line, entry.Value)
 			}
 		}
 	}
-	if len(t.users)+len(t.domains) == 0 {
-		return nil, errors.New("no user or domain has a role")
+	if len(t.users)+len(t.domains)+len(t.agents) == 0 {
+		return nil, errors.New("no user, domain or agent has a role")
 	}
 	return t, nil
 }

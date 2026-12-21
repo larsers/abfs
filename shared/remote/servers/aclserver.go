@@ -61,9 +61,13 @@ func (s *ACLServer) isMatchingUserRef(server, project, ref, email string) bool {
 	return false
 }
 
-func (s *ACLServer) hasAccess(ctx context.Context, server, project, ref, email string, accessType remote.AccessType) (bool, error) {
+func (s *ACLServer) hasAccess(ctx context.Context, server, project, ref string, user remote.User, accessType remote.AccessType) (bool, error) {
 	if s.evaluator == nil {
 		return true, nil
+	}
+	// ACL entries are for emails. An agent has none, and is not a member of group:ALL either.
+	if user.Email == "" {
+		return false, nil
 	}
 
 	ref = withoutEmptyParts(ref)
@@ -72,11 +76,11 @@ func (s *ACLServer) hasAccess(ctx context.Context, server, project, ref, email s
 		if caller.OwnsRef(project, ref) {
 			return true, nil
 		}
-	} else if s.isMatchingUserRef(server, project, ref, email) {
+	} else if s.isMatchingUserRef(server, project, ref, user.Email) {
 		return true, nil
 	}
 
-	ent, err := remote.NewEntity(remote.UserPrefix + email)
+	ent, err := remote.NewEntity(remote.UserPrefix + user.Email)
 	if err != nil {
 		return false, err
 	}
@@ -113,12 +117,12 @@ func (s *ACLServer) GetRefs(ctx context.Context, server string, project string, 
 
 	filteredRefs := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		hasAccess, err := s.hasAccess(ctx, server, project, ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, project, ref, user, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
 		if !hasAccess {
-			log.Printf("Denied read access to (%v, %v, %v) for %v", server, project, ref, user.Email)
+			log.Printf("Denied read access to (%v, %v, %v) for %v", server, project, ref, user.Name())
 			// Insert empty ref to play nice with API contract.
 			filteredRefs = append(filteredRefs, "")
 		} else {
@@ -142,12 +146,12 @@ func (s *ACLServer) SearchRefs(ctx context.Context, server string, project strin
 
 	filteredRefs := make([]entities.ProjectRefHash, 0, len(result))
 	for _, rh := range result {
-		hasAccess, err := s.hasAccess(ctx, server, rh.Project, rh.Ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, rh.Project, rh.Ref, user, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
 		if !hasAccess {
-			log.Printf("Denied read access to (%v, %v, %v) for %v", server, rh.Project, rh.Ref, user.Email)
+			log.Printf("Denied read access to (%v, %v, %v) for %v", server, rh.Project, rh.Ref, user.Name())
 			continue
 		}
 
@@ -164,7 +168,7 @@ func (s *ACLServer) PutRefs(ctx context.Context, server string, project string, 
 	}
 
 	for _, rh := range refs {
-		hasAccess, err := s.hasAccess(ctx, server, project, rh.Ref, user.Email, remote.AuthWrite)
+		hasAccess, err := s.hasAccess(ctx, server, project, rh.Ref, user, remote.AuthWrite)
 		if err != nil {
 			return err
 		}
@@ -196,7 +200,7 @@ func (s *ACLServer) XchgRef(ctx context.Context, server string, project string, 
 		return err
 	}
 
-	hasAccess, err := s.hasAccess(ctx, server, project, ref, user.Email, remote.AuthWrite)
+	hasAccess, err := s.hasAccess(ctx, server, project, ref, user, remote.AuthWrite)
 	if err != nil {
 		return err
 	}
@@ -222,7 +226,7 @@ func (s *ACLServer) XchgRefs(ctx context.Context, server string, project string,
 	}
 
 	for _, rx := range refs {
-		hasAccess, err := s.hasAccess(ctx, server, project, rx.Ref, user.Email, remote.AuthWrite)
+		hasAccess, err := s.hasAccess(ctx, server, project, rx.Ref, user, remote.AuthWrite)
 		if err != nil {
 			return err
 		}
@@ -255,6 +259,9 @@ func (s *ACLServer) AddMapResult(ctx context.Context, from remote.Hash, to remot
 	user, err := s.requireUser(ctx)
 	if err != nil {
 		return err
+	}
+	if user.Email == "" {
+		return &remote.ErrPermissionDenied{Action: "writing map result"}
 	}
 	ent, err := remote.NewEntity(remote.UserPrefix + user.Email)
 	if err != nil {

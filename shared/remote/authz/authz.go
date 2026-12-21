@@ -17,10 +17,13 @@ package authz
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
 
+	"github.com/google/abfs/shared/loglimit"
 	"github.com/google/abfs/shared/remote"
 )
 
@@ -39,14 +42,20 @@ const (
 
 var roleNames = []string{"reader", "writer", "ci", "pusher", "admin"}
 
-// String returns for example "writer, ci or pusher".
-func (r Roles) String() string {
+// Names returns for example "writer", "ci".
+func (r Roles) Names() []string {
 	var names []string
 	for i, name := range roleNames {
 		if r&(1<<i) != 0 {
 			names = append(names, name)
 		}
 	}
+	return names
+}
+
+// String returns for example "writer, ci or pusher".
+func (r Roles) String() string {
+	names := r.Names()
 	if len(names) < 2 {
 		return strings.Join(names, "")
 	}
@@ -56,14 +65,12 @@ func (r Roles) String() string {
 
 // Caller is who made a call, and what the roles file said about them at that time.
 type Caller struct {
-	Email string
-	// HostedDomain is what the token has for a "domain:" entry of the roles file. It can be empty.
-	HostedDomain string
-	Roles        Roles
+	remote.User
+	Roles Roles
 	// Audit is true if a call that the caller may not make is only logged.
 	Audit bool
 
-	refusals *refusalLog
+	refusals *loglimit.Log
 }
 
 type callerKey struct{}
@@ -95,8 +102,8 @@ func (c Caller) Require(call string, roles Roles) error {
 // Refuse logs that the caller may not make a call without what it needs, and returns the error for
 // the caller. It returns nil if the roles file asks only for the log.
 func (c Caller) Refuse(call, needs string) error {
-	err := &remote.ErrPermissionDenied{Action: fmt.Sprintf("%s: %s needs %s", call, c.Email, needs)}
-	c.refusals.add(c, needs, err)
+	err := &remote.ErrPermissionDenied{Action: fmt.Sprintf("%s: %s needs %s", call, c.Name(), needs)}
+	c.logRefusal(needs, err)
 	if c.Audit {
 		return nil
 	}
@@ -114,6 +121,16 @@ func PersonalName(email string) string {
 		return ""
 	}
 	return strings.Replace(email, "@", "=", 1)
+}
+
+// PersonalName returns the name under which refs/abfs/*/user/ holds the refs of the caller. The name of
+// an agent is a hash, because a SPIFFE ID has slashes. It can't be the name of a user, which has a "=".
+func (c Caller) PersonalName() string {
+	if c.SPIFFEID != "" {
+		sum := sha256.Sum256([]byte(c.SPIFFEID))
+		return "agent." + hex.EncodeToString(sum[:8])
+	}
+	return PersonalName(c.Email)
 }
 
 // lowerASCII leaves other letters alone, because strings.ToLower turns the Kelvin sign into a "k".

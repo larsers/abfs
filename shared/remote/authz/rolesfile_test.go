@@ -109,12 +109,56 @@ admin:
 	}
 }
 
+func TestCallerRoles_Agents(t *testing.T) {
+	const (
+		domain = "spiffe://agents.global.org-123.system.id.goog"
+		team   = domain + "/resources/container/projects/9/locations/europe-west4/clusters/abfs/ns/Team"
+	)
+	f, err := OpenRolesFile(writeRoles(t, `
+reader:
+  - agent:`+domain+`/resources/*
+writer:
+  - agent:`+team+`/*
+  - domain:example.com
+ci:
+  - agent:`+team+`/sa/builder
+admin:
+  - user:kim@example.com
+`))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		user remote.User
+		want Roles
+	}{
+		{"exact and below", remote.User{SPIFFEID: team + "/sa/builder"}, Reader | Writer | CI},
+		{"below", remote.User{SPIFFEID: team + "/sa/other"}, Reader | Writer},
+		{"below an exact entry", remote.User{SPIFFEID: team + "/sa/builder/x"}, Reader | Writer},
+		{"longer name", remote.User{SPIFFEID: team + "2/sa/builder"}, Reader},
+		{"the path itself", remote.User{SPIFFEID: team}, Reader},
+		{"letter case of an exact entry", remote.User{SPIFFEID: team + "/sa/Builder"}, Reader | Writer},
+		{"letter case of a path", remote.User{SPIFFEID: strings.Replace(team, "Team", "team", 1) + "/sa/builder"}, Reader},
+		{"other trust domain", remote.User{SPIFFEID: strings.Replace(team, "123", "1234", 1) + "/sa/builder"}, 0},
+		{"with the email and domain of a user", remote.User{SPIFFEID: domain + "/x", Email: "kim@example.com", HostedDomain: "example.com"}, 0},
+		{"ID as an email", remote.User{Email: team + "/sa/builder"}, 0},
+		{"nothing", remote.User{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, f.Caller(tc.user).Roles)
+		})
+	}
+
+	f, err = OpenRolesFile(writeRoles(t, "reader:\n  - agent:"+domain+"/*\n"))
+	require.NoError(t, err)
+	require.Equal(t, Reader, f.Caller(remote.User{SPIFFEID: team}).Roles)
+}
+
 func TestOpenRolesFile_Errors(t *testing.T) {
 	for _, tc := range []struct{ name, content, wantErr string }{
-		{"empty", "", "no user or domain has a role"},
-		{"only comments", "# reader:\n", "no user or domain has a role"},
-		{"only audit", "audit: true\n", "no user or domain has a role"},
-		{"empty lists", "reader: []\nadmin:\n", "no user or domain has a role"},
+		{"empty", "", "no user, domain or agent has a role"},
+		{"only comments", "# reader:\n", "no user, domain or agent has a role"},
+		{"only audit", "audit: true\n", "no user, domain or agent has a role"},
+		{"empty lists", "reader: []\nadmin:\n", "no user, domain or agent has a role"},
 		{"not YAML", "admin:\n\t- user:kim@example.com\n", "yaml: line"},
 		{"unknown key", "admin:\n  - user:kim@example.com\nwriters:\n  - domain:example.com\n", "line 3: field writers not found"},
 		{"key twice", "admin:\n  - user:kim@example.com\nadmin:\n  - user:sam@example.com\n", "line 3"},
@@ -131,6 +175,17 @@ func TestOpenRolesFile_Errors(t *testing.T) {
 		{"domain is an email", "writer:\n  - domain:kim@example.com\n", "line 2: invalid entry"},
 		{"domain with a pattern", "writer:\n  - domain:*.example.com\n", "line 2: invalid entry"},
 		{"domain without a dot", "writer:\n  - domain:com\n", "line 2: invalid entry"},
+		{"agent without a path", "reader:\n  - agent:spiffe://a.example\n", "line 2: invalid entry"},
+		{"agent without the scheme", "reader:\n  - agent:a.example/x\n", "write agent:spiffe://<trust domain>/<path>"},
+		{"agent with a slash at the end", "reader:\n  - agent:spiffe://a.example/x/\n", "line 2: invalid entry"},
+		{"agent with two slashes", "reader:\n  - agent:spiffe://a.example/x//y\n", "line 2: invalid entry"},
+		{"agent with a parent part", "reader:\n  - agent:spiffe://a.example/x/../y\n", "line 2: invalid entry"},
+		{"agent pattern after a letter", "reader:\n  - agent:spiffe://a.example/x*\n", "line 2: invalid entry"},
+		{"agent pattern in the middle", "reader:\n  - agent:spiffe://a.example/*/x\n", "line 2: invalid entry"},
+		{"two agent patterns", "reader:\n  - agent:spiffe://a.example/*/*\n", "line 2: invalid entry"},
+		{"agent pattern without a trust domain", "reader:\n  - agent:spiffe://*\n", "line 2: invalid entry"},
+		{"agent pattern for everything", "reader:\n  - agent:*\n", "line 2: invalid entry"},
+		{"capital letters in the trust domain", "reader:\n  - agent:spiffe://A.example/x\n", "line 2: invalid entry"},
 		{"letters outside ASCII", "admin:\n  - user:k\u00edm@example.com\n", "line 2: invalid entry"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

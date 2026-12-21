@@ -129,7 +129,7 @@ func TestServeWithAuth(t *testing.T) {
 func TestServeRolesFileErrors(t *testing.T) {
 	for _, tc := range []struct{ name, content, wantErr string }{
 		{"missing", "", "no such file"},
-		{"empty", "# nothing yet\n", "no user or domain has a role"},
+		{"empty", "# nothing yet\n", "no user, domain or agent has a role"},
 		{"unknown key", "admin:\n  - user:kim@example.com\nwriters:\n  - domain:example.com\n", "line 3: field writers not found"},
 		{"wrong entry", "admin:\n  - kim@example.com\n", `line 2: invalid entry "kim@example.com"`},
 	} {

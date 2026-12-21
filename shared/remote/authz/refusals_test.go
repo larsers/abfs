@@ -40,6 +40,9 @@ func TestRequire(t *testing.T) {
 	require.ErrorAs(err, &denied)
 	require.EqualError(err, "permission denied on PutObject: build@example.com needs the role writer or pusher")
 	require.Contains(logs.String(), "Refused: "+err.Error()+" (the token has no hosted domain)")
+	err = f.Caller(remote.User{SPIFFEID: testAgentID}).Require("Headers", AnyRole)
+	require.ErrorContains(err, testAgentID+" needs the role reader")
+	require.Contains(logs.String(), "Refused: "+err.Error()+"\n")
 
 	f, err = OpenRolesFile(writeRoles(t, "audit: true\n"+roles))
 	require.NoError(err)
@@ -47,12 +50,6 @@ func TestRequire(t *testing.T) {
 	require.NoError(f.Caller(remote.User{Email: "kim@example.com", HostedDomain: "example.com"}).Require("Headers", AnyRole))
 	require.Contains(logs.String(), "Would refuse without audit: true: permission denied on Headers: "+
 		"kim@example.com needs the role reader, writer, ci, pusher or admin (the hosted domain of the token is \"example.com\")")
-}
-
-func (l *refusalLog) size() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.counts)
 }
 
 func TestRefusalLog(t *testing.T) {
@@ -71,12 +68,11 @@ func TestRefusalLog(t *testing.T) {
 		require.Error(kim.Require("Mark", Admin))
 		require.Equal(2, first(), "another missing role")
 
-		time.Sleep(refusalLogInterval)
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.Contains(logs.String(), "999 more calls in the last minute for which kim@example.com needs the role ci or pusher")
-		time.Sleep(refusalLogInterval)
+		time.Sleep(time.Minute)
 		synctest.Wait()
-		require.Zero(f.refusals.size())
 		require.Error(kim.Require("AddMapResult", CI|Pusher))
 		require.Equal(3, first())
 	})
@@ -91,8 +87,8 @@ func TestRefusalLog_ManyUsers(t *testing.T) {
 		for i := range 2 * maxRefusalKeys {
 			require.Error(f.Caller(remote.User{Email: fmt.Sprintf("user%d@example.com", i)}).Require("Headers", AnyRole))
 		}
-		require.Equal(maxRefusalKeys+1, f.refusals.size())
-		time.Sleep(refusalLogInterval)
+		require.Equal(maxRefusalKeys+1, strings.Count(logs.String(), "Refused: "))
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.Contains(logs.String(), fmt.Sprintf("%d more calls in the last minute for which another user needs a role", maxRefusalKeys-1))
 	})

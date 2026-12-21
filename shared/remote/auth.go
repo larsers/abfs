@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,13 +79,38 @@ func (a AccessType) String() string {
 
 type userKey struct{}
 
-// User represents an authenticated user.
+// User represents an authenticated user or agent.
 type User struct {
-	Email   string
-	Subject string
-	// HostedDomain is the Google Workspace or Cloud Identity domain that manages the account. It is
-	// empty for other accounts, whatever the domain of their email.
+	// Email is empty for an agent.
+	Email string
+	// SPIFFEID is the identity of an agent, and empty for everyone else.
+	SPIFFEID string
+	Subject  string
+	// Issuer is the identity provider that signed the token.
+	Issuer string
+	// HostedDomain is the Google Workspace or Cloud Identity domain that manages the account, or the
+	// domain of the email for a user of a company login service. It is empty for other accounts,
+	// whatever the domain of their email.
 	HostedDomain string
+}
+
+// Name returns what logs and errors call the user.
+func (u User) Name() string {
+	if u.SPIFFEID != "" {
+		return u.SPIFFEID
+	}
+	return u.Email
+}
+
+// maxSPIFFEIDSize is the limit of the SPIFFE standard.
+const maxSPIFFEIDSize = 2048
+
+var spiffeID = regexp.MustCompile(`^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$`)
+
+// IsSPIFFEID reports whether id has the form that the SPIFFE standard gives an identity with a path.
+func IsSPIFFEID(id string) bool {
+	parts := strings.Split(id, "/")
+	return len(id) <= maxSPIFFEIDSize && spiffeID.MatchString(id) && !slices.Contains(parts, ".") && !slices.Contains(parts, "..")
 }
 
 // NewContextWithUser returns a new context with the given user.

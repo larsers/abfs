@@ -29,6 +29,8 @@ const (
 
 	needsAdmin = "the role admin"
 	needsPlain = "a ref name without a slash at the start or the end and without two slashes in a row"
+	// An agent that is deployed again can have another ID, and named workspaces never expire.
+	needsTemporary = "a temporary workspace (abfs mount --tmp-ws), because agents can't save named ones"
 )
 
 var (
@@ -53,7 +55,7 @@ func isABFSRef(parts []string) bool {
 
 // owns reports whether the ref is below refs/abfs/<kind>/user/<name of the caller>.
 func (c Caller) owns(parts []string) bool {
-	name := PersonalName(c.Email)
+	name := c.PersonalName()
 	return name != "" && isABFSRef(parts) && len(parts) >= 6 && parts[3] == "user" && parts[4] == name
 }
 
@@ -102,10 +104,12 @@ func (c Caller) NeedsToPutRef(project, ref string, remove bool) string {
 		return ""
 	case !c.Has(Writer | CI):
 		return "the role writer or ci"
+	case kind == "ws" && c.SPIFFEID != "":
+		return needsTemporary
 	case c.owns(parts):
 		return ""
 	}
-	name := PersonalName(c.Email)
+	name := c.PersonalName()
 	if name == "" {
 		return needsAdmin
 	}
