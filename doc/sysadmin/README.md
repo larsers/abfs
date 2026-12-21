@@ -115,7 +115,7 @@ With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Go
 
 Use this together with TLS. Without TLS, anyone on the network path can read a token and use it until it expires.
 
-Add these flags after `server` in the start command, with the audiences to accept separated by commas:
+Add these flags after `server` in the start command (and before `gcp` for the [GCP server](GCP_SERVER.md#limit-who-can-use-the-server)), with the audiences to accept separated by commas:
 
 ```sh
 --auth-enabled --auth-audience https://abfs.example.com
@@ -211,7 +211,7 @@ To add an account later, search the log for `Refused` in the same way. Refused c
 
 Without roles, and with `audit: true`, a workspace belongs to the OS user name on the client. When you remove `audit: true`, it belongs to the email of the user, in lower case and with `=` in place of `@`. Users then no longer see their old workspaces, so copy them right before that:
 
-1. Upgrade all clients and run `abfs cacheman wait -t 600 && abfs cacheman restart` on them, so that cacheman finishes its uploads before it stops. The server refuses the workspaces and the mount and build records of older clients, because they still use the OS user name.
+1. Upgrade all clients and run `abfs cacheman wait -t 600 && abfs cacheman restart` on them, so that cacheman finishes its uploads before it stops. The server refuses the workspaces, the snapshot refs and the mount and build records of older clients, because they still use the OS user name.
 2. Ask everyone to run `abfs unmount --all`, and to wait with new mounts until you are done. A workspace keeps its name while it is attached to a mount, and so do the build records of the mount, so the server refuses what they save later. If a mount was forgotten, run `abfs ws detach` and `abfs ws attach -s local-wins <workspace>` in it after step 4. That saves its changes under the new name. In a mount of an older client this doesn't work, so copy the changes out of it.
 3. As a user with the role `admin`, copy the workspaces of each user. A copy replaces a workspace with the same name, so first check that there is nothing below the new name. This must print nothing:
 
@@ -236,6 +236,8 @@ Without roles, and with `audit: true`, a workspace belongs to the OS user name o
 If everyone has the same OS user name, as on many cloud workstations, `abfs ws list` shows the workspaces of all users before the change. Each user then has to tell you which ones are theirs. Copy them one at a time, for example with `OLD=user/feature-a` and `NEW=kim=example.com/feature-a`.
 
 If two OS users log in with the same account, their workspaces get the same new name. Don't copy both to `NEW=kim=example.com`, because then a workspace of one replaces one of the other. Copy those of the second user one at a time and rename them, for example with `OLD=build/feature-a` and `NEW=kim=example.com/build-feature-a`.
+
+Clients with the option `gc-keepalive` also write a ref for each snapshot, `refs/abfs/snapshot/user/<name>/<hash>`, which protects it from the [garbage collection](GCP_GC.md) of the GCP server for 30 days. You don't have to copy these refs. They protect the snapshot under the old name too, and `abfs ws snapshot --restore <hash>` works as before and writes a ref under the new name. To move them anyway, run the commands of step 3 with `REFS=refs/abfs/snapshot/user`. The copies then count from the day of the copy.
 
 Don't copy again after users have started to work with the new names, because that puts the old content back. The old names stay on the server, and only an admin can read them.
 
@@ -478,7 +480,7 @@ Each client keeps its objects in a local cache directory managed by cacheman. Tw
 abfs --evict-threshold 500GB config -w
 ```
 
-**Local-only objects.** Objects that never reached the server are not evicted, since the client could not get them back. Most build outputs are uploaded together with the cache entry of their step, but some stay local: outputs of failed steps, of steps that run without tapping, and files hashed outside ninja steps. When no mount has been connected to the cache directory for 15 seconds, cacheman removes local-only files that were not written or kept alive in the last hour, except files that a cache entry from the last 8 hours refers to. It waits until pending uploads are done and the server is reachable, and pauses while a mount is connected. After cacheman starts it first waits 60 seconds, and it runs once each time the last mount goes away, or once an hour while nothing is mounted. Reading a file does not count as keeping it alive. Set `idle-local-gc: false` to turn this off. Clients in `remote-read-only` mode clean up from the mount every 15 minutes instead, and `local-only` clients are not cleaned up.
+**Local-only objects.** Objects that never reached the server are not evicted, since the client could not get them back. Most build outputs are uploaded together with the cache entry of their step, but some stay local: outputs of failed steps, of steps that run without tapping, and files hashed outside ninja steps. On a server with [roles](#give-roles-to-users), the build outputs of users who can't store build results stay local too. When no mount has been connected to the cache directory for 15 seconds, cacheman removes local-only files that were not written or kept alive in the last hour, except files that a cache entry from the last 8 hours refers to. It waits until pending uploads are done and the server is reachable, and pauses while a mount is connected. A ref or an object that the server refuses, such as a mount record under a name of someone else, stays pending until cacheman restarts, so nothing is removed until then. After cacheman starts it first waits 60 seconds, and it runs once each time the last mount goes away, or once an hour while nothing is mounted. Reading a file does not count as keeping it alive. Set `idle-local-gc: false` to turn this off. Clients in `remote-read-only` mode clean up from the mount every 15 minutes instead, and `local-only` clients are not cleaned up.
 
 Limits:
 
