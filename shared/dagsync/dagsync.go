@@ -1219,7 +1219,8 @@ func (d *DAGSync) AddMapResult(from, to entities.Hash) fmt.Stringer {
 }
 
 // AddMapResultOrDrop adds a map result as AddMapResult does, and drops it as PutObjectOrDrop
-// drops a push.
+// drops a push. If the access rules of the server refuse the result, it is dropped too, and callback
+// gets the refusal instead of ErrDropped.
 func (d *DAGSync) AddMapResultOrDrop(from, to entities.Hash, dropAfter time.Duration, callback Callback) fmt.Stringer {
 	r := &AddMapRequest{from: from, to: to}
 	d.Send(&newRequest{request: r, dropAfter: dropAfter, callbacks: []Callback{callback}})

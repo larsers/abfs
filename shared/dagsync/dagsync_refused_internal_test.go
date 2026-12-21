@@ -71,10 +71,10 @@ func missing(links ...entities.Hash) error {
 }
 
 // startMapWithMissingLink returns a map that runs again while the upload of its link from has not started.
-func startMapWithMissingLink(g graphDriver, from entities.Hash) *node {
+func startMapWithMissingLink(g graphDriver, from entities.Hash, dropAfter time.Duration, callbacks ...Callback) *node {
 	to := testHash("2")
 	r := &AddMapRequest{from: from, to: to}
-	g.handle(&newRequest{request: r})
+	g.handle(&newRequest{request: r, dropAfter: dropAfter, callbacks: callbacks})
 	g.run(r, missing(from, to))
 	g.link(to)
 	g.run(NewObjectRequest(to), nil)
@@ -86,7 +86,7 @@ func TestRefusedMap_DropsQueuedLinks(t *testing.T) {
 	from, child, shared := testHash("1"), testHash("3"), testHash("4")
 	refs := &PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/heads/main", Hash: shared}}}
 
-	m := startMapWithMissingLink(g, from)
+	m := startMapWithMissingLink(g, from, 0)
 	g.link(from, child, shared)
 	g.run(NewObjectRequest(from), missing(child, shared))
 	childNode := g.link(child)
@@ -111,6 +111,52 @@ func TestRefusedMap_DropsQueuedLinks(t *testing.T) {
 	require.Equal(t, "all good!\n", buf.String())
 }
 
+func TestRefusedMapOrDrop(t *testing.T) {
+	require := require.New(t)
+	g := newGraphDriver(nil)
+	from, only, pushed, needed := testHash("1"), testHash("3"), testHash("4"), testHash("5")
+	refs := &PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/heads/main", Hash: needed}}}
+	mapErrs, pushErrs := make(chan error, 4), make(chan error, 4)
+
+	m := startMapWithMissingLink(g, from, time.Hour, func(err error) { mapErrs <- err })
+	var linkErr *remote.ErrObjectLinkValidation
+	require.ErrorAs(<-mapErrs, &linkErr)
+	g.link(from, only, pushed, needed)
+	g.run(NewObjectRequest(from), missing(only, pushed, needed))
+	for _, h := range []entities.Hash{only, pushed, needed} {
+		g.link(h)
+	}
+	g.handle(&newRequest{request: NewObjectRequest(pushed), dropAfter: time.Hour, callbacks: []Callback{func(err error) { pushErrs <- err }}})
+	g.handle(&newRequest{request: refs})
+	require.Equal(int64(2), g.droppable)
+	require.Equal(2, g.waiters)
+
+	refusal := &remote.ErrPermissionDenied{Action: "writing map result"}
+	g.handle(&executed{node: m, err: refusal})
+	require.Equal(refusal, <-mapErrs)
+	require.Len(g.nodes, 3)
+	require.Equal(QueuedState, g.nodes[pushed.String()].state)
+	require.Equal(QueuedState, g.nodes[needed.String()].state)
+	require.Equal(BlockedState, g.nodes[refs.String()].state)
+	require.Equal(int64(1), g.droppable)
+	require.Equal(1, g.waiters)
+	buf := new(strings.Builder)
+	g.Validate(t.Context(), buf, time.Minute)
+	require.Equal("all good!\n", buf.String())
+
+	// An object that is in no local store anymore stays for the ref, but not for a push that may be dropped.
+	for _, h := range []entities.Hash{needed, pushed} {
+		g.nodes[h.String()].missingSince = time.Now().Add(-2 * time.Hour)
+		g.run(NewObjectRequest(h), entities.ErrNotExist)
+	}
+	require.ErrorIs(<-pushErrs, ErrDropped)
+	require.Len(g.nodes, 2)
+	require.Equal(FailedState, g.nodes[needed.String()].state)
+	require.Zero(g.droppable)
+	require.Zero(g.waiters)
+	require.Zero(g.queue.Len())
+}
+
 func TestRefusedMap_DropsLinkInFlight(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -124,7 +170,7 @@ func TestRefusedMap_DropsLinkInFlight(t *testing.T) {
 			g := newGraphDriver(nil)
 			from := testHash("1")
 
-			m := startMapWithMissingLink(g, from)
+			m := startMapWithMissingLink(g, from, 0)
 			n := g.requestLink(from)
 			g.handle(&executed{node: m, err: &remote.ErrPermissionDenied{Action: "writing map result"}})
 			require.Len(t, g.nodes, 1)

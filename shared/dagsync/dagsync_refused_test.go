@@ -163,6 +163,23 @@ func TestRefusedMap_RefNeedsSameObject(t *testing.T) {
 	require.Zero(t, updater.callCount(hash1.String()))
 }
 
+func TestRefusedMapOrDrop_PushedObjectArrives(t *testing.T) {
+	updater := newRefusingUpdater(map[string]error{"map": errRefused})
+	accessor := newTestAccessor()
+	accessor.blobs[hash2] = content2
+	d := startSync(t, updater, accessor, time.Microsecond)
+
+	refusals := make(chan error, 1)
+	d.AddMapResultOrDrop(hash1, hash2, time.Hour, func(err error) { refusals <- err })
+	d.PutObjectOrDrop(hash2, entities.ObjectTypeBlob, time.Hour, func(error) {})
+
+	require.ErrorIs(t, <-refusals, errRefused)
+	require.Eventually(t, func() bool { return onServer(t, updater.InMemoryServer, hash2) }, 5*time.Second, time.Millisecond)
+	waitForEmptyGraph(t, d)
+	require.Equal(t, 1, updater.callCount("map"))
+	require.Zero(t, updater.callCount(hash1.String()))
+}
+
 func TestRefusedObjectOrRefIsRetried(t *testing.T) {
 	tests := []struct {
 		name    string
