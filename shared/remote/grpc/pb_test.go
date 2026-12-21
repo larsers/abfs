@@ -29,9 +29,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -538,6 +540,36 @@ func TestAddMapResultPermissionDenied(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, codes.PermissionDenied, st.Code())
 	require.Contains(t, st.Message(), "writing map result")
+	require.True(t, IsAccessRefusal(err))
+}
+
+func TestIsAccessRefusal(t *testing.T) {
+	refusal := &remote.ErrPermissionDenied{Action: "writing map result"}
+	otherReason, err := status.New(codes.PermissionDenied, "denied").WithDetails(&errdetails.ErrorInfo{Reason: "IAM_PERMISSION_DENIED", Domain: "iam.googleapis.com"})
+	require.NoError(t, err)
+	oldClient := checkClientVersion(metadata.NewIncomingContext(t.Context(), metadata.Pairs("client-version", "0.0.1")), "/abfs.ABFS/PutObject", "/abfs.ABFS", "0.1.0")
+	require.Equal(t, codes.PermissionDenied, status.Code(oldClient))
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil"},
+		{name: "typed", err: refusal, want: true},
+		{name: "wrapped typed", err: fmt.Errorf("failed to add map: %w", refusal), want: true},
+		{name: "status", err: WrapErrorInStatus(refusal), want: true},
+		{name: "wrapped status", err: fmt.Errorf("failed to add map: %w", WrapErrorInStatus(refusal)), want: true},
+		{name: "client version", err: oldClient},
+		{name: "detail of a backend", err: otherReason.Err()},
+		{name: "other code", err: status.Error(codes.Unavailable, "unavailable")},
+		{name: "plain error", err: errors.New("permission denied")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, IsAccessRefusal(tt.err))
+		})
+	}
 }
 
 func TestPutRefsPermissionDenied(t *testing.T) {

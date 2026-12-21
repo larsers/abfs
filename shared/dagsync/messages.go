@@ -24,6 +24,8 @@ type newRequest struct {
 	request   Request
 	priority  RequestPriority
 	callbacks []Callback
+	// link is set for a request dagsync makes for a link the server reported missing.
+	link bool
 }
 
 func (m *newRequest) String() string {

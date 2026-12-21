@@ -17,11 +17,18 @@ package grpc
 import (
 	"errors"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/remote"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
+)
+
+// The reason and domain of the detail that marks a refusal by the access rules of the server.
+const (
+	accessRefusedReason = "ACCESS_RULES"
+	accessRefusedDomain = "abfs.ABFS"
 )
 
 // WrapErrorInStatus looks for specific typed errors (like ErrObjectLinkValidation or ErrPermissionDenied) and wraps them in a grpc Status error if found.
@@ -37,7 +44,14 @@ func WrapErrorInStatus(err error) error {
 
 	var permErr *remote.ErrPermissionDenied
 	if errors.As(err, &permErr) {
-		return status.Error(codes.PermissionDenied, permErr.Error())
+		st, err := status.New(codes.PermissionDenied, permErr.Error()).WithDetails(&errdetails.ErrorInfo{
+			Reason: accessRefusedReason,
+			Domain: accessRefusedDomain,
+		})
+		if err != nil {
+			return err
+		}
+		return st.Err()
 	}
 
 	return err
@@ -73,4 +87,23 @@ func UnwrapMissingLinkError(err error) error {
 		}
 	}
 	return err
+}
+
+// IsAccessRefusal reports whether the access rules of the server refused the request. Other causes of PermissionDenied,
+// such as an old client version or a storage backend, do not count, because they can hit requests that are allowed.
+func IsAccessRefusal(err error) bool {
+	var permErr *remote.ErrPermissionDenied
+	if errors.As(err, &permErr) {
+		return true
+	}
+	s, ok := status.FromError(err)
+	if !ok || s.Code() != codes.PermissionDenied {
+		return false
+	}
+	for _, detail := range s.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Reason == accessRefusedReason && info.Domain == accessRefusedDomain {
+			return true
+		}
+	}
+	return false
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 )
 
 var Debug = false
@@ -45,6 +46,7 @@ const (
 	failCooldown           = 5 * time.Second
 	waitTickerCooldown     = 10 * time.Millisecond
 	maxSkipSetSize         = 1000
+	refusedLogInterval     = 1 * time.Minute
 )
 
 type NodeState int
@@ -106,10 +108,16 @@ type node struct {
 	request   Request
 	priority  QueuePriority
 	callbacks []Callback
+	// requested is false for a node that is in the graph only because another node links to it.
+	requested bool
 }
 
 func (n *node) String() string {
 	return n.tag
+}
+
+func (n *node) needed() bool {
+	return n.requested || len(n.revDeps) > 0
 }
 
 type DAGSync struct {
@@ -140,6 +148,14 @@ type DAGSync struct {
 	sizer            SizeProvider
 
 	pendingJobs sync.WaitGroup
+
+	// waiters is the number of nodes with callbacks.
+	waiters int
+
+	// refusedMaps counts the refused cache entries since the last log line about them.
+	refusedMaps         int
+	lastRefusal         error
+	refusedMapsLoggedAt time.Time
 
 	MailboxDelay time.Duration
 }
@@ -531,6 +547,7 @@ func (d *DAGSync) execute(ctx context.Context, n *node) {
 
 // maintain iterates over the nodes and removes stale holder nodes or retry failed jobs
 func (d *DAGSync) maintain() {
+	d.logRefusedMaps()
 	for _, n := range d.nodes {
 		switch n.state {
 		case HolderState:
@@ -549,6 +566,12 @@ func (d *DAGSync) delete(n *node) {
 	d.stateCounts[n.state][n.request.Type()]--
 	if n.state == RunningState {
 		d.runningCount--
+	}
+	if n.state == QueuedState {
+		d.queue.Remove(n)
+	}
+	if len(n.callbacks) > 0 {
+		d.waiters--
 	}
 	delete(d.nodes, n.tag)
 }
@@ -623,7 +646,10 @@ func (d *DAGSync) handle(m Message) {
 	case *executed:
 		d.handleExecuted(r)
 	case *retryFailedNode:
-		d.handleRetryFailedNode(r)
+		// By the time a scheduled retry is handled, the node can be dropped or active again.
+		if d.nodes[r.node.tag] == r.node && r.node.state == FailedState {
+			d.handleRetryFailedNode(r)
+		}
 	case *runMaintenance:
 		d.maintain()
 	default:
@@ -646,8 +672,18 @@ func (d *DAGSync) setPriorities(n *node, priority RequestPriority) {
 }
 
 func (d *DAGSync) handleNewRequest(r *newRequest) {
+	if r.link && d.nodes[r.request.String()] == nil {
+		// The node that waited for the link was dropped.
+		return
+	}
 	n := d.node(r.request)
 	d.setPriorities(n, r.priority)
+	if !r.link {
+		n.requested = true
+	}
+	if len(n.callbacks) == 0 && len(r.callbacks) > 0 {
+		d.waiters++
+	}
 	n.callbacks = append(n.callbacks, r.callbacks...)
 
 	switch n.state {
@@ -685,6 +721,10 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	n, links, err := r.node, r.links, r.err
 
 	if err != nil {
+		if !n.needed() {
+			d.dropNode(n)
+			return
+		}
 		d.logger.Printf("failed to load links node %q, request %s (retried=%d), err: %s", n, n.request, n.retries, err)
 		n.retries++
 		d.transit(n, FailedLinkBuildState)
@@ -698,6 +738,11 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	if newType != oldType {
 		d.stateCounts[n.state][oldType]--
 		d.stateCounts[n.state][newType]++
+	}
+
+	if !n.needed() {
+		d.dropNode(n)
+		return
 	}
 
 	n.retries = 0
@@ -721,34 +766,7 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	d.activate(n)
 }
 
-func (d *DAGSync) handleExecuted(e *executed) {
-	n, skipped, err := e.node, e.skipped, e.err
-
-	// If we are skipped, then all of our reverse dependencies also need to be
-	// skipped.
-	if skipped {
-		for m := range n.revDeps {
-			d.skip(m.request.Key())
-		}
-	}
-
-	if n.state != RunningState {
-		d.logger.Printf("Expected %s be in %s but it is in %s", n, RunningState, n.state)
-		return
-	}
-
-	if err != nil {
-		d.handleFailedExec(n, err)
-		return
-	}
-
-	// reaching here means success
-	if d.onPush != nil {
-		if !skipped {
-			d.onPush(n.request.Key(), n.request.Type())
-		}
-	}
-
+func (d *DAGSync) cleanupNodeEdges(n *node) {
 	debugLog(d.logger, "execute for %q, going to lower degree of rev deps", n)
 	for m, c := range n.revDeps {
 		if m.deps[n] != c {
@@ -774,6 +792,60 @@ func (d *DAGSync) handleExecuted(e *executed) {
 			delete(m.revDeps, n)
 		}
 	}
+}
+
+func (d *DAGSync) handleExecuted(e *executed) {
+	n, skipped, err := e.node, e.skipped, e.err
+
+	// If we are skipped, then all of our reverse dependencies also need to be
+	// skipped.
+	if skipped {
+		for m := range n.revDeps {
+			d.skip(m.request.Key())
+		}
+	}
+
+	if n.state != RunningState {
+		d.logger.Printf("Expected %s be in %s but it is in %s", n, RunningState, n.state)
+		return
+	}
+
+	if err != nil {
+		refused := abfsgrpc.IsAccessRefusal(err)
+		if refused {
+			switch n.request.(type) {
+			case *AddMapRequest:
+				d.refusedMaps++
+				d.lastRefusal = err
+				d.logRefusedMaps()
+				d.dropNode(n)
+				d.executedCallback(n, err)
+				return
+			case *PhonyRequest:
+				d.dropNode(n)
+				d.executedCallback(n, err)
+				return
+			}
+		}
+		if !n.needed() {
+			d.dropNode(n)
+			return
+		}
+		d.handleFailedExec(n, err)
+		if refused {
+			d.notifyBlocked(n, err)
+		}
+		return
+	}
+
+	// reaching here means success
+	if d.onPush != nil {
+		if !skipped {
+			d.onPush(n.request.Key(), n.request.Type())
+		}
+	}
+
+	d.cleanupNodeEdges(n)
 	d.delete(n)
 	d.executedCallback(n, nil)
 }
@@ -788,6 +860,62 @@ func (d *DAGSync) handleFailedExec(n *node, err error) {
 		d.schedule(d.failedNodeCooldown(n), n, func() { d.Send(&retryFailedNode{n}) })
 	}
 	d.executedCallback(n, err)
+}
+
+// dropNode takes n out of the graph, and with it the links that nothing else needs.
+func (d *DAGSync) dropNode(n *node) {
+	d.cleanupNodeEdges(n)
+	d.delete(n)
+	for m := range n.deps {
+		if m.needed() || d.nodes[m.tag] != m {
+			continue
+		}
+		switch m.state {
+		case RunningState, InitialLinkBuildingState, FailedLinkBuildState:
+			// Work on m can be in flight. m is checked again when the result arrives.
+		default:
+			d.dropNode(m)
+		}
+	}
+}
+
+// notifyBlocked calls the callbacks of the nodes that cannot run because the server refused n.
+// Phony requests are dropped after that, because their callers have the answer. The others stay in the
+// graph and run once a retry of n succeeds.
+func (d *DAGSync) notifyBlocked(n *node, err error) {
+	if d.waiters == 0 {
+		return
+	}
+	var phonies []*node
+	seen := map[*node]bool{n: true}
+	nodes := []*node{n}
+	for i := 0; i < len(nodes); i++ {
+		for m := range nodes[i].revDeps {
+			if m.state != BlockedState || seen[m] {
+				continue
+			}
+			seen[m] = true
+			nodes = append(nodes, m)
+			d.executedCallback(m, err)
+			if _, isPhony := m.request.(*PhonyRequest); isPhony {
+				phonies = append(phonies, m)
+			}
+		}
+	}
+	for _, m := range phonies {
+		d.dropNode(m)
+	}
+}
+
+// logRefusedMaps logs the first refused cache entry at once and later ones as a count, because a
+// build can have very many of them.
+func (d *DAGSync) logRefusedMaps() {
+	if d.refusedMaps == 0 || time.Since(d.refusedMapsLoggedAt) < refusedLogInterval {
+		return
+	}
+	d.logger.Printf("Dropped %d cache entries that the server refused, last error: %v", d.refusedMaps, d.lastRefusal)
+	d.refusedMaps = 0
+	d.refusedMapsLoggedAt = time.Now()
 }
 
 func (d *DAGSync) handleRetryFailedNode(r *retryFailedNode) {
@@ -831,7 +959,7 @@ func (d *DAGSync) handleMissingLinks(n *node, linkErr *remote.ErrObjectLinkValid
 		// if node m isn't in holder state, it is already in the graph but probably just wasn't properly
 		// linked to the current node
 		if m.state == HolderState {
-			d.Send(&newRequest{request: newReq, priority: n.priority.priority})
+			d.Send(&newRequest{request: newReq, priority: n.priority.priority, link: true})
 		}
 	}
 	// we want to send node to blocked state instead of calling d.activate() because the dependencies might need time to get out
