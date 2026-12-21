@@ -262,6 +262,77 @@ func TestDropCountsDroppableNodes(t *testing.T) {
 	require.Zero(t, droppable())
 }
 
+// A drop takes a link of the dropped request along, but not a push of the same object that was
+// requested by itself.
+func TestDropKeepsRequestedPush(t *testing.T) {
+	for name, running := range map[string]bool{"waits for a retry": false, "runs": true} {
+		t.Run(name, func(t *testing.T) {
+			d := New(&DagSyncOpts{Accessor: emptyAccessor{}, WorkersCount: 0})
+			d.stopped.Store(true) // the test sends the results of the scheduled jobs
+			pushed, link, lost := entities.Hash{1}, entities.Hash{2}, entities.Hash{3}
+			errs := make(chan error, 4)
+
+			push := &PutObjectRequest{hash: pushed, objType: entities.ObjectTypeBlob}
+			d.handle(&newRequest{request: push, dropAfter: time.Hour, callbacks: []Callback{func(err error) { errs <- err }}})
+			n := d.nodes[pushed.String()]
+			d.transit(n, RunningState)
+			if !running {
+				d.handle(&executed{node: n, err: context.DeadlineExceeded})
+				require.ErrorIs(t, <-errs, context.DeadlineExceeded)
+			}
+
+			entry := &linksRequest{dummyRequest: dummyRequest{tag: "entry"}, links: []entities.Hash{pushed, link, lost}}
+			d.handle(&newRequest{request: entry, dropAfter: time.Minute})
+			require.Equal(t, BlockedState, d.nodes["entry"].state)
+			m := d.nodes[lost.String()]
+			d.transit(m, InitialLinkBuildingState)
+			m.missingSince = time.Now().Add(-2 * time.Hour)
+			d.handle(&requestLinked{node: m, err: entities.ErrNotExist})
+
+			require.Len(t, d.nodes, 1)
+			require.Same(t, n, d.nodes[pushed.String()])
+			require.Equal(t, time.Hour, n.dropAfter)
+			if !running {
+				d.handle(&retryFailedNode{n})
+				d.transit(n, RunningState)
+			}
+			d.handle(&executed{node: n})
+			require.NoError(t, <-errs)
+			require.Empty(t, d.nodes)
+			requireNoNodeCounted(t, d)
+		})
+	}
+}
+
+// A push that was requested by itself and waits for the missing object too is dropped with the
+// other requests, after the longest wait.
+func TestDropTakesRequestedPushOfMissingObject(t *testing.T) {
+	d := New(&DagSyncOpts{Accessor: emptyAccessor{}, WorkersCount: 0})
+	d.stopped.Store(true)
+	pushed, lost := entities.Hash{1}, entities.Hash{2}
+	errs := make(chan error, 4)
+
+	push := &PutObjectRequest{hash: pushed}
+	d.handle(&newRequest{request: push, dropAfter: time.Hour, callbacks: []Callback{func(err error) { errs <- err }}})
+	n := d.nodes[pushed.String()]
+	d.handle(&requestLinked{node: n, links: []entities.Hash{lost}, oldType: push.Type()})
+	d.transit(n, BlockedState) // as after the server reports the link missing
+	m := d.nodes[lost.String()]
+	d.transit(m, InitialLinkBuildingState)
+	d.handle(&requestLinked{node: m, err: entities.ErrNotExist})
+	entry := &linksRequest{dummyRequest: dummyRequest{tag: "entry"}, links: []entities.Hash{pushed}}
+	d.handle(&newRequest{request: entry, dropAfter: time.Minute})
+
+	m.missingSince = time.Now().Add(-30 * time.Minute)
+	d.handle(&requestLinked{node: m, err: entities.ErrNotExist})
+	require.Len(t, d.nodes, 3)
+	m.missingSince = time.Now().Add(-2 * time.Hour)
+	d.handle(&requestLinked{node: m, err: entities.ErrNotExist})
+	require.ErrorIs(t, <-errs, ErrDropped)
+	require.Empty(t, d.nodes)
+	requireNoNodeCounted(t, d)
+}
+
 // A push that is sent again while it waits adds no callback, and a drop at a failed
 // execution calls the callback once, with ErrDropped.
 func TestDropCallsCallbackOnce(t *testing.T) {
