@@ -545,7 +545,10 @@ func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.Cont
 // PutObject implements remote.RemoteProvider.
 func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) (retErr error) {
 	defer entities.CloseErrCheck(reader, &retErr)
-	if err := remote.CheckUploadEncoding(reader.Encoding()); err != nil {
+	// A later chunk of a gRPC stream can change reader.Encoding(), so the
+	// encoding that is checked here is also the one that is stored.
+	encoding := reader.Encoding()
+	if err := remote.CheckUploadEncoding(encoding); err != nil {
 		return err
 	}
 	answer := s.gcHooks.startAnswer()
@@ -562,7 +565,7 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	}
 
 	validateOpt := remote.ExtractLinksOpt(true)
-	validator, err := remote.NewValidator(key, reader.Encoding(), validateOpt, remote.ValidateHashOpt(s.validateHash), remote.ExtractLinksOpt(true))
+	validator, err := remote.NewValidator(key, encoding, validateOpt, remote.ValidateHashOpt(s.validateHash), remote.ExtractLinksOpt(true))
 	if err != nil {
 		return err
 	}
@@ -625,7 +628,7 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 		Size: validator.Size(),
 	}
 	objContent := &casdb.ObjectContent{
-		Encoding: reader.Encoding(),
+		Encoding: encoding,
 		Content:  content,
 	}
 

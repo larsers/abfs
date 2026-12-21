@@ -59,6 +59,7 @@ import (
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	pb "github.com/google/abfs/shared/remote/grpc/proto"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
 )
@@ -822,6 +823,49 @@ func TestPutObject_RefusesEncoding(t *testing.T) {
 		}
 	}
 	require.Zero(requests.Load())
+}
+
+func TestPutObject_KeepsFirstEncodingOfStream(t *testing.T) {
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	s, _ := createTestServerWithCASDB(t)
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(err)
+	srv := grpc.NewServer()
+	pb.RegisterABFSServer(srv, abfsgrpc.NewPBServer(s))
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(err)
+	defer func() { _ = conn.Close() }()
+
+	content := []byte("blob 11\x00hello again")
+	key := objects.HashBlobBytes([]byte("hello again"))
+	stream, err := pb.NewABFSClient(conn).PutObject(ctx)
+	require.NoError(err)
+	require.NoError(stream.Send(&pb.PutObjectRequest{Chunk: &pb.Chunk{
+		Key: abfsgrpc.HashToBytes(key), Encoding: remote.EncodingRaw, Data: content[:10],
+	}}))
+	require.NoError(stream.Send(&pb.PutObjectRequest{Chunk: &pb.Chunk{
+		Encoding: remote.EncodingLinks, Data: content[10:], IsLast: true,
+	}}))
+	_, err = stream.CloseAndRecv()
+	require.NoError(err)
+
+	// Read the row itself, not the cached copy.
+	row, err := s.casdb.GetContent(ctx, key)
+	require.NoError(err)
+	require.Equal(remote.EncodingRaw, row.Encoding)
+
+	reader, err := s.GetObject(ctx, key)
+	require.NoError(err)
+	reader, err = remote.DecodeToRaw(reader)
+	require.NoError(err)
+	defer func() { _ = reader.Close() }()
+	got, err := io.ReadAll(reader)
+	require.NoError(err)
+	require.Equal(content, got)
 }
 
 func TestSupportsLinksContent_OffUnlessEnabled(t *testing.T) {
