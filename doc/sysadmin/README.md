@@ -203,6 +203,8 @@ Before you turn this on, note that:
    ```
 
    Upgrade the clients whose version in the first column is older than the one that you installed. If the last column is not `user/` and the name in the third column, the mount used `--ref-prefix`. Change such a job to a prefix that doesn't start with `user/`, such as `ci/nightly`, and give its account the role `ci`.
+
+   Also change a `--ref-prefix` that starts with a slash, for example `/ci` to `ci`, before you remove `audit: true`, because the server then refuses the mount and build records of such a job. The list above doesn't show these mounts, but the server log has `needs a ref name without a slash at the start` for them. On the [GCP server](GCP_SERVER.md), `abfs list-builds -r /ci` finds only the old build records, and `-r ci` only the new ones.
 3. Add the missing accounts to the file. For example, for `Would refuse without audit: true: permission denied on PutObject: nightly@acme-ci.iam.gserviceaccount.com needs the role writer, ci or pusher`, add `user:nightly@acme-ci.iam.gserviceaccount.com` below `ci`.
 
    To check a `domain:` entry, let someone from that domain mount who has no `user:` entry. If the log then has `needs the role reader, writer, ci, pusher or admin` for them, the entry does not match. Compare it with the hosted domain in that line. If the token has none, no `domain:` entry can match, so list the account with `user:`.

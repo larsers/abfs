@@ -121,18 +121,27 @@ abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
 
 A server without `--auth-enabled` ignores tokens, so set up the clients and git-pushers first:
 
-1. If the clients connect without TLS, move them to TLS first. Without it, anyone on the network path can read their tokens.
-2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server:
+1. If the clients connect without TLS, move them to TLS first. Without it, anyone on the network path can read their tokens. A server accepts either TLS or plaintext connections, so run two sets of servers during the move:
+
+   1. Start a second set of servers with TLS on another address or port. Give them the same database, tables, bucket and other flags, such as `--gc`, as the first set.
+   2. Do step 2 on the clients and git-pushers, and add `--remote-servers <new address>:<port> --disable-tls=false` to the settings, and `--root-ca-file` if you use a private CA.
+   3. On each client, unmount all mounts that were made before the move. `abfs unmount` connects to the servers that the mount was made with. If they are gone, it unmounts, but fails to write the unmount record, and the garbage collector counts the mount as live for up to 14 days.
+   4. Stop the servers without TLS.
+
+   With garbage collection, the collector refuses to condemn and delete while the number of server hosts differs from `--expected-replicas`. If the second set runs on other hosts, change `--expected-replicas` to the number of all hosts when you start them, and to the number of remaining hosts when you have stopped the first set. If you use `--max-replicas`, raise it for that time. See [Condemn mode](GCP_GC.md#condemn-mode).
+2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server. Run no builds on the client meanwhile, because cacheman uses the new settings at once and drops the uploads that are still in its queue:
 
    ```sh
-   abfs cacheman wait -t 600
-   abfs --auth-type gcpsa --auth-audience https://abfs.example.com config -w
-   abfs cacheman restart
-   abfs cacheman remote-ok
+   abfs cacheman wait -t 600 &&
+     abfs --auth-type gcpsa --auth-audience https://abfs.example.com config -w &&
+     abfs cacheman restart &&
+     abfs cacheman remote-ok
    ```
 
-   Do the same on the git-pushers and restart them.
-3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server gets nothing from it.
+   If `abfs cacheman wait` times out, nothing has changed yet. Run the commands again.
+
+   Git-pushers have no cacheman. Restart them with the same settings.
+3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server refuses its uploads, so `abfs cacheman wait` fails too. To keep these uploads, start the servers without `--auth-enabled` until you have done step 2 on the client. Otherwise do step 2 without `abfs cacheman wait`. The server then never gets the cache entries and records that the client queued since step 3. The files stay in the local cache.
 4. Run `abfs test-client who-am-i` on a few clients. It prints the email that the server sees.
 5. Add `--roles-file` with `audit: true`, and go on with the [trial of the roles](README.md#give-roles-to-users).
 
