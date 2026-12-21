@@ -134,6 +134,11 @@ type PushBuildMetricsReq struct {
 	Phases            map[string]float64
 }
 
+type PushBuildEvidenceReq struct {
+	// Objects are the logs and the responses of the failed steps.
+	Objects []entities.Hash
+}
+
 type HTTP interface {
 	GetRefs(server string, project string, refs []string) ([]entities.Hash, error)
 	PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error
@@ -154,4 +159,5 @@ type HTTP interface {
 	StartGC() error
 	Prefetch(blobs, objects []entities.Hash, priority float64) error
 	PushBuildMetrics(req *PushBuildMetricsReq) error
+	PushBuildEvidence(objects []entities.Hash) error
 }

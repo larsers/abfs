@@ -214,6 +214,10 @@ type CacheMan struct {
 	lastIdleGC           time.Time
 	activeWorkers        sync.WaitGroup
 
+	evidenceLock sync.Mutex
+	// evidenceDone is closed when all accepted build evidence is handled.
+	evidenceDone chan struct{}
+
 	relFetchObjectReqs chan RelativeFetchReq
 	relFetchObjectStat *protocol.QueueStat
 	// closeChan is closed when cacheman is stopped

@@ -168,8 +168,8 @@ type PutRefsRequest struct {
 }
 
 func (r *PutRefsRequest) Key() entities.Hash {
-	// TODO: Key() is ok being empty for some use cases in dagsync, but not for others (needed for marking skipped nodes)
-	return entities.Hash{}
+	// An empty key in the skip set would skip every later ref push. String() does not name all refs.
+	return objects.HashBytes(fmt.Appendf(nil, "refs:%q,%q:%q", r.server, r.project, r.refs))
 }
 func (r *PutRefsRequest) Links(accessor ObjectAccessor) ([]entities.Hash, error) {
 	links := make([]entities.Hash, 0, len(r.refs))
@@ -213,7 +213,7 @@ type XchgRefsRequest struct {
 }
 
 func (r *XchgRefsRequest) Key() entities.Hash {
-	return entities.Hash{}
+	return objects.HashBytes(fmt.Appendf(nil, "xchg-refs:%q,%q:%q", r.server, r.project, r.refs))
 }
 func (r *XchgRefsRequest) Links(accessor ObjectAccessor) ([]entities.Hash, error) {
 	links := make([]entities.Hash, 0, len(r.refs))
@@ -278,8 +278,8 @@ type PhonyRequest struct {
 }
 
 func (r *PhonyRequest) Key() entities.Hash {
-	// TODO: Key() is ok being empty for some use cases in dagsync, but not for others (needed for marking skipped nodes)
-	return entities.Hash{}
+	// An empty key in the skip set would skip every later ref push.
+	return objects.HashBytes([]byte(r.String()))
 }
 func (r *PhonyRequest) Links(_ ObjectAccessor) ([]entities.Hash, error) {
 	return r.links, nil

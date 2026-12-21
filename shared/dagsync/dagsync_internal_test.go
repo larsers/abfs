@@ -16,6 +16,7 @@ package dagsync
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -286,4 +287,25 @@ func TestDropCallsCallbackOnce(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	requireNoNodeCounted(t, d)
+}
+
+func TestPutRefsRequest_KeyNamesAllRefs(t *testing.T) {
+	refs := make([]entities.RefHash, maxRefsString+1)
+	key := (&PutRefsRequest{refs: refs}).Key()
+
+	last := slices.Clone(refs)
+	last[maxRefsString].Ref = "refs/heads/main"
+	require.NotEqual(t, key, (&PutRefsRequest{refs: last}).Key())
+	require.Equal(t, key, (&PutRefsRequest{refs: slices.Clone(refs)}).Key())
+}
+
+func TestXchgRefsRequest_KeyNamesAllRefs(t *testing.T) {
+	refs := make([]entities.RefXchg, maxRefsString+1)
+	key := (&XchgRefsRequest{refs: refs}).Key()
+	require.NotEqual(t, entities.ZeroHash, key)
+
+	last := slices.Clone(refs)
+	last[maxRefsString].Current = entities.Hash{1}
+	require.NotEqual(t, key, (&XchgRefsRequest{refs: last}).Key())
+	require.Equal(t, key, (&XchgRefsRequest{refs: slices.Clone(refs)}).Key())
 }

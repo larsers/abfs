@@ -288,6 +288,13 @@ func (c *Client) PushBuildMetrics(req *protocol.PushBuildMetricsReq) error {
 	return c.httpClient.PushBuildMetrics(req)
 }
 
+func (c *Client) PushBuildEvidence(objects []entities.Hash) error {
+	if c.client.IsClosing() {
+		return cacheman.ErrClosedClient
+	}
+	return c.httpClient.PushBuildEvidence(objects)
+}
+
 func (c *Client) CheckStatusRequest() (protocol.ResultType, int32, error) {
 	if c.client.IsClosing() {
 		return protocol.ResultFailed, 0, cacheman.ErrClosedClient
