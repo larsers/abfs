@@ -804,11 +804,16 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 		d.addDependency(n, m)
 	}
 	// Serialize updates to the same ref so a newer update cannot execute before an older one.
+	hasOlder := false
 	for _, rk := range refKeys(n.request) {
 		if prev := d.lastRefNode[rk]; prev != nil && prev != n && d.nodes[prev.tag] == prev {
 			d.addDependency(n, prev)
+			hasOlder = true
 		}
 		d.lastRefNode[rk] = n
+	}
+	if hasOlder {
+		d.retryOlderUpdates(n)
 	}
 	for m, c := range n.revDeps {
 		m.degree += c
@@ -817,6 +822,26 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 		}
 	}
 	d.activate(n)
+}
+
+// retryOlderUpdates starts the failed updates of refs that n waits for. Their next retry can be minutes
+// away, and the caller of n waits for an answer, for example after an admin gave the user a role.
+func (d *DAGSync) retryOlderUpdates(n *node) {
+	seen := map[*node]bool{n: true}
+	nodes := []*node{n}
+	for i := 0; i < len(nodes); i++ {
+		for m := range nodes[i].deps {
+			if _, isObject := m.request.(*PutObjectRequest); isObject || seen[m] {
+				continue
+			}
+			seen[m] = true
+			nodes = append(nodes, m)
+			if m.state == FailedState {
+				m.retries = 0
+				d.activate(m)
+			}
+		}
+	}
 }
 
 func (d *DAGSync) cleanupNodeEdges(n *node) {

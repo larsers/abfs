@@ -259,3 +259,37 @@ func TestRefusedMap_Log(t *testing.T) {
 	require.Equal(t, 2, strings.Count(buf.String(), "\n"))
 	require.Contains(t, buf.String(), "Dropped 2 cache entries")
 }
+
+func TestRefusedRef_NewUpdateRetriesIt(t *testing.T) {
+	require := require.New(t)
+	g := newGraphDriver(nil)
+	update := func(hash entities.Hash) (*PutRefsRequest, chan error) {
+		r := &PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/abfs/ws/user/kim=example.com/x", Hash: hash}}}
+		errs := make(chan error, 4)
+		g.handle(&newRequest{request: r, callbacks: []Callback{func(err error) { errs <- err }}})
+		return r, errs
+	}
+	refusal := &remote.ErrPermissionDenied{Action: "writing refs"}
+	first, firstErrs := update(testHash("1"))
+	g.run(first, refusal)
+	require.Equal(refusal, <-firstErrs)
+	require.Equal(FailedState, g.nodes[first.String()].state)
+
+	// The first update runs again at once, and its refusal is the answer for the second one too.
+	second, secondErrs := update(testHash("2"))
+	require.Equal(QueuedState, g.nodes[first.String()].state)
+	require.Equal(BlockedState, g.nodes[second.String()].state)
+	g.run(first, refusal)
+	require.Equal(refusal, <-secondErrs)
+
+	// The same holds for an update that waits for another one, and the updates keep their order.
+	third, thirdErrs := update(testHash("3"))
+	require.Equal(QueuedState, g.nodes[first.String()].state)
+	require.Equal(BlockedState, g.nodes[second.String()].state)
+	require.Equal(BlockedState, g.nodes[third.String()].state)
+	g.run(first, nil)
+	g.run(second, nil)
+	g.run(third, nil)
+	require.NoError(<-secondErrs)
+	require.NoError(<-thirdErrs)
+}
