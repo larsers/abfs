@@ -162,7 +162,7 @@ func (c *mountCmd) newMountDetails() (*binding.MountDetails, error) {
 		StartTime:      now,
 		StartTimestamp: now.UnixNano(),
 		MetaRefPrefix:  refPrefix,
-		CmdArgs:        os.Args,
+		CmdArgs:        args.HidePassword(os.Args),
 		UserName:       currUser.Username,
 		HostName:       hostname,
 		ABFSVersion:    version.Version(),
