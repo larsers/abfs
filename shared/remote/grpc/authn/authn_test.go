@@ -339,7 +339,7 @@ func TestInterceptors(t *testing.T) {
 		})
 		t.Run("stream "+tc.name, func(t *testing.T) {
 			var handlerCtx context.Context
-			ss := &userServerStream{ctx: tc.ctx}
+			ss := ServerStreamWithContext(tc.ctx, nil)
 			err := a.streamInterceptor(nil, ss, &grpc.StreamServerInfo{FullMethod: tc.method}, func(_ any, ss grpc.ServerStream) error {
 				handlerCtx = ss.Context()
 				return nil

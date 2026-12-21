@@ -160,21 +160,25 @@ func (a *authenticator) streamInterceptor(srv any, ss grpc.ServerStream, info *g
 	if err != nil {
 		return err
 	}
-	return handler(srv, &userServerStream{ServerStream: ss, ctx: ctx})
+	return handler(srv, ServerStreamWithContext(ctx, ss))
 }
 
 func isHealthCheck(method string) bool {
 	return strings.HasPrefix(method, "/grpc.health.v1.Health/")
 }
 
-// userServerStream wraps grpc.ServerStream to replace the context.
-type userServerStream struct {
+type contextServerStream struct {
 	grpc.ServerStream
 	ctx context.Context
 }
 
+// ServerStreamWithContext returns the stream with another context, for an interceptor that adds to it.
+func ServerStreamWithContext(ctx context.Context, ss grpc.ServerStream) grpc.ServerStream {
+	return &contextServerStream{ServerStream: ss, ctx: ctx}
+}
+
 // Context implements grpc.ServerStream.
-func (s *userServerStream) Context() context.Context {
+func (s *contextServerStream) Context() context.Context {
 	return s.ctx
 }
 

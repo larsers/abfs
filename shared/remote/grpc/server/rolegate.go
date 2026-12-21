@@ -25,6 +25,7 @@ import (
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/grpc/authn"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
@@ -49,18 +50,7 @@ func (g *roleGate) streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.S
 	if err != nil {
 		return err
 	}
-	return handler(srv, &callerServerStream{ServerStream: ss, ctx: ctx})
-}
-
-// callerServerStream wraps grpc.ServerStream to replace the context.
-type callerServerStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-// Context implements grpc.ServerStream.
-func (s *callerServerStream) Context() context.Context {
-	return s.ctx
+	return handler(srv, authn.ServerStreamWithContext(ctx, ss))
 }
 
 // check returns ctx with the caller and the roles that hold for the whole call.
