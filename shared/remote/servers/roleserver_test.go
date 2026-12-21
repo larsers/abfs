@@ -347,11 +347,20 @@ func TestRoleServer_MapResultTypeUnknown(t *testing.T) {
 	err := s.AddMapResult(callerContext(roles, "ci@example.com"), missing, someHash)
 	var linkErr *remote.ErrObjectLinkValidation
 	require.ErrorAs(err, &linkErr)
+	require.Equal([]remote.Hash{missing, someHash}, linkErr.MissingLinks)
+	require.Equal([]string{"Headers"}, store.calls)
+	require.ErrorAs(s.AddMapResult(callerContext(roles, "ci@example.com"), missing, treeRequest), &linkErr)
 	require.Equal([]remote.Hash{missing}, linkErr.MissingLinks)
 	require.NotContains(store.calls, "AddMapResult")
-	// The role comes first, or a client would upload the object for nothing.
+	// The type of the result says nothing about the request.
 	var denied *remote.ErrPermissionDenied
+	require.ErrorAs(s.AddMapResult(callerContext(roles, "ci@example.com"), treeRequest, evalRequest), &denied)
+	// Whether a missing result is an error is up to the store.
+	require.NoError(s.AddMapResult(callerContext(roles, "ci@example.com"), evalRequest, missing))
+	store.calls = nil
+	// The role comes first, or a client would upload the object for nothing.
 	require.ErrorAs(s.AddMapResult(callerContext(roles, "writer@example.com"), missing, someHash), &denied)
+	require.Empty(store.calls)
 	require.NoError(s.AddMapResult(callerContext(roles, "pusher@example.com"), missing, someHash))
 
 	store = &recordingStore{headersErr: errors.New("backend unavailable")}

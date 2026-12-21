@@ -389,6 +389,35 @@ func TestRoles_MapResultTypeNewToReplica(t *testing.T) {
 	require.Equal([]remote.Hash{missing}, linkErr.MissingLinks)
 }
 
+// Without link validation, only the role check notices that the type of a request is not known yet.
+func TestRoles_MapResultWithoutLinkValidation(t *testing.T) {
+	for _, validate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("validation=%t", validate), func(t *testing.T) {
+			require := require.New(t)
+			s := newEmulatorCASDBServer(t)
+			s.validateLinks = validate
+			client := newRoleClient(t, s)
+			ci := client.as("ci@example.com")
+			blob := putTestBlob(t, s, "content")
+			evalRequest := putTestObject(t, s, &binding.EvalRequest{Version: binding.CurrentEvalRequestVersion, Command: "true", EnvVars: blob})
+			from, to := objects.HashBlobBytes([]byte("new request")), objects.HashBlobBytes([]byte("new result"))
+
+			var linkErr *remote.ErrObjectLinkValidation
+			require.ErrorAs(client.AddMapResult(ci, from, to), &linkErr)
+			require.Equal([]remote.Hash{from, to}, linkErr.MissingLinks)
+			require.True(abfsgrpc.IsAccessRefusal(client.AddMapResult(ci, blob, to)))
+
+			err := client.AddMapResult(ci, evalRequest, to)
+			if !validate {
+				require.NoError(err)
+				return
+			}
+			require.ErrorAs(err, &linkErr)
+			require.Equal([]remote.Hash{to}, linkErr.MissingLinks)
+		})
+	}
+}
+
 // A client that is too old for the names of a server with roles writes its records under the OS user
 // name. The server refuses them, so the collector knows neither the mount nor the snapshot.
 func TestRoles_CollectorMissesRefusedRecords(t *testing.T) {

@@ -120,7 +120,7 @@ func (s *roleServer) AddMapResult(ctx context.Context, from, to remote.Hash) err
 		return err
 	}
 	if caller.Has(authz.CI) && !caller.Has(authz.Pusher) {
-		if err := s.requireBuildRequest(ctx, caller, from); err != nil {
+		if err := s.requireBuildRequest(ctx, caller, from, to); err != nil {
 			return err
 		}
 	}
@@ -128,9 +128,10 @@ func (s *roleServer) AddMapResult(ctx context.Context, from, to remote.Hash) err
 }
 
 // requireBuildRequest returns an error if from is not a request to build something. The results of
-// other requests decide which sources a client checks out.
-func (s *roleServer) requireBuildRequest(ctx context.Context, caller authz.Caller, from remote.Hash) error {
-	headers, err := s.server.Headers(ctx, []remote.Hash{from})
+// other requests decide which sources a client checks out. It looks at to only to name everything that
+// a new entry misses in one answer, so that the client uploads both objects at once.
+func (s *roleServer) requireBuildRequest(ctx context.Context, caller authz.Caller, from, to remote.Hash) error {
+	headers, err := s.server.Headers(ctx, []remote.Hash{from, to})
 	if caller.Audit && (err != nil || headers[0].IsEmpty()) {
 		// The type is not known yet. If the store checks links, it refuses the entry too, and the client
 		// sends it again after the object.
@@ -145,7 +146,11 @@ func (s *roleServer) requireBuildRequest(ctx context.Context, caller authz.Calle
 	case "":
 		// Clients send the entry first, and the objects that are missing after this error. The server
 		// below may not check links, and its answer would come too late here.
-		return &remote.ErrObjectLinkValidation{MissingLinks: []remote.Hash{from}}
+		missing := []remote.Hash{from}
+		if headers[1].IsEmpty() && to != from {
+			missing = append(missing, to)
+		}
+		return &remote.ErrObjectLinkValidation{MissingLinks: missing}
 	default:
 		return caller.Refuse(fmt.Sprintf("AddMapResult of type %q", objType), "the role pusher for results other than those of builds")
 	}
