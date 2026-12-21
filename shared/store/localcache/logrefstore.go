@@ -178,6 +178,9 @@ func (s *LogRefStore) Xchg(server string, project string, refs []entities.RefXch
 	if len(refs) == 0 {
 		return nil
 	}
+	if project == "" {
+		return errors.New("cannot store refs of an empty project")
+	}
 	cleaned := cleanServerPath(server)
 	project = strings.ReplaceAll(project, "/", "@")
 	sRefs, err := s.getOrCreateServer(cleaned)

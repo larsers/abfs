@@ -215,6 +215,9 @@ func (s *PBServer) PutRefs(ctx context.Context, req *pb.PutRefsRequest) (*pb.Put
 
 // XchgRef implements ABFSServer.
 func (s *PBServer) XchgRef(ctx context.Context, req *pb.XchgRefRequest) (*pb.XchgRefReply, error) {
+	if err := checkNewRef(req.Server, req.Project, req.Ref); err != nil {
+		return nil, err
+	}
 	desired := HashFromInputBytes(req.Desired)
 	current := HashFromInputBytes(req.Current)
 	if err := s.server.XchgRef(ctx, req.Server, req.Project, req.Ref, desired, current); err != nil {
@@ -225,8 +228,14 @@ func (s *PBServer) XchgRef(ctx context.Context, req *pb.XchgRefRequest) (*pb.Xch
 
 // XchgRefs implements ABFSServer.
 func (s *PBServer) XchgRefs(ctx context.Context, req *pb.XchgRefsRequest) (*pb.XchgRefsReply, error) {
+	if err := checkRefPath(req.Server, req.Project); err != nil {
+		return nil, err
+	}
 	refs := make([]entities.RefXchg, len(req.Refs))
 	for i, rx := range req.Refs {
+		if err := checkNewRef(req.Server, req.Project, rx.Ref); err != nil {
+			return nil, err
+		}
 		refs[i] = entities.RefXchg{
 			Ref:     rx.Ref,
 			Current: HashFromInputBytes(rx.Current),

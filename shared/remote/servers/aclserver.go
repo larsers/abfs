@@ -208,7 +208,7 @@ func (s *ACLServer) XchgRef(ctx context.Context, server string, project string, 
 		return err
 	}
 
-	if s.evaluator != nil && ref == remote.ACLRef {
+	if s.evaluator != nil && withoutEmptyParts(ref) == remote.ACLRef {
 		s.evaluator.DropCaches()
 	}
 
@@ -237,7 +237,7 @@ func (s *ACLServer) XchgRefs(ctx context.Context, server string, project string,
 
 	if s.evaluator != nil {
 		for _, rx := range refs {
-			if rx.Ref == remote.ACLRef {
+			if withoutEmptyParts(rx.Ref) == remote.ACLRef {
 				s.evaluator.DropCaches()
 				break
 			}

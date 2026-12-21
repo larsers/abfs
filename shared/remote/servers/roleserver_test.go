@@ -206,15 +206,7 @@ func roleTestCases() []roleTestCase {
 	addMapResult := func(from remote.Hash) func(context.Context, server, string) error {
 		return func(ctx context.Context, s server, _ string) error { return s.AddMapResult(ctx, from, someHash) }
 	}
-	// An "OWN" in the ref stands for the personal name of the caller.
-	putRef := func(project, ref string, hash remote.Hash) func(context.Context, server, string) error {
-		return func(ctx context.Context, s server, own string) error {
-			ref := strings.ReplaceAll(ref, "OWN", own)
-			return s.PutRefs(ctx, "s", project, []remote.RefHash{{Ref: ref, Hash: hash}})
-		}
-	}
-	var removed remote.Hash
-	return []roleTestCase{
+	cases := []roleTestCase{
 		{"Headers", "Headers", anyRole, false, func(ctx context.Context, s server, _ string) error { _, err := s.Headers(ctx, nil); return err }},
 		{"SHA256", "SHA256", anyRole, false, func(ctx context.Context, s server, _ string) error { _, err := s.SHA256(ctx, nil); return err }},
 		{"GetObject", "GetObject", anyRole, false, func(ctx context.Context, s server, _ string) error { _, err := s.GetObject(ctx, someHash); return err }},
@@ -233,20 +225,6 @@ func roleTestCases() []roleTestCase {
 		{"AddMapResult eval-request", "AddMapResult", results, false, addMapResult(evalRequest)},
 		{"AddMapResult build-request", "AddMapResult", results, false, addMapResult(buildRequest)},
 		{"AddMapResult deeptree-request", "AddMapResult", authz.Pusher, false, addMapResult(treeRequest)},
-		{"PutRefs own workspace", "PutRefs", users, false, putRef(metaProject, "refs/abfs/ws/user/OWN/x", someHash)},
-		{"PutRefs remove own workspace", "PutRefs", users, false, putRef(metaProject, "refs/abfs/ws/user/OWN/x", removed)},
-		{"PutRefs other workspace", "PutRefs", 0, false, putRef(metaProject, "refs/abfs/ws/user/kim=example.com/x", someHash)},
-		{"PutRefs own snapshot", "PutRefs", users, false, putRef(metaProject, "refs/abfs/snapshot/user/OWN/x", someHash)},
-		{"PutRefs own mount", "PutRefs", users, false, putRef(metaProject, "refs/abfs/mount/user/OWN/1", someHash)},
-		{"PutRefs remove own mount", "PutRefs", 0, false, putRef(metaProject, "refs/abfs/mount/user/OWN/1", removed)},
-		{"PutRefs mount of CI", "PutRefs", authz.CI, false, putRef(metaProject, "refs/abfs/mount/ci/nightly/1", someHash)},
-		{"PutRefs remove a mount of CI", "PutRefs", 0, false, putRef(metaProject, "refs/abfs/mount/ci/nightly/1", removed)},
-		{"PutRefs build of another user", "PutRefs", 0, false, putRef(metaProject, "refs/abfs/build/user/kim=example.com/1", someHash)},
-		{"PutRefs configuration", "PutRefs", 0, false, putRef(metaProject, "config", someHash)},
-		{"PutRefs branch", "PutRefs", authz.Pusher, false, putRef("p", "refs/heads/main", someHash)},
-		{"PutRefs remove a branch", "PutRefs", authz.Pusher, false, putRef("p", "refs/heads/main", removed)},
-		{"PutRefs ACLs", "PutRefs", 0, false, putRef("p", "acl", someHash)},
-		{"PutRefs ABFS ref in another project", "PutRefs", 0, false, putRef("p", "refs/abfs/ws/user/OWN/x", someHash)},
 		{"Mark", "Mark", 0, false, func(ctx context.Context, s server, _ string) error {
 			_, err := s.Mark(ctx, someHash, "k", "v")
 			return err
@@ -254,6 +232,46 @@ func roleTestCases() []roleTestCase {
 		{"Version", "Version", 0, true, func(ctx context.Context, s server, _ string) error { _, err := s.Version(ctx); return err }},
 		{"WhoAmI", "WhoAmI", 0, true, func(ctx context.Context, s server, _ string) error { _, err := s.WhoAmI(ctx); return err }},
 	}
+
+	var removed remote.Hash
+	for _, tc := range []struct {
+		name  string
+		roles authz.Roles
+		// An "OWN" in the ref stands for the personal name of the caller.
+		project, ref string
+		hash         remote.Hash
+	}{
+		{"own workspace", users, metaProject, "refs/abfs/ws/user/OWN/x", someHash},
+		{"remove own workspace", users, metaProject, "refs/abfs/ws/user/OWN/x", removed},
+		{"other workspace", 0, metaProject, "refs/abfs/ws/user/kim=example.com/x", someHash},
+		{"own snapshot", users, metaProject, "refs/abfs/snapshot/user/OWN/x", someHash},
+		{"own mount", users, metaProject, "refs/abfs/mount/user/OWN/1", someHash},
+		{"remove own mount", 0, metaProject, "refs/abfs/mount/user/OWN/1", removed},
+		{"mount of CI", authz.CI, metaProject, "refs/abfs/mount/ci/nightly/1", someHash},
+		{"remove a mount of CI", 0, metaProject, "refs/abfs/mount/ci/nightly/1", removed},
+		{"build of another user", 0, metaProject, "refs/abfs/build/user/kim=example.com/1", someHash},
+		{"configuration", 0, metaProject, "config", someHash},
+		{"branch", authz.Pusher, "p", "refs/heads/main", someHash},
+		{"remove a branch", authz.Pusher, "p", "refs/heads/main", removed},
+		{"ACLs", 0, "p", "acl", someHash},
+		{"ABFS ref in another project", 0, "p", "refs/abfs/ws/user/OWN/x", someHash},
+	} {
+		write := func(method string, call func(ctx context.Context, s server, ref string) error) {
+			cases = append(cases, roleTestCase{method + " " + tc.name, method, tc.roles, false, func(ctx context.Context, s server, own string) error {
+				return call(ctx, s, strings.ReplaceAll(tc.ref, "OWN", own))
+			}})
+		}
+		write("PutRefs", func(ctx context.Context, s server, ref string) error {
+			return s.PutRefs(ctx, "s", tc.project, []remote.RefHash{{Ref: ref, Hash: tc.hash}})
+		})
+		write("XchgRef", func(ctx context.Context, s server, ref string) error {
+			return s.XchgRef(ctx, "s", tc.project, ref, tc.hash, evalRequest)
+		})
+		write("XchgRefs", func(ctx context.Context, s server, ref string) error {
+			return s.XchgRefs(ctx, "s", tc.project, []remote.RefXchg{{Ref: ref, Current: evalRequest, Desired: tc.hash}})
+		})
+	}
+	return cases
 }
 
 func TestRoleServer(t *testing.T) {
@@ -352,20 +370,24 @@ func TestRoleServer_OneRefusedRef(t *testing.T) {
 	ctx := callerContext(openRoles(t, testRolesFile), "pusher@example.com")
 	err := servers.NewRoleServer(store).PutRefs(ctx, "s", "p", []remote.RefHash{{Ref: "refs/heads/main", Hash: someHash}, {Ref: "acl", Hash: someHash}})
 	require.ErrorContains(t, err, `PutRefs of "acl" in project "p": pusher@example.com needs the role admin`)
+	err = servers.NewRoleServer(store).XchgRefs(ctx, "s", "p", []remote.RefXchg{{Ref: "refs/heads/main", Desired: someHash}, {Ref: "acl", Desired: someHash}})
+	require.ErrorContains(t, err, `XchgRefs of "acl" in project "p": pusher@example.com needs the role admin`)
 	require.Empty(t, store.calls)
 }
 
-func TestRoleServer_PutRefsWithoutRefs(t *testing.T) {
+func TestRoleServer_NoRefs(t *testing.T) {
 	captureLog(t)
 	for _, audit := range []string{"", "audit: true\n"} {
 		roles := openRoles(t, audit+testRolesFile)
 		for email, role := range testRoles {
 			store := &recordingStore{}
-			err := servers.NewRoleServer(store).PutRefs(callerContext(roles, email), "s", "p", nil)
-			if audit != "" || role&(authz.Writer|authz.CI|authz.Pusher|authz.Admin) != 0 {
-				require.NoError(t, err, email)
-			} else {
-				require.ErrorContains(t, err, email+" needs the role writer, ci or pusher")
+			s, ctx := servers.NewRoleServer(store), callerContext(roles, email)
+			for _, err := range []error{s.PutRefs(ctx, "s", "p", nil), s.XchgRefs(ctx, "s", "p", nil)} {
+				if audit != "" || role&(authz.Writer|authz.CI|authz.Pusher|authz.Admin) != 0 {
+					require.NoError(t, err, email)
+				} else {
+					require.ErrorContains(t, err, email+" needs the role writer, ci or pusher")
+				}
 			}
 			require.Empty(t, store.calls)
 		}
@@ -466,12 +488,18 @@ func TestACLServerWithRoles(t *testing.T) {
 				s = servers.NewRoleServer(s)
 			}
 			err := s.PutRefs(tc.ctx, "s", tc.project, []remote.RefHash{{Ref: tc.ref, Hash: entities.EmptyDirHash}})
+			xchgErr := s.XchgRef(tc.ctx, "s", tc.project, tc.ref, entities.EmptyDirHash, entities.EmptyDirHash)
+			listErr := s.XchgRefs(tc.ctx, "s", tc.project, []remote.RefXchg{{Ref: tc.ref, Current: entities.EmptyDirHash, Desired: entities.EmptyDirHash}})
 			if !tc.allowed {
 				var denied *remote.ErrPermissionDenied
 				require.ErrorAs(err, &denied)
+				require.ErrorAs(xchgErr, &denied)
+				require.ErrorAs(listErr, &denied)
 				return
 			}
 			require.NoError(err)
+			require.NoError(xchgErr)
+			require.NoError(listErr)
 			hashes, err := s.GetRefs(tc.ctx, "s", tc.project, []string{tc.ref})
 			require.NoError(err)
 			require.Equal([]remote.Hash{entities.EmptyDirHash}, hashes)

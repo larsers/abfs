@@ -114,3 +114,34 @@ func TestNeedsToReadRef(t *testing.T) {
 		require.Empty(t, admin.NeedsToReadRef(tc.project, tc.ref))
 	}
 }
+
+// The error of a refused exchange tells the caller the value of the ref.
+func TestWriteImpliesRead(t *testing.T) {
+	const meta = entities.ABFSMetaProject
+	refs := []struct{ project, ref string }{
+		{"platform/build", "refs/heads/main"},
+		{"platform/build", "acl"},
+		{"platform/build", "refs/abfs/ws/user/sam=example.com/x"},
+		{"", "refs/abfs/ws/user/sam=example.com/x/abfs-meta"},
+		{meta, "config"},
+		{meta, "refs/abfs/other/x/y/z"},
+	}
+	for _, kind := range append(append([]string{}, buildRecords...), privateRefs...) {
+		for _, name := range []string{"user/kim=example.com/x", "user/sam=example.com/x", "user/kim/x", "ci/nightly/x", "user//kim=example.com/x"} {
+			refs = append(refs, struct{ project, ref string }{meta, "refs/abfs/" + kind + "/" + name})
+		}
+	}
+	writable := 0
+	for roles := range AnyRole + 1 {
+		caller := Caller{Email: "kim@example.com", Roles: roles}
+		for _, r := range refs {
+			for _, remove := range []bool{false, true} {
+				if caller.NeedsToPutRef(r.project, r.ref, remove) == "" {
+					writable++
+					require.Empty(t, caller.NeedsToReadRef(r.project, r.ref), "%q in %q as %s", r.ref, r.project, roles)
+				}
+			}
+		}
+	}
+	require.NotZero(t, writable)
+}

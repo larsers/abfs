@@ -355,3 +355,40 @@ func TestACLServer_BranchNamedACL(t *testing.T) {
 		require.ErrorAs(err, &denied, ref)
 	}
 }
+
+func TestACLServer_XchgRefCacheInvalidation(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	backend, err := filebased.New(t.TempDir())
+	require.NoError(err)
+	t.Cleanup(func() { _ = backend.Close() })
+	setACLs := func(server, project, path, user string) remote.Hash {
+		ent, err := remote.NewEntity(remote.UserPrefix + user)
+		require.NoError(err)
+		content, err := json.Marshal([]serverProjectACLs{{Server: server, Project: project, ACLs: []aclEntry{{Path: path, ACL: remote.ACL{Writers: []remote.Entity{ent}}}}}})
+		require.NoError(err)
+		file := filepath.Join(t.TempDir(), "acls.json")
+		require.NoError(os.WriteFile(file, content, 0600))
+		require.NoError(servers.LoadAndSetACLs(ctx, backend, file))
+		hashes, err := backend.GetRefs(ctx, server, project, []string{remote.ACLRef})
+		require.NoError(err)
+		return hashes[0]
+	}
+	setACLs(entities.ABFSMetaServer, entities.ABFSMetaProject, remote.MetaACLFile, "admin@example.com")
+	forKim := setACLs("other", "p", "refs/heads/main", "kim@example.com")
+	forSam := setACLs("s", "p", "refs/heads/main", "sam@example.com")
+
+	store := remote.NewRemoteStore(remote.NewCompressingCloser(remote.NopCloser{RemoteProvider: backend}))
+	s := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
+	admin := remote.NewContextWithUser(ctx, remote.User{Email: "admin@example.com"})
+	kim := remote.NewContextWithUser(ctx, remote.User{Email: "kim@example.com"})
+	refs := []remote.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}}
+	var denied *remote.ErrPermissionDenied
+	require.ErrorAs(s.PutRefs(kim, "s", "p", refs), &denied)
+
+	// The backend stores these names as "acl" too.
+	require.NoError(s.XchgRef(admin, "s", "p", "acl/", forKim, forSam))
+	require.NoError(s.PutRefs(kim, "s", "p", refs))
+	require.NoError(s.XchgRefs(admin, "s", "p", []remote.RefXchg{{Ref: "acl//", Current: forKim, Desired: forSam}}))
+	require.ErrorAs(s.PutRefs(kim, "s", "p", refs), &denied)
+}

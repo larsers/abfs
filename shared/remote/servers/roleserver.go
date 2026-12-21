@@ -215,7 +215,8 @@ func (s *roleServer) PutRefs(ctx context.Context, server, project string, refs [
 	return s.server.PutRefs(ctx, server, project, refs)
 }
 
-// XchgRef implements remote.RemoteProvider.
+// XchgRef implements remote.RemoteProvider. The error for a ref with another value names that value.
+// Everybody who may write a ref may read it too.
 func (s *roleServer) XchgRef(ctx context.Context, server, project, ref string, desired, current remote.Hash) error {
 	if err := requireRefWrite(ctx, "XchgRef", project, remote.RefHash{Ref: ref, Hash: desired}); err != nil {
 		return err

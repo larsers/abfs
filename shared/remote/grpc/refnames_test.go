@@ -39,6 +39,15 @@ func putRef(ctx context.Context, s *PBServer, server, project, ref string, hash 
 	return err
 }
 
+// xchgRef exchanges a ref through both calls and requires that they agree.
+func xchgRef(ctx context.Context, t *testing.T, s *PBServer, server, project, ref string, hash entities.Hash) error {
+	t.Helper()
+	_, one := s.XchgRef(ctx, &pb.XchgRefRequest{Server: server, Project: project, Ref: ref, Desired: HashToBytes(hash)})
+	_, list := s.XchgRefs(ctx, &pb.XchgRefsRequest{Server: server, Project: project, Refs: []*pb.RefXchg{{Ref: ref, Desired: HashToBytes(hash)}}})
+	require.Equal(t, status.Code(one), status.Code(list), "XchgRef: %v, XchgRefs: %v", one, list)
+	return one
+}
+
 func TestPutRefs_RefusedNames(t *testing.T) {
 	s := NewPBServer(inmemory.New())
 	for _, tc := range []struct {
@@ -63,6 +72,10 @@ func TestPutRefs_RefusedNames(t *testing.T) {
 			err := putRef(context.Background(), s, tc.server, tc.project, tc.ref, entities.EmptyDirHash)
 			require.Equal(t, codes.InvalidArgument, status.Code(err), "error: %v", err)
 			require.ErrorContains(t, err, tc.wantErr)
+
+			err = xchgRef(context.Background(), t, s, tc.server, tc.project, tc.ref, entities.EmptyDirHash)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "error: %v", err)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 
@@ -78,6 +91,8 @@ func TestPutRefs_RefusedNames(t *testing.T) {
 
 	// A call without refs reaches the log too.
 	_, err = s.PutRefs(context.Background(), &pb.PutRefsRequest{Server: "s\nx", Project: "p"})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "error: %v", err)
+	_, err = s.XchgRefs(context.Background(), &pb.XchgRefsRequest{Server: "s\nx", Project: "p"})
 	require.Equal(t, codes.InvalidArgument, status.Code(err), "error: %v", err)
 }
 
@@ -163,6 +178,9 @@ func TestPutRefs_ParentPartWithACLs(t *testing.T) {
 	for _, ref := range []string{"acl/", "/acl", "//acl//"} {
 		err = putRef(alice, s, "s", "p", ref, entities.EmptyDirHash)
 		require.Equal(codes.PermissionDenied, status.Code(err), "%q: %v", ref, err)
+		err = xchgRef(alice, t, s, "s", "p", ref, entities.EmptyDirHash)
+		require.Equal(codes.PermissionDenied, status.Code(err), "%q: %v", ref, err)
+		require.NotContains(err.Error(), before[0].String())
 	}
 	after, err := backend.GetRefs(ctx, "s", "p", []string{remote.ACLRef})
 	require.NoError(err)
