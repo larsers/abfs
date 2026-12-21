@@ -142,7 +142,7 @@ type tokenSourceCreds struct {
 }
 
 func (t tokenSourceCreds) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
-	token, err := t.ts.Token()
+	token, err := t.ts.Token(ctx)
 	if err != nil {
 		return nil, err
 	}

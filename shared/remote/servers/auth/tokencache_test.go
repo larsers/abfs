@@ -1,0 +1,258 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package auth
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func idToken(claims string) string {
+	return "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".c2ln"
+}
+
+func idTokenFor(issued time.Time, lifetime time.Duration) string {
+	return idToken(fmt.Sprintf(`{"iat":%d,"exp":%d}`, issued.Unix(), issued.Add(lifetime).Unix()))
+}
+
+type fetchResult struct {
+	token string
+	err   error
+}
+
+type cacheTest struct {
+	*tokenCache
+	t       *testing.T
+	path    string
+	clock   time.Time
+	results chan fetchResult
+	fetches int
+}
+
+// newCacheTest returns a cache whose fetches wait for a result from the test.
+func newCacheTest(t *testing.T) *cacheTest {
+	c := &cacheTest{
+		t:       t,
+		path:    filepath.Join(t.TempDir(), "credentials.json"),
+		clock:   time.Unix(1_800_000_000, 0),
+		results: make(chan fetchResult, 1),
+	}
+	c.tokenCache = newTokenCache(func() string { return c.path }, func(ctx context.Context) (string, error) {
+		c.fetches++
+		r := <-c.results
+		return r.token, r.err
+	})
+	c.now = func() time.Time { return c.clock }
+	return c
+}
+
+// get returns the result of Token. It does not wait for a refresh that runs in the background.
+func (c *cacheTest) get() (string, error) {
+	c.t.Helper()
+	token, err := c.Token(c.t.Context())
+	if err != nil {
+		return "", err
+	}
+	require.Equal(c.t, "Bearer", token.Type())
+	return token.AccessToken, nil
+}
+
+// finish gives the refresh that runs in the background its result.
+func (c *cacheTest) finish(r fetchResult) {
+	c.t.Helper()
+	c.mu.Lock()
+	running := c.running
+	c.mu.Unlock()
+	require.NotNil(c.t, running)
+	c.results <- r
+	<-running.done
+}
+
+func (c *cacheTest) requireNoRefresh() {
+	c.t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.Nil(c.t, c.running)
+}
+
+func TestTokenCache_RefreshesInBackground(t *testing.T) {
+	require := require.New(t)
+	c := newCacheTest(t)
+	first := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: first}
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(first, got)
+
+	c.clock = c.clock.Add(29 * time.Minute)
+	_, err = c.get()
+	require.NoError(err)
+	c.requireNoRefresh()
+
+	c.clock = c.clock.Add(time.Minute)
+	for range 3 {
+		got, err = c.get()
+		require.NoError(err)
+		require.Equal(first, got)
+	}
+	second := idTokenFor(c.clock, time.Hour)
+	c.finish(fetchResult{token: second})
+	require.Equal(2, c.fetches)
+	got, err = c.get()
+	require.NoError(err)
+	require.Equal(second, got)
+}
+
+func TestTokenCache_KeepsTokenDuringOutage(t *testing.T) {
+	require := require.New(t)
+	c := newCacheTest(t)
+	first := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: first}
+	_, err := c.get()
+	require.NoError(err)
+
+	outage := &tokenError{code: codes.Unavailable, msg: "no network"}
+	c.clock = c.clock.Add(59 * time.Minute)
+	_, err = c.get()
+	require.NoError(err)
+	c.finish(fetchResult{err: outage})
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(first, got)
+	c.requireNoRefresh()
+
+	c.clock = c.clock.Add(time.Minute)
+	c.results <- fetchResult{err: outage}
+	_, err = c.get()
+	require.Equal(codes.Unavailable, status.Code(err))
+
+	// The next try waits for the pause.
+	_, err = c.get()
+	require.Equal(codes.Unavailable, status.Code(err))
+	require.Equal(3, c.fetches)
+
+	c.clock = c.clock.Add(retryPause)
+	second := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: second}
+	got, err = c.get()
+	require.NoError(err)
+	require.Equal(second, got)
+}
+
+func TestTokenCache_EndedLoginWaitsForNewFile(t *testing.T) {
+	require := require.New(t)
+	c := newCacheTest(t)
+	ended := &tokenError{code: codes.Unauthenticated, msg: "ended", final: true}
+	c.results <- fetchResult{err: ended}
+	_, err := c.get()
+	require.ErrorIs(err, ended)
+
+	c.clock = c.clock.Add(24 * time.Hour)
+	_, err = c.get()
+	require.ErrorIs(err, ended)
+	require.Equal(1, c.fetches)
+
+	// The file appears, and later it is replaced while the token is still good.
+	require.NoError(os.WriteFile(c.path, []byte("1"), 0600))
+	first := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: first}
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(first, got)
+
+	require.NoError(os.WriteFile(c.path, []byte("22"), 0600))
+	got, err = c.get()
+	require.NoError(err)
+	require.Equal(first, got)
+	second := idToken(fmt.Sprintf(`{"exp":%d,"email":"kim@example.com"}`, c.clock.Add(time.Hour).Unix()))
+	c.finish(fetchResult{token: second})
+	got, err = c.get()
+	require.NoError(err)
+	require.Equal(second, got)
+}
+
+func TestTokenCache_CallerKeepsItsDeadline(t *testing.T) {
+	require := require.New(t)
+	c := newCacheTest(t)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err := c.Token(ctx)
+	require.Equal(codes.DeadlineExceeded, status.Code(err))
+
+	// The refresh goes on, and the next caller gets its result.
+	token := idTokenFor(c.clock, time.Hour)
+	c.finish(fetchResult{token: token})
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(token, got)
+	require.Equal(1, c.fetches)
+}
+
+func TestTokenCache_OneRefreshForAllCallers(t *testing.T) {
+	c := newCacheTest(t)
+	errs := make(chan error)
+	for range 10 {
+		go func() {
+			_, err := c.Token(t.Context())
+			errs <- err
+		}()
+	}
+	c.results <- fetchResult{token: idTokenFor(c.clock, time.Hour)}
+	for range 10 {
+		require.NoError(t, <-errs)
+	}
+	require.Equal(t, 1, c.fetches)
+}
+
+func TestTokenLifetime(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	for _, tt := range []struct {
+		name  string
+		token string
+		want  time.Duration
+		err   bool
+	}{
+		{name: "new", token: idTokenFor(now, time.Hour), want: time.Hour},
+		{name: "from a cache", token: idTokenFor(now.Add(-50*time.Minute), time.Hour), want: 10 * time.Minute},
+		{name: "no issue time", token: idToken(fmt.Sprintf(`{"exp":%d}`, now.Unix()+60)), want: time.Minute},
+		{name: "slow local clock", token: idTokenFor(now.Add(3*time.Hour), time.Hour), want: time.Hour},
+		{name: "fast local clock", token: idTokenFor(now.Add(-3*time.Hour), time.Hour), want: retryPause},
+		{name: "no expiry", token: idToken(`{}`), err: true},
+		{name: "not a token", token: "secret", err: true},
+		{name: "bad payload", token: "secret.secret.secret", err: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tokenLifetime(tt.token, now)
+			require.Equal(t, tt.want, got)
+			if tt.err {
+				var tokenErr *tokenError
+				require.ErrorAs(t, err, &tokenErr)
+				require.Equal(t, codes.Unauthenticated, tokenErr.code)
+				require.NotContains(t, err.Error(), "secret")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

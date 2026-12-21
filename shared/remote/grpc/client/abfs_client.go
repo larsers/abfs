@@ -20,6 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
@@ -81,6 +84,19 @@ func (c *ABFSClient) Close() error {
 
 func (c *ABFSClient) HealthCheck(ctx context.Context, service string) error {
 	return c.cm.healthCheck(service)
+}
+
+// CheckLogin returns an error if the login has ended, is missing or can't be used. It returns nil if that can't
+// be found out now, for example without a network.
+func (c *ABFSClient) CheckLogin(ctx context.Context) error {
+	if c.cm.tokenSource == nil {
+		return nil
+	}
+	_, err := c.cm.tokenSource.Token(ctx)
+	if status.Code(err) != codes.Unauthenticated {
+		return nil
+	}
+	return err
 }
 
 // Headers implements remote.RemoteProvider.
