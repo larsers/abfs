@@ -274,8 +274,8 @@ func (c *HttpClient) SearchRefs(server string, project string, refPrefix string,
 }
 
 // RefUser returns the name for the refs of this user below refs/abfs/*/user/, or an empty string if
-// the server has no roles. With offlineOK, cacheman does not wait for a server that is away. It then
-// returns an older answer, or an empty string if it has none.
+// the server has no roles. With offlineOK, cacheman waits for at most 2 seconds, and only once if the
+// server is away. It then returns an older answer, or an empty string if it has none.
 func (c *HttpClient) RefUser(offlineOK bool) (string, error) {
 	var name string
 	err := c.getJSON(fmt.Sprintf("/ref-user?offline-ok=%t", offlineOK), &name)

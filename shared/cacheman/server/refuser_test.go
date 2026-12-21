@@ -22,7 +22,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -120,13 +122,65 @@ func TestRefUser_Error(t *testing.T) {
 	requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
 }
 
-func TestRefUser_UnreachableServer(t *testing.T) {
+func TestRefUser_BeforeHealthCheck(t *testing.T) {
 	client := &mockWhoAmIClient{reply: kimReply}
 	c := newRefUserCacheman(client)
 	c.serverReachable.Store(false)
-	requireRefUser(t, c, "?offline-ok=true", "")
-	require.Zero(t, client.calls, "a mount must not wait for a server that is away")
-	requireRefUser(t, c, "", "kim=example.com")
+	requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
+
+	// An old answer is good enough while the server is away.
+	expireRefUser(c)
+	requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
+	require.Equal(t, 1, client.calls)
+}
+
+// hangingClient is connected to a server that does not answer.
+type hangingClient struct {
+	ABFSClient
+	calls atomic.Int32
+}
+
+func (m *hangingClient) WhoAmI(ctx context.Context) (string, error) {
+	m.calls.Add(1)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestRefUser_MountsShareTheFirstQuestion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &hangingClient{}
+		c := newRefUserCacheman(client)
+		c.serverReachable.Store(false)
+
+		start := time.Now()
+		names := make(chan string, 10)
+		for range cap(names) {
+			go func() {
+				name, _ := c.refUser(t.Context(), true)
+				names <- name
+			}()
+		}
+		for range cap(names) {
+			require.Empty(t, <-names)
+		}
+		require.Equal(t, refUserTimeout, time.Since(start))
+		requireRefUser(t, c, "?offline-ok=true", "")
+		require.Equal(t, refUserTimeout, time.Since(start), "a later mount waits again")
+		require.EqualValues(t, 1, client.calls.Load())
+
+		c.serverReachable.Store(true)
+		c.setABFSClient(&mockWhoAmIClient{reply: kimReply})
+		requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
+	})
+}
+
+func TestRefUser_WaitsForTheClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRefUserCacheman(&localOnlyClient{})
+		c.serverReachable.Store(false)
+		time.AfterFunc(refUserTimeout/2, func() { c.setABFSClient(&mockWhoAmIClient{reply: kimReply}) })
+		requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
+	})
 }
 
 func TestRefUser_Timeout(t *testing.T) {

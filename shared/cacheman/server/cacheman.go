@@ -178,6 +178,8 @@ type CacheMan struct {
 	healthStatusCode     atomic.Int32
 	serverReachable      atomic.Bool // whether the last health check reached the ABFS server, or is bypassed
 	lastRefUser          atomic.Pointer[refUserAnswer]
+	refUserGroup         singleflight.Group
+	refUserAsked         ABFSClient // was asked before a health check passed, see refUserOffline
 	healthCheckGroup     singleflight.Group
 	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
 	healthCheckTrigger   chan struct{}

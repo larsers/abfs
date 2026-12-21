@@ -27,6 +27,7 @@ const (
 	refUserTTL = time.Minute
 	// refUserTimeout is for callers that can do without an answer.
 	refUserTimeout = 2 * time.Second
+	refUserPoll    = 20 * time.Millisecond
 )
 
 // refUserAnswer is the last answer of a server.
@@ -38,47 +39,82 @@ type refUserAnswer struct {
 }
 
 // refUser returns the name for the personal refs of this user, or an empty string if the server has
-// no roles. With offlineOK, it does not wait for a server that is away. It then returns an older
-// answer, or an empty string if there is none.
+// no roles. With offlineOK, it waits for at most refUserTimeout, and not at all if the server is known
+// to be away. It then returns an older answer, or an empty string if there is none.
 func (c *CacheMan) refUser(ctx context.Context, offlineOK bool) (string, error) {
 	servers := c.config.EffectiveRemoteServers()
 	if c.config.RBEAsCAS || len(servers) == 0 {
 		return "", nil
 	}
+	if offlineOK {
+		// Mounts that start together share one question.
+		name, _, _ := c.refUserGroup.Do("", func() (any, error) { return c.refUserOffline(servers), nil })
+		return name.(string), nil
+	}
 	client := c.remoteClient()
-	last := c.lastRefUser.Load()
 	// Another client has other servers or login settings.
-	current := last != nil && last.client == client
-	if current && time.Since(last.time) < refUserTTL {
+	if last := c.lastRefUser.Load(); last != nil && last.client == client && time.Since(last.time) < refUserTTL {
 		return last.name, nil
 	}
-
-	name, err := c.askRefUser(ctx, client, offlineOK)
-	switch {
-	case err == nil:
-		c.lastRefUser.Store(&refUserAnswer{name: name, servers: servers, client: client, time: time.Now()})
-		return name, nil
-	case !offlineOK:
-		return "", err
-	case current:
-		return last.name, nil
-	case last != nil && last.name != "" && slices.Equal(last.servers, servers):
-		c.printer.Printf("no answer about the name of this user, so the records of a new mount and the ref of a snapshot go to the OS user, and the server refuses them: %v\n", err)
-	}
-	return "", nil
+	return c.askRefUser(ctx, client, servers)
 }
 
-func (c *CacheMan) askRefUser(ctx context.Context, client ABFSClient, offlineOK bool) (string, error) {
+func (c *CacheMan) askRefUser(ctx context.Context, client ABFSClient, servers []string) (string, error) {
 	if _, ok := client.(*localOnlyClient); ok {
 		return "", errors.New("cacheman has not connected to the server yet")
 	}
-	if !offlineOK {
-		return remote.RefUser(ctx, client)
+	name, err := remote.RefUser(ctx, client)
+	if err != nil {
+		return "", err
 	}
-	if !c.serverReachable.Load() {
-		return "", errors.New("the server failed the last health check")
+	c.lastRefUser.Store(&refUserAnswer{name: name, servers: servers, client: client, time: time.Now()})
+	return name, nil
+}
+
+// refUserOffline is called by one caller at a time.
+func (c *CacheMan) refUserOffline(servers []string) string {
+	client := c.remoteClient()
+	last := c.lastRefUser.Load()
+	current := last != nil && last.client == client
+	if current && time.Since(last.time) < refUserTTL {
+		return last.name
 	}
-	ctx, cancel := context.WithTimeout(ctx, refUserTimeout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), refUserTimeout)
 	defer cancel()
-	return remote.RefUser(ctx, client)
+	var name string
+	err := errors.New("the server failed the last health check")
+	if c.serverReachable.Load() {
+		name, err = c.askRefUser(ctx, client, servers)
+	} else if !current && c.refUserAsked != client {
+		// Cacheman may have started just now, so that no health check has passed yet. A mount keeps its
+		// name for good, so this asks once anyway. If the server is away, later mounts don't wait again.
+		client = c.connectedClient(ctx)
+		c.refUserAsked = client
+		name, err = c.askRefUser(ctx, client, servers)
+	}
+	switch {
+	case err == nil:
+		return name
+	case current:
+		return last.name
+	case last != nil && last.name != "" && slices.Equal(last.servers, servers):
+		c.printer.Printf("no answer about the name of this user, so the records of a new mount and the ref of a snapshot go to the OS user, and the server refuses them: %v\n", err)
+	}
+	return ""
+}
+
+// connectedClient waits for the client that cacheman creates after its start, or until ctx is done.
+func (c *CacheMan) connectedClient(ctx context.Context) ABFSClient {
+	for {
+		client := c.remoteClient()
+		if _, ok := client.(*localOnlyClient); !ok {
+			return client
+		}
+		select {
+		case <-ctx.Done():
+			return client
+		case <-time.After(refUserPoll):
+		}
+	}
 }
