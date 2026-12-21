@@ -684,6 +684,8 @@ func (d *DAGSync) handle(m Message) {
 		if d.nodes[r.node.tag] == r.node && r.node.state == FailedState {
 			d.handleRetryFailedNode(r)
 		}
+	case *retryFailed:
+		d.handleRetryFailed()
 	case *runMaintenance:
 		d.maintain()
 	default:
@@ -1041,6 +1043,24 @@ func (d *DAGSync) handleRetryFailedNode(r *retryFailedNode) {
 	d.activate(n)
 }
 
+// handleRetryFailed leaves out the nodes that the server refused, which wait for their next retry or a new
+// request, and the nodes whose object is in no local store.
+func (d *DAGSync) handleRetryFailed() {
+	for _, n := range d.nodes {
+		if d.refused[n] || !n.missingSince.IsZero() {
+			continue
+		}
+		switch n.state {
+		case FailedState:
+			n.retries = 0
+			d.activate(n)
+		case RunningState:
+			// The try can have started before the server was back.
+			n.retries = 0
+		}
+	}
+}
+
 // addDependency sets up the dependency between parent n and child m.
 // It updates deps/revDeps and the degree of the parent if the child is already linked.
 // It's ok for nodes to be linked multiple times because we count links. Sometimes this is
@@ -1309,6 +1329,11 @@ func (d *DAGSync) Phony(priority RequestPriority, objects []entities.Hash, callb
 	r := &PhonyRequest{links: objects}
 	d.Send(&newRequest{request: r, priority: priority, callbacks: []Callback{callback}})
 	return r
+}
+
+// RetryFailed starts the failed uploads now instead of after their wait. Call it when the server can be reached again.
+func (d *DAGSync) RetryFailed() {
+	d.Send(&retryFailed{})
 }
 
 // idle() returns true iff every node is in a placeholder

@@ -382,3 +382,42 @@ func TestRefusedObject_NewWaitRetriesIt(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryFailed(t *testing.T) {
+	require := require.New(t)
+	g := newGraphDriver(nil)
+	push := func(digit string) *node {
+		h := testHash(digit)
+		g.handle(&newRequest{request: NewObjectRequest(h)})
+		n := g.nodes[h.String()]
+		g.handle(&requestLinked{node: n, oldType: "object"})
+		return n
+	}
+	away, refused, missing, running := push("1"), push("2"), push("3"), push("4")
+	unavailable := status.Error(codes.Unavailable, "unavailable")
+	for range 3 {
+		g.run(away.request, unavailable)
+		g.run(running.request, unavailable)
+		g.handle(&retryFailedNode{away})
+		g.handle(&retryFailedNode{running})
+	}
+	g.run(away.request, unavailable)
+	g.start(running.request)
+	g.run(refused.request, &remote.ErrPermissionDenied{Action: "writing objects"})
+	g.run(missing.request, entities.ErrNotExist)
+	require.Equal(4, away.retries)
+
+	g.handle(&retryFailed{})
+	require.Equal(QueuedState, away.state)
+	require.Zero(away.retries)
+	require.Equal(RunningState, running.state)
+	require.Equal(FailedState, refused.state)
+	require.Equal(FailedState, missing.state)
+
+	// A try that began before the server was back starts with the shortest wait again.
+	g.handle(&executed{node: running, err: unavailable})
+	require.Equal(1, running.retries)
+	buf := new(strings.Builder)
+	g.Validate(t.Context(), buf, time.Minute)
+	require.Equal("all good!\n", buf.String())
+}
