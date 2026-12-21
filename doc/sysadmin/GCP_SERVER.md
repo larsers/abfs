@@ -127,8 +127,7 @@ A server without `--auth-enabled` ignores tokens, so set up the clients and git-
 
    1. Start a second set of servers with TLS on another address or port. Give them the same database, tables, bucket and other flags, such as `--gc`, as the first set.
    2. Do step 2 on the clients and git-pushers, and add `--remote-servers <new address>:<port> --disable-tls=false` to the settings, and `--root-ca-file` if you use a private CA.
-   3. On each client, unmount all mounts that were made before the move. `abfs unmount` connects to the servers that the mount was made with. If they are gone, it unmounts, but fails to write the unmount record, and the garbage collector counts the mount as live for up to 14 days.
-   4. Stop the servers without TLS.
+   3. Stop the servers without TLS.
 
    With garbage collection, the collector refuses to condemn and delete while the number of server hosts differs from `--expected-replicas`. If the second set runs on other hosts, change `--expected-replicas` to the number of all hosts when you start them, and to the number of remaining hosts when you have stopped the first set. If you use `--max-replicas`, raise it for that time. See [Condemn mode](GCP_GC.md#condemn-mode).
 2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server. Run no builds on the client meanwhile, because cacheman uses the new settings at once and drops the uploads that are still in its queue:
