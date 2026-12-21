@@ -8,7 +8,7 @@ The core component is the `DAGSync` struct, which orchestrates the upload proces
 
 - **Automated Dependency Management**: Automatically discovers links between objects (e.g., a Tree object linking to Blobs or other Trees) and ensures dependencies are uploaded before the parent object.
 - **Concurrency**: Uploads objects in parallel using a configurable number of workers.
-- **Retries**: Automatically retries failed uploads with an exponential backoff. A new update of a ref retries the failed older updates that it waits for at once.
+- **Retries**: Automatically retries failed uploads with an exponential backoff. A new phony request or ref update retries the objects and older ref updates that it needs at once if the access rules of the server refused them before.
 - **Refused cache entries**: An `AddMapResult` that the access rules of the server refuse is dropped. A refused object or ref is retried like any other failure, and the refusal is passed to the callbacks of the requests that it blocks. A phony request is dropped after that, together with what was queued only for it.
 - **Maintenance**: Cleans up placeholder nodes that are no longer needed.
 

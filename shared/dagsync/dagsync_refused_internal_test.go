@@ -293,3 +293,92 @@ func TestRefusedRef_NewUpdateRetriesIt(t *testing.T) {
 	require.NoError(<-secondErrs)
 	require.NoError(<-thirdErrs)
 }
+
+func TestFailedRef_NewUpdateKeepsItsWait(t *testing.T) {
+	g := newGraphDriver(nil)
+	first := &PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/heads/main", Hash: testHash("1")}}}
+	second := &PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/heads/main", Hash: testHash("2")}}}
+	g.handle(&newRequest{request: first})
+	n := g.nodes[first.String()]
+	g.run(first, &remote.ErrPermissionDenied{Action: "writing refs"})
+	g.handle(&retryFailedNode{n})
+	g.run(first, status.Error(codes.Unavailable, "unavailable"))
+
+	g.handle(&newRequest{request: second, callbacks: []Callback{func(error) {}}})
+	require.Equal(t, FailedState, n.state)
+	require.Equal(t, 2, n.retries)
+	require.Equal(t, BlockedState, g.nodes[second.String()].state)
+}
+
+func TestRefusedObject_NewWaitRetriesIt(t *testing.T) {
+	refusal := &remote.ErrPermissionDenied{Action: "writing objects"}
+	tree, refused, away := testHash("1"), testHash("2"), testHash("3")
+	for _, tc := range []struct {
+		name string
+		// wait sends a request that needs the tree, and then what follows from it.
+		wait func(g graphDriver, r Request)
+		// queued is true if the tree is in the queue before that.
+		queued bool
+	}{
+		{name: "new tree", wait: func(g graphDriver, r Request) {
+			g.handle(&newRequest{request: r, callbacks: []Callback{func(error) {}}})
+			g.run(r, missing(tree))
+			g.link(tree, refused, away)
+		}},
+		{name: "server names the objects", wait: func(g graphDriver, r Request) {
+			g.handle(&newRequest{request: r, callbacks: []Callback{func(error) {}}})
+			g.run(r, missing(tree))
+			g.link(tree)
+			g.run(NewObjectRequest(tree), missing(refused, away))
+		}},
+		{name: "queued tree", queued: true, wait: func(g graphDriver, r Request) {
+			g.handle(&newRequest{request: r, callbacks: []Callback{func(error) {}}})
+		}},
+	} {
+		for _, r := range []Request{
+			&PhonyRequest{links: []entities.Hash{tree}},
+			&PutRefsRequest{refs: []entities.RefHash{{Ref: "refs/abfs/ws/user/kim=example.com/x", Hash: tree}}},
+		} {
+			t.Run(tc.name+" "+r.Type(), func(t *testing.T) {
+				require := require.New(t)
+				g := newGraphDriver(nil)
+				push := func(h entities.Hash) *node {
+					g.handle(&newRequest{request: NewObjectRequest(h), dropAfter: time.Hour, callbacks: []Callback{func(error) {}}})
+					return g.nodes[h.String()]
+				}
+				refusedNode, awayNode := push(refused), push(away)
+				g.handle(&requestLinked{node: refusedNode, oldType: "object"})
+				g.handle(&requestLinked{node: awayNode, oldType: "object"})
+				g.run(NewObjectRequest(refused), refusal)
+				g.run(NewObjectRequest(away), status.Error(codes.Unavailable, "unavailable"))
+
+				// Nobody waits for a push that may be dropped, or for a cache entry.
+				if tc.queued {
+					g.handle(&requestLinked{node: push(tree), links: []entities.Hash{refused, away}, oldType: "object"})
+				}
+				g.handle(&newRequest{request: &AddMapRequest{from: refused, to: away}, dropAfter: time.Hour, callbacks: []Callback{func(error) {}}})
+				require.Equal(FailedState, refusedNode.state)
+
+				tc.wait(g, r)
+				require.Equal(QueuedState, refusedNode.state)
+				require.Equal(FailedState, awayNode.state)
+				require.Equal(1, awayNode.retries)
+
+				// One request causes one try.
+				g.run(NewObjectRequest(refused), refusal)
+				require.Equal(FailedState, refusedNode.state)
+				require.Equal(1, refusedNode.retries)
+				require.Zero(g.queue.Len())
+				buf := new(strings.Builder)
+				g.Validate(t.Context(), buf, time.Minute)
+				require.Equal("all good!\n", buf.String())
+
+				g.handle(&retryFailedNode{refusedNode})
+				g.run(NewObjectRequest(refused), nil)
+				g.handle(&retryFailedNode{awayNode})
+				g.run(NewObjectRequest(away), nil)
+				require.Empty(g.refused)
+			})
+		}
+	}
+}

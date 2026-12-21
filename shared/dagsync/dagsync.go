@@ -169,6 +169,9 @@ type DAGSync struct {
 	// waiters is the number of nodes with callbacks.
 	waiters int
 
+	// refused has the nodes in FailedState whose last error was a refusal by the access rules of the server.
+	refused map[*node]bool
+
 	// refusedMaps counts the refused cache entries since the last log line about them.
 	refusedMaps         int
 	lastRefusal         error
@@ -244,6 +247,7 @@ func New(opts *DagSyncOpts) *DAGSync {
 		onPush:                 opts.OnPush,
 		nodes:                  make(map[string]*node),
 		lastRefNode:            make(map[string]*node),
+		refused:                make(map[*node]bool),
 		queue:                  NewPriorityQueue(),
 		stateCounts:            counts,
 		workersCount:           opts.WorkersCount,
@@ -456,6 +460,7 @@ func (d *DAGSync) transit(n *node, state NodeState) {
 		}
 	}
 	n.touch = time.Now()
+	delete(d.refused, n)
 	d.stateCounts[n.state][n.request.Type()]--
 	if n.state == QueuedState {
 		debugLog(d.logger, "transit %q - removing node from queue because old state was queued", n)
@@ -601,6 +606,7 @@ func (d *DAGSync) delete(n *node) {
 	if len(n.callbacks) > 0 {
 		d.waiters--
 	}
+	delete(d.refused, n)
 	delete(d.nodes, n.tag)
 }
 
@@ -731,10 +737,12 @@ func (d *DAGSync) handleNewRequest(r *newRequest) {
 	case FailedState:
 		n.retries = 0
 		d.activate(n)
+		d.retryRefused(n)
 		return
 	case HolderState:
 		// continue linking
 	default:
+		d.retryRefused(n)
 		return
 	}
 
@@ -804,16 +812,11 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 		d.addDependency(n, m)
 	}
 	// Serialize updates to the same ref so a newer update cannot execute before an older one.
-	hasOlder := false
 	for _, rk := range refKeys(n.request) {
 		if prev := d.lastRefNode[rk]; prev != nil && prev != n && d.nodes[prev.tag] == prev {
 			d.addDependency(n, prev)
-			hasOlder = true
 		}
 		d.lastRefNode[rk] = n
-	}
-	if hasOlder {
-		d.retryOlderUpdates(n)
 	}
 	for m, c := range n.revDeps {
 		m.degree += c
@@ -822,26 +825,51 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 		}
 	}
 	d.activate(n)
+	d.retryRefused(n)
 }
 
-// retryOlderUpdates starts the failed updates of refs that n waits for. Their next retry can be minutes
-// away, and the caller of n waits for an answer, for example after an admin gave the user a role.
-func (d *DAGSync) retryOlderUpdates(n *node) {
+// retryRefused starts the nodes below n that the server refused, if a caller waits for n. Their next
+// retry can be minutes away, and an admin may have given the user a role by now. It is called for new
+// requests and new links only, so a node that is refused again waits for its next retry.
+func (d *DAGSync) retryRefused(n *node) {
+	if len(d.refused) == 0 || !awaited(n) {
+		return
+	}
 	seen := map[*node]bool{n: true}
 	nodes := []*node{n}
 	for i := 0; i < len(nodes); i++ {
 		for m := range nodes[i].deps {
-			if _, isObject := m.request.(*PutObjectRequest); isObject || seen[m] {
+			if seen[m] {
 				continue
 			}
 			seen[m] = true
 			nodes = append(nodes, m)
-			if m.state == FailedState {
+			if d.refused[m] {
 				m.retries = 0
 				d.activate(m)
 			}
 		}
 	}
+}
+
+// awaited reports whether n is, or is needed by, a phony request or an update of a ref. The callbacks
+// of the other requests only report what became of them.
+func awaited(n *node) bool {
+	seen := map[*node]bool{n: true}
+	nodes := []*node{n}
+	for i := 0; i < len(nodes); i++ {
+		switch nodes[i].request.(type) {
+		case *PhonyRequest, *PutRefsRequest, *XchgRefsRequest:
+			return true
+		}
+		for m := range nodes[i].revDeps {
+			if !seen[m] {
+				seen[m] = true
+				nodes = append(nodes, m)
+			}
+		}
+	}
+	return false
 }
 
 func (d *DAGSync) cleanupNodeEdges(n *node) {
@@ -911,6 +939,7 @@ func (d *DAGSync) handleExecuted(e *executed) {
 		}
 		d.handleFailedExec(n, err)
 		if refused {
+			d.refused[n] = true
 			d.notifyBlocked(n, err)
 		}
 		return
@@ -1054,6 +1083,7 @@ func (d *DAGSync) handleMissingLinks(n *node, linkErr *remote.ErrObjectLinkValid
 	// we want to send node to blocked state instead of calling d.activate() because the dependencies might need time to get out
 	// of the placeholder state. activate() would try to retry the node immediately since the degree hasn't yet incremented
 	d.transit(n, BlockedState)
+	d.retryRefused(n)
 }
 
 // setDropAfter raises the wait of the requests for n that may be dropped to wait.

@@ -87,6 +87,20 @@ func (u *refusingUpdater) PutRefs(ctx context.Context, server, project string, r
 	return u.InMemoryServer.PutRefs(ctx, server, project, refs)
 }
 
+func (u *refusingUpdater) XchgRef(ctx context.Context, server, project, ref string, desired, current entities.Hash) error {
+	if err := u.call("refs"); err != nil {
+		return err
+	}
+	return u.InMemoryServer.XchgRef(ctx, server, project, ref, desired, current)
+}
+
+func (u *refusingUpdater) XchgRefs(ctx context.Context, server, project string, refs []entities.RefXchg) error {
+	if err := u.call("refs"); err != nil {
+		return err
+	}
+	return u.InMemoryServer.XchgRefs(ctx, server, project, refs)
+}
+
 func startSync(t *testing.T, updater dagsync.ABFSUpdater, accessor dagsync.ObjectAccessor, failCooldown time.Duration) *dagsync.DAGSync {
 	d := dagsync.New(&dagsync.DagSyncOpts{Updater: updater, Accessor: accessor, WorkersCount: 2})
 	d.FailCooldown = failCooldown
@@ -192,6 +206,12 @@ func TestRefusedObjectOrRefIsRetried(t *testing.T) {
 		{name: "ref", refused: "refs", send: func(d *dagsync.DAGSync) {
 			d.PutRefs("server", "project", []entities.RefHash{{Ref: "refs/heads/main", Hash: hash1}})
 		}},
+		{name: "exchange of a ref", refused: "refs", send: func(d *dagsync.DAGSync) {
+			d.XchgRef("server", "project", "refs/heads/main", hash1, entities.ZeroHash)
+		}},
+		{name: "exchange of refs", refused: "refs", send: func(d *dagsync.DAGSync) {
+			d.XchgRefs("server", "project", []entities.RefXchg{{Ref: "refs/heads/main", Desired: hash1}, {Ref: "refs/heads/dev", Desired: hash1}})
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -265,5 +285,35 @@ func TestRefusedPhonyLeavesTheQueue(t *testing.T) {
 
 	updater.allow(hash1.String())
 	require.NoError(t, wait(second.Hash))
+	waitForEmptyGraph(t, d)
+}
+
+// A user gets a role after the server refused a file that cacheman pushes by itself. The next save
+// of a workspace with that file must not wait for the next retry of the file.
+func TestSaveNeedsRefusedObject(t *testing.T) {
+	updater := newRefusingUpdater(map[string]error{hash1.String(): errRefused})
+	accessor := newTestAccessor()
+	accessor.blobs[hash1] = content1
+	snapshot := newObject(hash1)
+	accessor.objects[snapshot.Hash] = snapshot.Encoded
+	d := startSync(t, updater, accessor, time.Hour)
+
+	refusals := make(chan error, 10)
+	d.PutObjectOrDrop(hash1, entities.ObjectTypeBlob, time.Hour, func(err error) { refusals <- err })
+	require.ErrorIs(t, <-refusals, errRefused)
+	updater.allow(hash1.String())
+
+	saved := make(chan error, 10)
+	d.Phony(1, []entities.Hash{snapshot.Hash}, func(err error) {
+		if err == nil || abfsgrpc.IsAccessRefusal(err) {
+			saved <- err
+		}
+	})
+	select {
+	case err := <-saved:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the save waits for the next retry of the file")
+	}
 	waitForEmptyGraph(t, d)
 }
