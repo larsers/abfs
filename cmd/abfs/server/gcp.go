@@ -101,6 +101,12 @@ func (c *gcpCmd) run(ctx context.Context) error {
 	if err := c.validate(); err != nil {
 		return err
 	}
+	if err := c.checkAuthFlags(); err != nil {
+		return err
+	}
+	if err := c.openRoles(); err != nil {
+		return err
+	}
 	server, err := gcp.New(ctx, &gcp.NewServerOpts{
 		ProjectID:             c.project,
 		InstanceID:            c.instance,

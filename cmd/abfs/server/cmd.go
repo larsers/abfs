@@ -70,6 +70,9 @@ type serverCmd struct {
 	aclFile          string
 	authEnabled      bool
 	logSampleRate    float64
+
+	authFlagsChecked bool
+	roles            *authz.RolesFile
 }
 
 func NewCmd(rootCmd *root.RootCmd) *serverCmd {
@@ -142,11 +145,8 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
-	var roles *authz.RolesFile
-	if c.rolesFile != "" {
-		if roles, err = authz.OpenRolesFile(c.rolesFile); err != nil {
-			return fmt.Errorf("failed to load --roles-file %s: %w", c.rolesFile, err)
-		}
+	if err := c.openRoles(); err != nil {
+		return err
 	}
 
 	var aresProxy *aresgrpc.RandomConnMgr
@@ -178,7 +178,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
 		AuthAudiences:            c.authAudiences,
-		Roles:                    roles,
+		Roles:                    c.roles,
 		ProxyPrefixToConnManager: proxyMap,
 		MaxConnectionAge:         c.maxConnectionAge,
 		CertFile:                 c.tlsCertFile,
@@ -259,8 +259,19 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	return nil
 }
 
-// checkAuthFlags runs before the server listens, so that a mistake shows up at once.
+// checkAuthFlags runs before the server listens, so that a mistake shows up at once. The GCP server
+// calls it earlier, before it connects to its databases.
 func (c *serverCmd) checkAuthFlags() error {
+	if c.authFlagsChecked {
+		// The warnings are in the log already.
+		return nil
+	}
+	err := c.validateAuthFlags()
+	c.authFlagsChecked = err == nil
+	return err
+}
+
+func (c *serverCmd) validateAuthFlags() error {
 	switch {
 	case c.rolesFile != "" && !c.authEnabled:
 		return clierr.CLIErr("--roles-file needs --auth-enabled, because without it the server does not know its callers")
@@ -277,8 +288,20 @@ func (c *serverCmd) checkAuthFlags() error {
 	}
 	if err := authn.CheckAudiences(c.authAudiences); err != nil {
 		return clierr.CLIErr(`--auth-enabled needs a valid --auth-audience: %v.
-Put it after "server", because before it the flag is the one for clients. For example:
+In an abfs command, put it after "server", because before it the flag is the one for clients. For example:
   abfs server --auth-enabled --auth-audience https://abfs.example.com file-based`, err)
 	}
+	return nil
+}
+
+func (c *serverCmd) openRoles() error {
+	if c.rolesFile == "" || c.roles != nil {
+		return nil
+	}
+	roles, err := authz.OpenRolesFile(c.rolesFile)
+	if err != nil {
+		return fmt.Errorf("failed to load --roles-file %s: %w", c.rolesFile, err)
+	}
+	c.roles = roles
 	return nil
 }

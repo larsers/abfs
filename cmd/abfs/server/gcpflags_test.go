@@ -15,6 +15,11 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +59,52 @@ func TestGCPFlags_GCHooks(t *testing.T) {
 	for _, name := range []string{"cache-ttl", "gc-touch-interval"} {
 		require.True(t, fl.Lookup(name).Hidden, name)
 		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
+	}
+}
+
+// The flags for authentication and roles are checked before the server connects to Google Cloud. A
+// cache size that is not valid stops a server that accepts them, before it connects too.
+func TestGCPAuthFlags(t *testing.T) {
+	rolesFile := filepath.Join(t.TempDir(), "roles.yaml")
+	require.NoError(t, os.WriteFile(rolesFile, []byte("admin:\n  - user:kim@example.com\n"), 0600))
+	const flagsAccepted = "invalid headers cache size"
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+		wantLog string
+	}{
+		{name: "none", wantErr: flagsAccepted},
+		{name: "roles", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile}, wantErr: flagsAccepted},
+		{name: "no audience", args: []string{"--auth-enabled"}, wantErr: "--auth-enabled needs a valid --auth-audience"},
+		{name: "roles without authentication", args: []string{"--roles-file", rolesFile}, wantErr: "--roles-file needs --auth-enabled"},
+		{name: "roles without hash validation", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile, "--no-hash-validation"}, wantErr: "--roles-file can't be combined with --no-hash-validation"},
+		{name: "missing roles file", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file=missing.yaml"}, wantErr: "failed to load --roles-file missing.yaml"},
+		{name: "ACLs", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled"}, wantErr: flagsAccepted, wantLog: "Use --roles-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			store := []string{"--project=p", "--instance=i", "--bucket=b", "--headers-cache=-1"}
+
+			standalone := NewStandaloneGCPServerCmd(root.NewRootCommand())
+			fl := pflag.NewFlagSet("abfs-server", pflag.ContinueOnError)
+			standalone.RegisterFlags(fl)
+			require.NoError(t, fl.Parse(append(store, tc.args...)))
+			require.ErrorContains(t, standalone.Run(context.Background()), tc.wantErr)
+			require.Contains(t, logs.String(), tc.wantLog)
+
+			server := NewCmd(root.NewRootCommand())
+			fl = pflag.NewFlagSet("server", pflag.ContinueOnError)
+			server.RegisterFlags(fl)
+			require.NoError(t, fl.Parse(tc.args))
+			sub := &gcpCmd{serverCmd: server}
+			fl = pflag.NewFlagSet("gcp", pflag.ContinueOnError)
+			sub.RegisterFlags(fl)
+			require.NoError(t, fl.Parse(store))
+			require.ErrorContains(t, sub.Exec(context.Background(), fl), tc.wantErr)
+		})
 	}
 }
 
