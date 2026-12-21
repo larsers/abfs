@@ -137,6 +137,11 @@ func (c *Client) SearchRefs(server string, project string, refPrefix string, lim
 	return c.httpClient.SearchRefs(server, project, refPrefix, limit)
 }
 
+// RefUser is like HttpClient.RefUser.
+func (c *Client) RefUser(offlineOK bool) (string, error) {
+	return c.httpClient.RefUser(offlineOK)
+}
+
 func (c *Client) WaitIdle(timeout time.Duration) error {
 	return c.httpClient.WaitIdle(timeout)
 }

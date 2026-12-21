@@ -31,6 +31,8 @@ import (
 	"github.com/google/abfs/shared/instance"
 )
 
+var errNoRoute = errors.New("cacheman does not have this route")
+
 type HttpClient struct {
 	http *http.Client
 }
@@ -131,6 +133,9 @@ func (c *HttpClient) getJSON(path string, result any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("failed %s: %w", path, errNoRoute)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		var errString string
@@ -217,6 +222,18 @@ func (c *HttpClient) SearchRefs(server string, project string, refPrefix string,
 		result[i].Hash = entities.NewHash(ref.Hash)
 	}
 	return result, nil
+}
+
+// RefUser returns the name for the refs of this user below refs/abfs/*/user/, or an empty string if
+// the server has no roles. With offlineOK, cacheman does not wait for a server that is away. It then
+// returns an older answer, or an empty string if it has none.
+func (c *HttpClient) RefUser(offlineOK bool) (string, error) {
+	var name string
+	err := c.getJSON(fmt.Sprintf("/ref-user?offline-ok=%t", offlineOK), &name)
+	if errors.Is(err, errNoRoute) {
+		return "", nil
+	}
+	return name, err
 }
 
 func (c *HttpClient) WaitIdle(timeout time.Duration) error {

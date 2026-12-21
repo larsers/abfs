@@ -174,6 +174,8 @@ type CacheMan struct {
 	newARES              NewARESFunc
 	checkCredsFn         CheckCredsFunc
 	healthStatusCode     atomic.Int32
+	serverReachable      atomic.Bool // whether the last health check reached the ABFS server, or is bypassed
+	lastRefUser          atomic.Pointer[refUserAnswer]
 	healthCheckGroup     singleflight.Group
 	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
 	healthCheckTrigger   chan struct{}
@@ -2037,6 +2039,7 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 	}
 
 	if _, err := os.Stat(bypassFile); err == nil || c.config.LocalOnly {
+		c.serverReachable.Store(true)
 		c.setHealthStatusCode(0, "")
 		removeErrFiles()
 		return nil
@@ -2062,7 +2065,9 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 	} else if _, ok := c.abfsClient.(*localOnlyClient); ok {
 		errs = multierr.Append(errs, errors.New("remote client not initialized (running with local-only fallback)"))
 	} else {
-		if _, err := c.abfsClient.Version(checkCtx); err != nil {
+		_, err := c.abfsClient.Version(checkCtx)
+		c.serverReachable.Store(err == nil)
+		if err != nil {
 			errs = multierr.Append(errs, err)
 		}
 	}

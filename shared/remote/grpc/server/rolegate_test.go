@@ -185,6 +185,39 @@ func TestRoleGate_Audit(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestRefUser(t *testing.T) {
+	const domain = "example.com"
+	for _, tc := range []struct {
+		name, roles, email, hostedDomain string
+		want, wantErr                    string
+	}{
+		{name: "no roles file", email: "kim@example.com", hostedDomain: domain},
+		{name: "audit", roles: "audit: true\n" + testRoles, email: "kim@example.com", hostedDomain: domain},
+		{name: "writer", roles: testRoles, email: "Kim@example.com", hostedDomain: domain, want: "kim=example.com"},
+		{name: "ci", roles: testRoles, email: "build@ci.iam.gserviceaccount.com", want: "build=ci.iam.gserviceaccount.com"},
+		{name: "reader", roles: testRoles, email: "dashboard@tools.iam.gserviceaccount.com"},
+		{name: "no role", roles: testRoles, email: "kim@example.com"},
+		{name: "email without a name", roles: testRoles, email: "kim&sam@example.com", hostedDomain: domain, wantErr: `the email "kim&sam@example.com" has characters`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &GRPCServerOpts{Server: inmemory.New()}
+			if tc.roles != "" {
+				o.Roles = openRoles(t, tc.roles)
+			}
+			s := newAuthServer(t, o)
+			ctx := withToken(clientContext(t), s.token(testAudience, tc.email, tc.hostedDomain))
+			got, err := remote.RefUser(ctx, abfsgrpc.NewPBClient(pb.NewABFSClient(s.conn)))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestNewGRPCServer_RolesWithoutAuth(t *testing.T) {
 	_, err := NewGRPCServer(&GRPCServerOpts{Server: mockRemoteCloser{}, Roles: openRoles(t, testRoles)})
 	require.ErrorContains(t, err, "roles need authentication")
