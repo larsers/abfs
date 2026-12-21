@@ -16,6 +16,7 @@
 package reload
 
 import (
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -72,12 +73,30 @@ func (r *Reloader[T]) Get() T {
 		select {
 		case <-done:
 		case <-time.After(loadTimeout):
+			r.logSlow()
 		}
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.value
+}
+
+// logSlow warns about a load that is still running. There is no other one until it ends.
+func (r *Reloader[T]) logSlow() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loading {
+		r.logProblem(fmt.Sprintf("reading it takes more than %v", loadTimeout))
+	}
+}
+
+// logProblem logs once per problem, not once per minute. The caller holds the lock.
+func (r *Reloader[T]) logProblem(msg string) {
+	if msg != r.lastErr {
+		log.Printf("WARNING: failed to reload %s, still using the previous one: %s", r.name, msg)
+		r.lastErr = msg
+	}
 }
 
 func (r *Reloader[T]) reload() {
@@ -87,11 +106,7 @@ func (r *Reloader[T]) reload() {
 	defer r.mu.Unlock()
 	r.loading = false
 	if err != nil {
-		// Once per problem, not once per minute.
-		if msg := err.Error(); msg != r.lastErr {
-			log.Printf("WARNING: failed to reload %s, still using the previous one: %s", r.name, msg)
-			r.lastErr = msg
-		}
+		r.logProblem(err.Error())
 		return
 	}
 	if r.lastErr != "" {

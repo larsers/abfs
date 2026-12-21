@@ -15,6 +15,10 @@
 package reload
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +27,9 @@ import (
 
 func TestReloaderHangingLoad(t *testing.T) {
 	require := require.New(t)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	loads := 0
 	r, err := New("test", func() (int, error) {
 		loads++
@@ -47,7 +54,9 @@ func TestReloaderHangingLoad(t *testing.T) {
 	start = time.Now()
 	require.Equal(1, r.Get())
 	require.Less(time.Since(start), loadTimeout)
+	require.Equal(1, strings.Count(logs.String(), "WARNING: failed to reload test, still using the previous one: reading it takes more than 2s"))
 
 	close(unblock)
 	require.Eventually(func() bool { return r.Get() > 1 }, 10*time.Second, time.Millisecond)
+	require.Contains(logs.String(), "Reloaded test")
 }
