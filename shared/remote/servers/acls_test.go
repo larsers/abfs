@@ -17,7 +17,9 @@ package servers_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,7 @@ import (
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers"
+	"github.com/google/abfs/shared/remote/servers/filebased"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 	abfsstore "github.com/google/abfs/store"
 )
@@ -277,4 +280,44 @@ func TestACLServer_PutRefsCacheInvalidation(t *testing.T) {
 	hasAccess, err = evaluator.EvaluateMapACLs(adminEnt, remote.AuthWrite)
 	require.NoError(t, err)
 	require.True(t, hasAccess)
+}
+
+// failingRefsServer fails every read of refs, as a backend does during an outage.
+type failingRefsServer struct {
+	remote.RemoteCloser
+}
+
+func (s *failingRefsServer) GetRefs(context.Context, string, string, []string) ([]entities.Hash, error) {
+	return nil, errors.New("backend unavailable")
+}
+
+func TestLoadAndSetACLs_ReadError(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	writeFile := func(path, user string) string {
+		ent, err := remote.NewEntity(user)
+		require.NoError(err)
+		content, err := json.Marshal([]serverProjectACLs{{
+			Server:  "git.example",
+			Project: "platform/build",
+			ACLs:    []aclEntry{{Path: path, ACL: remote.ACL{Readers: []remote.Entity{ent}}}},
+		}})
+		require.NoError(err)
+		name := filepath.Join(t.TempDir(), "acls.json")
+		require.NoError(os.WriteFile(name, content, 0600))
+		return name
+	}
+	// A missing server is not an error, the first load creates it.
+	backend, err := filebased.New(t.TempDir())
+	require.NoError(err)
+	t.Cleanup(func() { _ = backend.Close() })
+	require.NoError(servers.LoadAndSetACLs(ctx, backend, writeFile("refs/heads/main.json", "user:kim@example.com")))
+	before, err := backend.GetRefs(ctx, "git.example", "platform/build", []string{remote.ACLRef})
+	require.NoError(err)
+
+	second := writeFile("refs/heads/dev.json", "user:sam@example.com")
+	require.ErrorContains(servers.LoadAndSetACLs(ctx, &failingRefsServer{backend}, second), "backend unavailable")
+	after, err := backend.GetRefs(ctx, "git.example", "platform/build", []string{remote.ACLRef})
+	require.NoError(err)
+	require.Equal(before, after, "the grant for main was overwritten")
 }
