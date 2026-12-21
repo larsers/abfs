@@ -33,7 +33,7 @@ Depending on your Android history, the full git-pusher source code run could tak
 Start the main CAS gRPC server with an existing backing directory.
 
 > [!WARNING]
-> This release is missing authentication and authorization. Anyone who has network access to the CAS server can read and write any data. Please ensure it is firewalled appropriately.
+> By default, the CAS server has no authentication or authorization. Anyone who has network access to it can read and write any data. Please ensure it is firewalled appropriately. The server can also [require authentication](#require-authentication).
 
 #### Choose a transport mode
 
@@ -43,7 +43,7 @@ You should choose a transport mode that satisfies your company's security requir
 | --- | --- | --- |
 | Traffic between clients, git-pushers, and CAS server | Encrypted and clients verify the server's identity | Plaintext |
 | Setup | A server certificate (ideally from a CA your clients already trust) | No certificates |
-| Client authentication/authorization | **None** (TLS doesn't identify clients) | **None** |
+| Client authentication/authorization | **None** by default (TLS doesn't identify clients). You can [require authentication](#require-authentication) | **None** by default. Authentication needs TLS to protect the tokens |
 
 Based on your selection, you will need to provide different initialization instructions to your developers or anyone else using an ABFS client. So you should decide before onboarding clients because existing clients would all need to modify their configuration.
 
@@ -106,6 +106,37 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE file-based --local-d
 ```
 
 </details>
+
+#### Require authentication
+
+With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. Only health checks need no token. It does not limit what a user with a valid token can read and write.
+
+Use this together with TLS. Without TLS, anyone on the network path can read a token and use it until it expires.
+
+Add these flags after `server` in the start command, with the audiences to accept separated by commas:
+
+```sh
+--auth-enabled --auth-audience https://abfs.example.com
+```
+
+The audience of a token says which service it was made for. What to list depends on the `auth-type` of your clients and git-pushers:
+
+* **gcpsa**: the value of `auth-audience` in the client configuration. This can be any string, such as the URL of your server, but don't use one that belongs to another service.
+* **gcpuser**: the OAuth client ID that was used to create the application default credentials of the user. `auth-audience` has no effect for these clients.
+
+> [!WARNING]
+> The audience keeps out tokens that were made for other services. It does not show that a user belongs to your company:
+>
+> * The owner of any Google Cloud project can get a token for any audience with a service account of that project.
+> * `gcloud` has a client ID of its own that all its users share. If you list it, the server accepts the `gcloud` login of any Google account.
+>
+> So keep the server firewalled as you would without authentication.
+
+If you don't know the values, start the server with `--auth-audience '*'` for a while. It then accepts tokens that were made for any service, and logs each different audience once (up to 100). Replace the `*` with the values you expect from your clients.
+
+The server needs outbound HTTPS access to `www.googleapis.com` to fetch the keys that verify the tokens. If a fetch fails, it logs a warning and uses the previous keys until they are 6 to 7 hours old. After that, calls fail with `identity provider unavailable`, and clients keep retrying file downloads for up to an hour. The clock of the server must be right to within a minute.
+
+The clients and git-pushers need `--auth-type`, and `--auth-audience` for gcpsa, before the `init` or `git-pusher` part of their commands below. To check the token of a client, run `abfs test-client who-am-i` on it.
 
 ### Configuration
 
@@ -240,7 +271,7 @@ This is run on the client you set up above.
 
 Every client running abfs has their own configuration file. This is written by their initial `abfs init` and can be viewed and edited with `abfs config` flags and subcommands. However, most clients connected to your CAS server should be using the same configuration, so we have this feature to manage most of the configuration centrally.
 
-Don't put `disable-tls`, `root-ca-file` or `tls-server-name` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
+Don't put `disable-tls`, `root-ca-file`, `tls-server-name`, `auth-type` or `auth-audience` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
 
 Replace the `manifest-server:` and any other needed values below for your setup. On your client machine, run the following:
 

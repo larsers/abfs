@@ -15,187 +15,24 @@
 package server
 
 import (
-	"context"
 	"fmt"
 	"log"
-	"strings"
-	"sync"
 	"time"
 
-	"cloud.google.com/go/auth/credentials/idtoken"
-	"github.com/jellydator/ttlcache/v3"
 	"github.com/mwitkow/grpc-proxy/proxy"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
-	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/grpc/authn"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 	"github.com/google/abfs/shared/remote/grpc/tlsconf"
 	"github.com/google/abfs/shared/remote/servers"
 )
-
-type tokenValidationResult struct {
-	payload *idtoken.Payload
-	err     error
-}
-
-var (
-	tokenCache               *ttlcache.Cache[string, tokenValidationResult]
-	tokenCacheOnce           sync.Once
-	tokenFlightGroup         singleflight.Group
-	underlyingTokenValidator = defaultTokenValidator
-	tokenValidator           = cachedTokenValidator
-	timeNow                  = time.Now
-)
-
-func initTokenCache() {
-	tokenCache = ttlcache.New(
-		ttlcache.WithCapacity[string, tokenValidationResult](10000),
-		ttlcache.WithDisableTouchOnHit[string, tokenValidationResult](),
-	)
-	go tokenCache.Start()
-}
-
-func defaultTokenValidator(ctx context.Context, token string) (*idtoken.Payload, error) {
-	return idtoken.Validate(ctx, token, "")
-}
-
-func cachedTokenValidator(ctx context.Context, token string) (*idtoken.Payload, error) {
-	tokenCacheOnce.Do(initTokenCache)
-
-	if item := tokenCache.Get(token); item != nil {
-		res := item.Value()
-		return res.payload, res.err
-	}
-
-	val, err, _ := tokenFlightGroup.Do(token, func() (interface{}, error) {
-		if item := tokenCache.Get(token); item != nil {
-			return item.Value(), nil
-		}
-
-		payload, err := underlyingTokenValidator(ctx, token)
-		res := tokenValidationResult{payload: payload, err: err}
-
-		var ttl time.Duration
-		if err == nil {
-			now := timeNow()
-			expiresAt := time.Unix(payload.Expires, 0)
-			ttl = expiresAt.Sub(now)
-			if ttl <= 0 {
-				return res, nil
-			}
-			if ttl > time.Hour {
-				ttl = time.Hour
-			}
-		} else {
-			ttl = 5 * time.Second
-		}
-
-		tokenCache.Set(token, res, ttl)
-		return res, nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-
-	res := val.(tokenValidationResult)
-	return res.payload, res.err
-}
-
-func validateToken(ctx context.Context) (*idtoken.Payload, error) {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return nil, status.Errorf(codes.Unauthenticated, "missing metadata")
-	}
-
-	authHeaders := md.Get("authorization")
-	if len(authHeaders) == 0 {
-		return nil, status.Errorf(codes.Unauthenticated, "missing authorization header")
-	}
-
-	authHeader := authHeaders[0]
-	if !strings.HasPrefix(authHeader, "Bearer ") {
-		return nil, status.Errorf(codes.Unauthenticated, "invalid authorization header format")
-	}
-
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	if token == "" {
-		return nil, status.Errorf(codes.Unauthenticated, "empty token")
-	}
-
-	payload, err := tokenValidator(ctx, token)
-	if err != nil {
-		return nil, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
-	}
-
-	email, _ := payload.Claims["email"].(string)
-	if email == "" {
-		return nil, status.Errorf(codes.Unauthenticated, "missing email claim in token")
-	}
-
-	verified, _ := payload.Claims["email_verified"].(bool)
-	if !verified {
-		return nil, status.Errorf(codes.Unauthenticated, "email %q is not verified", email)
-	}
-
-	return payload, nil
-}
-
-func authInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-	if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
-		return handler(ctx, req)
-	}
-	payload, err := validateToken(ctx)
-	if err != nil {
-		return nil, err
-	}
-	email, _ := payload.Claims["email"].(string)
-	user := remote.User{
-		Email:   email,
-		Subject: payload.Subject,
-	}
-	ctx = remote.NewContextWithUser(ctx, user)
-
-	return handler(ctx, req)
-}
-
-func authStreamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
-		return handler(srv, ss)
-	}
-	payload, err := validateToken(ss.Context())
-	if err != nil {
-		return err
-	}
-	email, _ := payload.Claims["email"].(string)
-	user := remote.User{
-		Email:   email,
-		Subject: payload.Subject,
-	}
-	ctx := remote.NewContextWithUser(ss.Context(), user)
-
-	return handler(srv, &headerServerStream{ServerStream: ss, ctx: ctx})
-}
-
-// headerServerStream wraps grpc.ServerStream to replace the context.
-type headerServerStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-// Context returns the wrapped context.
-func (h *headerServerStream) Context() context.Context {
-	return h.ctx
-}
 
 // GRPCServerOpts contains the options for creating a new gRPC server.
 type GRPCServerOpts struct {
@@ -218,6 +55,9 @@ type GRPCServerOpts struct {
 
 	// AuthEnabled allows enabling authentication interceptors.
 	AuthEnabled bool
+	// AuthAudiences are the audiences of the ID tokens to accept, needed with AuthEnabled. "*"
+	// accepts a token made for any service.
+	AuthAudiences []string
 
 	ExtraServerOpts []grpc.ServerOption
 }
@@ -248,8 +88,12 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 
 	needAuth := o.AuthEnabled
 	if needAuth {
-		unaryInterceptors = append(unaryInterceptors, authInterceptor)
-		streamInterceptors = append(streamInterceptors, authStreamInterceptor)
+		unaryAuth, streamAuth, err := authn.Interceptors(o.AuthAudiences)
+		if err != nil {
+			return nil, fmt.Errorf("failed to enable authentication: %w", err)
+		}
+		unaryInterceptors = append(unaryInterceptors, unaryAuth)
+		streamInterceptors = append(streamInterceptors, streamAuth)
 		fmt.Println("Auth interceptors enabled.")
 	}
 

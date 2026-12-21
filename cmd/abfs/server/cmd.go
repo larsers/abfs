@@ -34,6 +34,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/grpc/authn"
 	"github.com/google/abfs/shared/remote/grpc/server"
 	"github.com/google/abfs/shared/remote/servers"
 )
@@ -49,6 +50,7 @@ type serverCmd struct {
 	aresEnabled      bool
 	tlsCertFile      string
 	tlsKeyFile       string
+	authAudiences    []string
 	aclEnabled       bool
 	aclFile          string
 	authEnabled      bool
@@ -80,6 +82,7 @@ func (c *serverCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVar(&c.aresEnabled, "ares-enabled", false, fmt.Sprintf("Polls the hashpath %q for the list of ARES servers to proxy to", aresgrpc.ConfigARESServersHashPath))
 	fl.StringVar(&c.tlsCertFile, "tls-cert-file", "", "Path to the TLS certificate file")
 	fl.StringVar(&c.tlsKeyFile, "tls-key-file", "", "Path to the TLS key file")
+	fl.StringSliceVar(&c.authAudiences, "auth-audience", nil, "The comma-separated audiences of the ID tokens to accept with --auth-enabled: the auth-audience of clients with auth-type gcpsa, and the OAuth client ID of the application default credentials of clients with auth-type gcpuser. '*' accepts a token made for any service")
 	fl.BoolVar(&c.aclEnabled, "acl-enabled", false, "Enable reference authorization")
 	fl.StringVar(&c.aclFile, "acl-file", "", "Path to a JSON file containing initial ACLs to set on the server")
 	fl.BoolVar(&c.authEnabled, "auth-enabled", false, "Enable user authentication interceptors")
@@ -98,6 +101,10 @@ func (c *serverCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) error {
+	if err := c.checkAuthFlags(); err != nil {
+		return err
+	}
+
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", c.port))
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
@@ -131,6 +138,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	}
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
+		AuthAudiences:            c.authAudiences,
 		ProxyPrefixToConnManager: proxyMap,
 		MaxConnectionAge:         c.maxConnectionAge,
 		CertFile:                 c.tlsCertFile,
@@ -171,4 +179,20 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 
 	log.Printf("server listening at %v serving", lis.Addr())
 	return s.Serve(lis)
+}
+
+// checkAuthFlags runs before the server listens, so that a mistake shows up at once.
+func (c *serverCmd) checkAuthFlags() error {
+	if !c.authEnabled {
+		if len(c.authAudiences) > 0 {
+			log.Printf("WARNING: --auth-audience has no effect without --auth-enabled, the server accepts calls without a token")
+		}
+		return nil
+	}
+	if err := authn.CheckAudiences(c.authAudiences); err != nil {
+		return clierr.CLIErr(`--auth-enabled needs a valid --auth-audience: %v.
+Put it after "server", because before it the flag is the one for clients. For example:
+  abfs server --auth-enabled --auth-audience https://abfs.example.com file-based`, err)
+	}
+	return nil
 }
