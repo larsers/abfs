@@ -108,6 +108,9 @@ func (c *wsCmd) printShort(wsStatus binding.WorkspaceStatus) {
 		status = " (conflicted)"
 	}
 	fmt.Printf("Workspace: %s%s\n", wsStatus.Name, status)
+	if wsStatus.LastSyncError != "" {
+		fmt.Printf("Last save failed: %s\n", wsStatus.LastSyncError)
+	}
 }
 
 func (c *wsCmd) printLong(wsStatus binding.WorkspaceStatus) {
@@ -129,5 +132,8 @@ func (c *wsCmd) printLong(wsStatus binding.WorkspaceStatus) {
 		}
 	}
 	_, _ = fmt.Fprintf(w, "Last Update:\t%s\n", wsStatus.LastUpdate)
+	if wsStatus.LastSyncError != "" {
+		_, _ = fmt.Fprintf(w, "Last Save Failed:\t%s\n", wsStatus.LastSyncError)
+	}
 	_, _ = fmt.Fprintf(w, "Snapshot Hash:\t%s\n", wsStatus.LastSnapshot)
 }
