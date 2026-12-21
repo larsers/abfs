@@ -307,7 +307,7 @@ func (c *unmountCmd) run(ctx context.Context, mountPoint string) error {
 			}
 
 			cmdline = bytes.Trim(cmdline, "\x00")
-			escaped := shellescape.QuoteCommand(strings.Split(string(cmdline), "\x00"))
+			escaped := shellescape.QuoteCommand(args.HidePassword(strings.Split(string(cmdline), "\x00")))
 			fmt.Printf("  %-10d %s\n", p, escaped)
 		}
 		fmt.Println("Try again with the `--kill` flag if you want to kill these processes.")
