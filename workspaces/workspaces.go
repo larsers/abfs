@@ -23,29 +23,88 @@ import (
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/user"
 )
 
 type Workspaces struct {
-	User     string
-	Store    entities.CASStore
-	Cacheman *client.Client
+	// user is the name that owns the workspaces, or empty before the first call of User.
+	user      string
+	Store     entities.CASStore
+	Cacheman  *client.Client
+	LocalOnly bool
 }
 
-func userName() string {
+func NewWorkspaces(store entities.CASStore, cacheman *client.Client, localOnly bool) *Workspaces {
+	return &Workspaces{
+		Store:     store,
+		Cacheman:  cacheman,
+		LocalOnly: localOnly,
+	}
+}
+
+// userName returns what ask returns, or the OS user if the server has no names of its own.
+func userName(localOnly bool, ask func() (string, error)) (string, error) {
+	if !localOnly {
+		name, err := ask()
+		if err != nil {
+			return "", fmt.Errorf("failed to ask the server for the name of this user: %w", err)
+		}
+		if name != "" {
+			return name, nil
+		}
+	}
 	currUser, err := user.CurrentUser()
 	if err != nil {
-		panic(fmt.Errorf("failed to get the current user: %w", err))
+		return "", fmt.Errorf("failed to get the current user: %w", err)
 	}
-	return currUser.Username
+	return currUser.Username, nil
 }
 
-func NewWorkspaces(store entities.CASStore, cacheman *client.Client) *Workspaces {
-	return &Workspaces{
-		User:     userName(),
-		Store:    store,
-		Cacheman: cacheman,
+// RecordUserName returns the name for the records of a new mount. A mount has to work while the
+// server is away, so it takes the OS user if there is no answer. That can't harm the records of
+// others: each mount has a ref of its own, and a server with roles refuses it.
+func RecordUserName(localOnly bool, cacheman *client.Client) (string, error) {
+	return userName(localOnly, func() (string, error) {
+		// Without cacheman there is no answer either.
+		name, _ := cacheman.RefUser(true)
+		return name, nil
+	})
+}
+
+// User returns the name that owns the workspaces in refs/abfs/ws/user/. The first call asks for it,
+// and later ones return the same name. After an error, the caller must not take the OS user, because
+// that can be the workspace of someone else.
+func (s *Workspaces) User() (string, error) {
+	if s.user != "" {
+		return s.user, nil
 	}
+	ask := func() (string, error) { return s.Cacheman.RefUser(false) }
+	if store, ok := s.Store.(*remote.RemoteStore); ok {
+		// With --no-local-cache, there may be no cacheman.
+		ask = store.RefUser
+	}
+	name, err := userName(s.LocalOnly, ask)
+	if err != nil {
+		return "", err
+	}
+	s.user = name
+	return name, nil
+}
+
+// SetUserFromStatus takes the name from an attached workspace, whatever the server says now. An
+// older client left it out, and used the OS user.
+func (s *Workspaces) SetUserFromStatus(status binding.WorkspaceStatus) error {
+	if status.User != "" {
+		s.user = status.User
+		return nil
+	}
+	name, err := userName(true, nil)
+	if err != nil {
+		return err
+	}
+	s.user = name
+	return nil
 }
 
 func (s *Workspaces) StatusFromPath(path string) (binding.WorkspaceStatus, error) {
@@ -57,12 +116,19 @@ func (s *Workspaces) StatusFromPath(path string) (binding.WorkspaceStatus, error
 	return ReadStatus(root)
 }
 
-func (s *Workspaces) wsRef(wsName string) string {
-	return fmt.Sprintf("refs/abfs/ws/user/%s/%s", s.User, wsName)
+func (s *Workspaces) wsRef(wsName string) (string, error) {
+	name, err := s.User()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("refs/abfs/ws/user/%s/%s", name, wsName), nil
 }
 
 func (s *Workspaces) List() (map[string]entities.Hash, error) {
-	prefix := s.wsRef("")
+	prefix, err := s.wsRef("")
+	if err != nil {
+		return nil, err
+	}
 	refs, err := s.Store.SearchRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, prefix, 0)
 	if err != nil {
 		return nil, err
@@ -77,7 +143,10 @@ func (s *Workspaces) List() (map[string]entities.Hash, error) {
 }
 
 func (s *Workspaces) SnapshotHash(wsName string) (entities.Hash, error) {
-	ref := s.wsRef(wsName)
+	ref, err := s.wsRef(wsName)
+	if err != nil {
+		return entities.Hash{}, err
+	}
 	refs, err := s.Store.GetRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []string{ref})
 	if err != nil {
 		return entities.Hash{}, fmt.Errorf("failed to get workspace %s: %w", wsName, err)
@@ -89,6 +158,10 @@ func (s *Workspaces) SnapshotHash(wsName string) (entities.Hash, error) {
 }
 
 func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash) error {
+	ref, err := s.wsRef(wsName)
+	if err != nil {
+		return err
+	}
 	if !hash.IsZero() {
 		if err := s.Cacheman.WaitFor(0, 1.0, []entities.Hash{hash}); err != nil {
 			return err
@@ -96,7 +169,7 @@ func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash
 	}
 
 	if !prevHash.IsZero() {
-		refs, err := s.Cacheman.GetRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []string{s.wsRef(wsName)})
+		refs, err := s.Cacheman.GetRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []string{ref})
 		if err != nil {
 			return err
 		}
@@ -106,7 +179,7 @@ func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash
 	}
 	return s.Cacheman.PutRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []entities.RefHash{
 		{
-			Ref:  s.wsRef(wsName),
+			Ref:  ref,
 			Hash: hash,
 		},
 	}, true)

@@ -182,17 +182,64 @@ Before you turn this on, note that:
 1. Put `audit: true` into the file and start the server with `--roles-file`. The server then allows every call, and logs a warning about this at the start and once a day.
 2. Let everyone work as usual, and search the server log for `Would refuse`. The message names the user, the call and the missing role. For each user and missing role, the server logs the first call and then once a minute how many followed.
 
-   Lines about workspaces and about mount and build records are normal in the trial, for everyone who mounts. With roles, these belong to the email of a user, but the clients still use the OS user name. For example:
+   Lines about workspaces and about mount and build records are normal in the trial, for everyone who mounts. With roles, these belong to the email of a user, but the clients use the OS user name until you remove `audit: true`. For example:
 
    ```
    Would refuse without audit: true: permission denied on PutRefs of "refs/abfs/mount/user/kim/1766300000000000000" in project "abfs-meta": kim@example.com needs a ref below refs/abfs/mount/user/kim=example.com/, because other names belong to other users
    ```
 
    The same goes for `needs the role admin to read the workspaces and snapshots of others`. Don't make these users `admin`, because an admin can change everything.
+
+   Two of these cases do fail later: a client that is too old to know the names of a server with roles, and a CI job that mounts with `--ref-prefix user/<something>`. The records of the mounts show both. This lists the mounts of the last week:
+
+   ```sh
+   abfs test-client search-ref -p abfs-meta -r refs/abfs/mount/user |
+     awk -F'[ /]' -v since="$(date -d '7 days ago' +%s%N)" '$NF > since { print $2 }' |
+     while read -r hash; do abfs inspect -j "$hash"; done |
+     jq -r '[.ABFSVersion, .HostName, .UserName, .MetaRefPrefix] | @tsv' | sort -u
+   ```
+
+   Upgrade the clients whose version in the first column is older than the one that you installed. If the last column is not `user/` and the name in the third column, the mount used `--ref-prefix`. Change such a job to a prefix that doesn't start with `user/`, such as `ci/nightly`, and give its account the role `ci`.
 3. Add the missing accounts to the file. For example, for `Would refuse without audit: true: permission denied on PutObject: nightly@acme-ci.iam.gserviceaccount.com needs the role writer, ci or pusher`, add `user:nightly@acme-ci.iam.gserviceaccount.com` below `ci`.
-4. When only calls are left that you want to refuse, remove `audit: true`.
+4. When only calls are left that you want to refuse, [copy the workspaces](#move-workspaces-to-the-new-names) and remove `audit: true`.
 
 To add an account later, search the log for `Refused` in the same way. Refused calls don't appear in the request log.
+
+##### Move workspaces to the new names
+
+Without roles, and with `audit: true`, a workspace belongs to the OS user name on the client. When you remove `audit: true`, it belongs to the email of the user, in lower case and with `=` in place of `@`. Users then no longer see their old workspaces, so copy them right before that:
+
+1. Upgrade all clients and run `abfs cacheman wait -t 600 && abfs cacheman restart` on them, so that cacheman finishes its uploads before it stops. The server refuses the workspaces and the mount and build records of older clients, because they still use the OS user name.
+2. Ask everyone to run `abfs unmount --all`, and to wait with new mounts until you are done. A workspace keeps its name while it is attached to a mount, and so do the build records of the mount, so the server refuses what they save later. If a mount was forgotten, run `abfs ws detach` and `abfs ws attach -s local-wins <workspace>` in it after step 4. That saves its changes under the new name. In a mount of an older client this doesn't work, so copy the changes out of it.
+3. As a user with the role `admin`, copy the workspaces of each user. A copy replaces a workspace with the same name, so first check that there is nothing below the new name. This must print nothing:
+
+   ```sh
+   OLD=kim             # the OS user name
+   NEW=kim=example.com # the email with = in place of @
+   REFS=refs/abfs/ws/user
+   abfs test-client search-ref -s default-server -p abfs-meta -r "$REFS/$NEW"
+   ```
+
+   Then copy:
+
+   ```sh
+   abfs test-client search-ref -s default-server -p abfs-meta -r "$REFS/$OLD" |
+     sed -nE "s#^abfs-meta ([0-9a-f]+) $REFS/$OLD(/|\$)#\1 $REFS/$NEW\2#p" |
+     abfs test-client put-ref -s default-server -p abfs-meta
+   ```
+
+   `put-ref` skips a workspace with a space in its name and prints `expected a pair of hash and reference`. Its user can first make a copy with another name with `abfs ws clone`.
+4. Remove `audit: true`. After two minutes, `abfs ws list` shows the copies.
+
+If everyone has the same OS user name, as on many cloud workstations, `abfs ws list` shows the workspaces of all users before the change. Each user then has to tell you which ones are theirs. Copy them one at a time, for example with `OLD=user/feature-a` and `NEW=kim=example.com/feature-a`.
+
+If two OS users log in with the same account, their workspaces get the same new name. Don't copy both to `NEW=kim=example.com`, because then a workspace of one replaces one of the other. Copy those of the second user one at a time and rename them, for example with `OLD=build/feature-a` and `NEW=kim=example.com/build-feature-a`.
+
+Don't copy again after users have started to work with the new names, because that puts the old content back. The old names stay on the server, and only an admin can read them.
+
+If you stop using roles, or put `audit: true` back, the clients use the OS user name again, and users see their workspaces as they were before the copy. The newer work is still there, under the email. To bring it back, make the same copy with `OLD` and `NEW` exchanged. The check then prints the workspaces from before the copy, which the newer ones replace.
+
+On a machine that mounts right after cacheman has started, such as a CI node, wait for `abfs cacheman remote-ok` first. A mount also works without the server, but if cacheman doesn't know the name of the user yet, the mount takes the OS user name and the server refuses its records.
 
 ### Configuration
 

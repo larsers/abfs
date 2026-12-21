@@ -91,6 +91,7 @@ func (m *ActiveWS) GetStatus() *binding.WorkspaceStatus {
 	}
 	return &binding.WorkspaceStatus{
 		Name:          m.Name,
+		User:          m.workspaces.user,
 		Path:          m.Path,
 		Conflicts:     slices.Clone(m.lastLocal.Snapshot.Conflicts),
 		LastSyncError: lastSyncErr,

@@ -37,7 +37,9 @@ func (c *casfs) putWorkspace(wsName string, isNew bool, strategy binding.PutStra
 		return errors.New("an active workspace already exists")
 	}
 
-	wsHash, err := c.workspaces.SnapshotHash(wsName)
+	// A new one for each attach, so that it asks who owns the workspaces now.
+	ws := workspaces.NewWorkspaces(c.store, c.cacheman, c.LocalOnly)
+	wsHash, err := ws.SnapshotHash(wsName)
 	if err != nil {
 		if !entities.IsNotExist(err) {
 			return err
@@ -85,7 +87,7 @@ func (c *casfs) putWorkspace(wsName string, isNew bool, strategy binding.PutStra
 		Snapshot:     finalSnap,
 	}
 
-	active := workspaces.NewActive(wsName, c.mountPoint, newSnap, c.workspaces, c.snapshotService, c.mnt.CASFS())
+	active := workspaces.NewActive(wsName, c.mountPoint, newSnap, ws, c.snapshotService, c.mnt.CASFS())
 
 	var prevHash entities.Hash
 	if wsSnap != nil {
