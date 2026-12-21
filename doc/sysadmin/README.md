@@ -188,6 +188,15 @@ Google accounts keep working. For an email in one of the listed domains, the ser
 
 The server needs outbound HTTPS access to the issuer and to the host in `jwks_uri` of its configuration. On machines without a public address, use Cloud NAT, or set `HTTPS_PROXY` in the environment of the server. The server starts without the service and asks it when the first token comes. While the service is away, only its users are affected. If the settings are wrong, the server refuses the logins and logs the reason.
 
+Clients read the login from the application default credentials:
+
+* **gcpuser**: each user runs `gcloud auth application-default login`. Signing in to Cloud Workstations in the browser is not enough, because it gives no ID token.
+* **gcpsa on a VM**: the service account of the VM.
+* **gcpsa on GKE**: link the Kubernetes service account of the pod to a Google service account with the annotation `iam.gke.io/gcp-service-account`. Without the link there is no ID token.
+* **gcpsa outside Google Cloud**: a service account key, or a Workload Identity Federation file that was made with `--service-account`. Save it as `~/.config/gcloud/application_default_credentials.json` of the user who runs cacheman.
+
+cacheman and the git-pusher read a changed credentials file by themselves and need no restart. When a login has ended, `abfs cacheman remote-ok`, `abfs doctor` and `abfs mount` say which command to run.
+
 #### Give roles to users
 
 With `--roles-file`, the server refuses users without a role, and limits what the others can do. The flag needs `--auth-enabled` and names a YAML file on the server:

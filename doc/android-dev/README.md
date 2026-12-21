@@ -74,6 +74,8 @@ abfs --remote-servers $SERVER:50051 --disable-tls init
 
 If there are issues, you need to check `abfs cacheman tail` to debug and then can run `abfs cacheman restart` after attempting any fixes.
 
+If your server needs a Google login (`auth-type: gcpuser`), run `gcloud auth application-default login`. Your company can let this login end after some hours. `abfs cacheman remote-ok` then prints `Your Google login has ended` and the command to run. cacheman uses the new login by itself, without a restart. Until then, `abfs ws` shows that your workspace is not saved.
+
 ### Mount
 
 This will create a workspace named `dev` and mount it onto your machine. Any source changes you make will be persisted to the remote ABFS cache so you can unmount safely and remount at a later time. Replace `android-latest-release` with your branch name.
