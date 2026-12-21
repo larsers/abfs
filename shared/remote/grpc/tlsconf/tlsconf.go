@@ -31,7 +31,7 @@ import (
 
 // ServerCredentials returns credentials that present the certificate in certFile, a PEM file with
 // the server certificate followed by any intermediate certificates. New connections use a renewed
-// certificate at most reloadInterval after it was written.
+// certificate at most reload.Interval after it was written.
 func ServerCredentials(certFile, keyFile string) (credentials.TransportCredentials, error) {
 	// The process may change its directory before the files are read again.
 	certFile, err := filepath.Abs(certFile)

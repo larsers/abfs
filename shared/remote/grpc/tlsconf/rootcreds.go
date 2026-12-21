@@ -22,6 +22,8 @@ import (
 	"net"
 
 	"google.golang.org/grpc/credentials"
+
+	"github.com/google/abfs/shared/reload"
 )
 
 // reloadingRootCreds are client credentials that read the root CA file again when it changes. A
@@ -29,11 +31,11 @@ import (
 // server name is in the embedded credentials, from which gRPC takes the authority.
 type reloadingRootCreds struct {
 	credentials.TransportCredentials
-	roots *reloader[*x509.CertPool]
+	roots *reload.Reloader[*x509.CertPool]
 }
 
 func newReloadingRootCreds(rootCAFile, serverName string) (credentials.TransportCredentials, error) {
-	roots, err := newReloader(fmt.Sprintf("root CA file %s", rootCAFile), func() (*x509.CertPool, error) {
+	roots, err := reload.New(fmt.Sprintf("root CA file %s", rootCAFile), func() (*x509.CertPool, error) {
 		return loadCertPool(rootCAFile)
 	})
 	if err != nil {
@@ -47,7 +49,7 @@ func newReloadingRootCreds(rootCAFile, serverName string) (credentials.Transport
 
 // ClientHandshake implements credentials.TransportCredentials.
 func (c *reloadingRootCreds) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	creds := credentials.NewTLS(&tls.Config{RootCAs: c.roots.get()})
+	creds := credentials.NewTLS(&tls.Config{RootCAs: c.roots.Get()})
 	return creds.ClientHandshake(ctx, authority, rawConn)
 }
 

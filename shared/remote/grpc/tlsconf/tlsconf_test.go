@@ -40,6 +40,8 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+
+	"github.com/google/abfs/shared/reload"
 )
 
 // certFiles are the PEM files of a self-signed certificate, which is also its own root CA.
@@ -103,11 +105,11 @@ func TestFileCertReload(t *testing.T) {
 	cert, err := newFileCert(files.cert, files.key)
 	require.NoError(err)
 	now := time.Now()
-	cert.now = func() time.Time { return now }
+	cert.Now = func() time.Time { return now }
 
 	second := files.writeValid(t, "localhost")
 	require.Equal(first, cert.get().Leaf.SerialNumber, "read again before the interval")
-	now = now.Add(reloadInterval)
+	now = now.Add(reload.Interval)
 	require.Equal(second, cert.get().Leaf.SerialNumber)
 
 	// A certificate without its new key, as in the middle of a renewal.
@@ -118,49 +120,18 @@ func TestFileCertReload(t *testing.T) {
 	require.NoError(err)
 	require.NoError(os.WriteFile(files.key, oldKey, 0600))
 	for range 3 {
-		now = now.Add(reloadInterval)
+		now = now.Add(reload.Interval)
 		require.Equal(second, cert.get().Leaf.SerialNumber)
 	}
 	require.Equal(1, bytes.Count(logs.Bytes(), []byte("failed to reload")), "the same error is logged once")
 	require.NoError(os.WriteFile(files.key, newKey, 0600))
-	now = now.Add(reloadInterval)
+	now = now.Add(reload.Interval)
 	require.Equal(third, cert.get().Leaf.SerialNumber)
 	require.Contains(logs.String(), "Reloaded TLS certificate")
 
 	require.NoError(os.Remove(files.cert))
-	now = now.Add(reloadInterval)
+	now = now.Add(reload.Interval)
 	require.Equal(third, cert.get().Leaf.SerialNumber)
-}
-
-func TestReloaderHangingLoad(t *testing.T) {
-	require := require.New(t)
-	loads := 0
-	r, err := newReloader("test", func() (int, error) {
-		loads++
-		return loads, nil
-	})
-	require.NoError(err)
-	unblock := make(chan struct{})
-	r.load = func() (int, error) {
-		loads++
-		<-unblock
-		return loads, nil
-	}
-	now := time.Now()
-	r.now = func() time.Time { return now }
-
-	now = now.Add(reloadInterval)
-	start := time.Now()
-	require.Equal(1, r.get())
-	require.Less(time.Since(start), 5*loadTimeout)
-	// The first load still hangs, so there is no second one and no wait.
-	now = now.Add(reloadInterval)
-	start = time.Now()
-	require.Equal(1, r.get())
-	require.Less(time.Since(start), loadTimeout)
-
-	close(unblock)
-	require.Eventually(func() bool { return r.get() > 1 }, 10*time.Second, time.Millisecond)
 }
 
 // The files are found after the process changes its directory, as abfs does for a workspace mount.
@@ -172,13 +143,13 @@ func TestCredentialsRelativePath(t *testing.T) {
 	creds, err := ClientCredentials("127.0.0.1:1", filepath.Base(files.cert), "")
 	require.NoError(err)
 	roots := creds.(*reloadingRootCreds).roots
-	old := roots.get()
+	old := roots.Get()
 
 	t.Chdir(t.TempDir())
 	other := certFiles{cert: filepath.Base(files.cert), key: filepath.Base(files.key)}
 	other.writeValid(t, "127.0.0.1")
-	roots.now = func() time.Time { return time.Now().Add(reloadInterval) }
-	require.True(old.Equal(roots.get()), "read a file from the new directory")
+	roots.Now = func() time.Time { return time.Now().Add(reload.Interval) }
+	require.True(old.Equal(roots.Get()), "read a file from the new directory")
 }
 
 func TestFileCertExpiry(t *testing.T) {
@@ -220,7 +191,7 @@ func TestFileCertExpiresWhileInUse(t *testing.T) {
 	require.NoError(err)
 	require.Contains(logs.String(), "expires at")
 	require.NotContains(logs.String(), "expired at")
-	cert.now = func() time.Time { return now.Add(2 * time.Hour) }
+	cert.Now = func() time.Time { return now.Add(2 * time.Hour) }
 	cert.get()
 	require.Contains(logs.String(), "expired at")
 }
@@ -352,7 +323,7 @@ func TestClientRootReload(t *testing.T) {
 	pem, err := os.ReadFile(newFiles.cert)
 	require.NoError(err)
 	require.NoError(os.WriteFile(oldFiles.cert, pem, 0600))
-	creds.(*reloadingRootCreds).roots.now = func() time.Time { return time.Now().Add(reloadInterval) }
+	creds.(*reloadingRootCreds).roots.Now = func() time.Time { return time.Now().Add(reload.Interval) }
 	require.NoError(check(t, address, clone))
 }
 
