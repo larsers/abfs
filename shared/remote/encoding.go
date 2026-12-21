@@ -38,6 +38,18 @@ const (
 	EncodingLinks = "links"
 )
 
+// CheckUploadEncoding returns an error for an upload with an encoding that servers do not accept. Only
+// a server may answer with links. If it followed the links of an upload, it would read from URLs of the
+// caller, and the content behind them could change after the check.
+func CheckUploadEncoding(encoding string) error {
+	switch encoding {
+	case "", EncodingRaw, EncodingZStd:
+		return nil
+	default:
+		return &ErrInvalidArgument{Reason: fmt.Sprintf("unsupported encoding %q of an upload", encoding)}
+	}
+}
+
 func NewZStdContentReader(content []byte) ContentReadCloser {
 	compressed, _ := zstd.Compress(content)
 	return &ContentReader{

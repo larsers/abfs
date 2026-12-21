@@ -24,11 +24,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -788,6 +791,37 @@ func TestPutObject_FailureBeforeAddObjectRemovesContent(t *testing.T) {
 	err := s.PutObject(ctx, key, remote.NewContentReader(io.NopCloser(bytes.NewReader(content)), remote.EncodingRaw))
 	require.ErrorContains(err, "expected hash")
 	require.Eventually(func() bool { return rec.removedCount() == 1 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestPutObject_RefusesEncoding(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	s, _ := createTestServerWithCASDB(t)
+	content := []byte("blob 11\x00hello again")
+	stored := objects.HashBlobBytes([]byte("hello again"))
+	require.NoError(s.PutObject(ctx, stored, remote.NewZStdContentReader(content)))
+
+	var requests atomic.Int32
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(content)
+	}))
+	defer web.Close()
+	links, err := json.Marshal(remote.LinksContent{Encoding: remote.EncodingRaw, Links: []remote.ContentLink{
+		{LinkType: remote.LinkTypeURL, Size: uint64(len(content)), Content: web.URL},
+	}})
+	require.NoError(err)
+
+	for _, encoding := range []string{remote.EncodingLinks, "gzip"} {
+		for _, key := range []entities.Hash{stored, objects.HashBlobBytes([]byte("new"))} {
+			body := bytes.NewReader(links)
+			err := s.PutObject(ctx, key, remote.NewContentReader(io.NopCloser(body), encoding))
+			require.Equal(codes.InvalidArgument, clientCode(err), "%s: %v", encoding, err)
+			require.ErrorContains(err, encoding)
+			require.Equal(len(links), body.Len(), "the content was read")
+		}
+	}
+	require.Zero(requests.Load())
 }
 
 func TestSupportsLinksContent_OffUnlessEnabled(t *testing.T) {

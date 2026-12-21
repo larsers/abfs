@@ -545,6 +545,9 @@ func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.Cont
 // PutObject implements remote.RemoteProvider.
 func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) (retErr error) {
 	defer entities.CloseErrCheck(reader, &retErr)
+	if err := remote.CheckUploadEncoding(reader.Encoding()); err != nil {
+		return err
+	}
 	answer := s.gcHooks.startAnswer()
 	if err := s.gcHooks.checkHeartbeat(); err != nil {
 		return err

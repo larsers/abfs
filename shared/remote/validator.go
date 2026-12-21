@@ -60,7 +60,11 @@ func ExtractLinksOpt(value bool) ValidatorOpts {
 	return extractLinksOpt{value: value}
 }
 
+// NewValidator checks the content of an upload.
 func NewValidator(hash Hash, encoding string, opts ...ValidatorOpts) (*Validator, error) {
+	if err := CheckUploadEncoding(encoding); err != nil {
+		return nil, err
+	}
 
 	pr, pw := io.Pipe()
 	v := &Validator{
