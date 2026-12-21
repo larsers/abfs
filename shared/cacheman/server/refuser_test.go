@@ -15,6 +15,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -29,7 +31,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/google/abfs/shared/cacheman/protocol"
+	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
+	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 )
 
 type mockWhoAmIClient struct {
@@ -260,4 +266,53 @@ func TestRefUser_HealthBypass(t *testing.T) {
 	require.NoError(os.WriteFile(filepath.Join(statusDir, HealthBypassFileName), nil, 0644))
 	require.NoError(c.doCheckRemoteHealth())
 	requireRefUser(t, c, "?offline-ok=true", "kim=example.com")
+}
+
+// refusingRefsClient is connected to a server with roles that refuses every update of a ref.
+type refusingRefsClient struct {
+	ABFSClient
+	calls atomic.Int32
+}
+
+func (m *refusingRefsClient) WhoAmI(context.Context) (string, error) {
+	return kimReply, nil
+}
+
+func (m *refusingRefsClient) PutRefs(context.Context, string, string, []entities.RefHash) error {
+	m.calls.Add(1)
+	return abfsgrpc.WrapErrorInStatus(&remote.ErrPermissionDenied{Action: "PutRefs"})
+}
+
+func TestLogMisnamedMount(t *testing.T) {
+	c, server := newEvidenceCacheman(t)
+	client := &refusingRefsClient{ABFSClient: server}
+	c.abfsClient = client
+	c.config.RemoteServers = []string{"server:50051"}
+	printer := &bufferPrinter{}
+	c.printer = printer
+	c.setupDAGSync(context.Background(), c.config, true)
+	c.getSync().FailCooldown = time.Millisecond
+	logged := func(ref string) int {
+		printer.mu.Lock()
+		defer printer.mu.Unlock()
+		return strings.Count(printer.buf.String(), "The server refused the record "+ref+" of a mount, because the name of this user is kim=example.com.")
+	}
+	put := func(ref string) {
+		body, err := json.Marshal(protocol.PutRefsReq{Server: "s", Project: entities.ABFSMetaProject, Refs: []protocol.RefHash{{Ref: ref, Hash: entities.EmptyDirHash.String()}}})
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		c.httpHandler().ServeHTTP(w, httptest.NewRequest("POST", "http://localhost/put-refs", bytes.NewReader(body)))
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+
+	const own, other, osUser = "refs/abfs/mount/user/kim=example.com/1", "refs/abfs/build/user/kim/1", "refs/abfs/mount/user/kim/1"
+	put(own)
+	put(other)
+	put(osUser)
+	require.Eventually(t, func() bool { return logged(osUser) > 0 }, 10*time.Second, time.Millisecond)
+	calls := client.calls.Load()
+	require.Eventually(t, func() bool { return client.calls.Load() > calls+10 }, 10*time.Second, time.Millisecond)
+	require.Equal(t, 1, logged(osUser))
+	require.Zero(t, logged(own))
+	require.Zero(t, logged(other))
 }

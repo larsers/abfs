@@ -180,6 +180,7 @@ type CacheMan struct {
 	lastRefUser          atomic.Pointer[refUserAnswer]
 	refUserGroup         singleflight.Group
 	refUserAsked         ABFSClient // was asked before a health check passed, see refUserOffline
+	misnamedMounts       sync.Map   // the refs that logMisnamedMount logged
 	healthCheckGroup     singleflight.Group
 	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
 	healthCheckTrigger   chan struct{}
@@ -2829,18 +2830,19 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 		c.printer.Printf("PutRefs(server=%q, project=%q, refs=%v)\n", server, project, refHashes)
 	}
 
+	callbacks := c.refusedMountCallbacks(refHashes)
 	if !blocking {
-		sync.PutRefs(server, project, refHashes)
+		sync.PutRefs(server, project, refHashes, callbacks...)
 		return nil
 	}
 
 	done := make(chan error, 1)
-	sync.PutRefs(server, project, refHashes, func(err error) {
+	sync.PutRefs(server, project, refHashes, append(callbacks, func(err error) {
 		select {
 		case done <- err:
 		default:
 		}
-	})
+	})...)
 
 	csRefs := func() string {
 		refs := new(strings.Builder)

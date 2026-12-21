@@ -18,9 +18,13 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/google/abfs/shared/dagsync"
+	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 )
 
 const (
@@ -28,6 +32,8 @@ const (
 	// refUserTimeout is for callers that can do without an answer.
 	refUserTimeout = 2 * time.Second
 	refUserPoll    = 20 * time.Millisecond
+
+	userMountRefs = "refs/abfs/mount/user/"
 )
 
 // refUserAnswer is the last answer of a server.
@@ -117,4 +123,33 @@ func (c *CacheMan) connectedClient(ctx context.Context) ABFSClient {
 		case <-time.After(refUserPoll):
 		}
 	}
+}
+
+// refusedMountCallbacks returns the callback for an update of refs that can have the record of a mount.
+// The mount itself does not see the refusal, because it does not wait for the update.
+func (c *CacheMan) refusedMountCallbacks(refs []entities.RefHash) []dagsync.Callback {
+	i := slices.IndexFunc(refs, func(rh entities.RefHash) bool { return strings.HasPrefix(rh.Ref, userMountRefs) })
+	if i < 0 {
+		return nil
+	}
+	return []dagsync.Callback{func(err error) {
+		if abfsgrpc.IsAccessRefusal(err) {
+			c.logMisnamedMount(refs[i].Ref, err)
+		}
+	}}
+}
+
+// logMisnamedMount logs once per mount that its record is not below the name of this user, for example
+// because the server did not answer in time when it was mounted.
+func (c *CacheMan) logMisnamedMount(ref string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), refUserTimeout)
+	defer cancel()
+	name, nameErr := c.refUser(ctx, false)
+	if nameErr != nil || name == "" || strings.HasPrefix(ref, userMountRefs+name+"/") {
+		return
+	}
+	if _, logged := c.misnamedMounts.LoadOrStore(ref, true); logged {
+		return
+	}
+	c.printer.Printf("The server refused the record %s of a mount, because the name of this user is %s. The server GC may remove files that the mount needs. Unmount it and mount it again: %v\n", ref, name, err)
 }
