@@ -69,6 +69,7 @@ type connectionManager struct {
 
 	tokenSource     auth.TokenSource
 	rootCAFile      string
+	tlsServerName   string
 	disableTLS      bool
 	skipHealthCheck bool
 }
@@ -85,13 +86,14 @@ func (cm *connectionManager) AddBytesReceived(n int64) {
 	cm.lastReceived.Store(time.Now().UnixNano())
 }
 
-func newConnectionManager(servers []string, tokenSource auth.TokenSource, rootCAFile string, disableTLS bool, skipHealthCheck bool) (*connectionManager, error) {
+func newConnectionManager(servers []string, tokenSource auth.TokenSource, rootCAFile, tlsServerName string, disableTLS bool, skipHealthCheck bool) (*connectionManager, error) {
 	cm := &connectionManager{
 		clients:         make(map[string]remote.RemoteProvider, len(servers)),
 		conns:           make(map[string]*grpc.ClientConn, len(servers)),
 		hasher:          rendezvous.New(),
 		tokenSource:     tokenSource,
 		rootCAFile:      rootCAFile,
+		tlsServerName:   tlsServerName,
 		disableTLS:      disableTLS,
 		skipHealthCheck: skipHealthCheck,
 	}
@@ -120,6 +122,7 @@ func (cm *connectionManager) dial(servers []string) error {
 				ServerMinVersion: serverMinVersion,
 				TokenSource:      cm.tokenSource,
 				RootCAFile:       cm.rootCAFile,
+				TLSServerName:    cm.tlsServerName,
 				RetryPolicy:      retryPolicy,
 				DisableTLS:       cm.disableTLS,
 				SkipHealthCheck:  cm.skipHealthCheck,

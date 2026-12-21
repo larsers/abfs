@@ -15,9 +15,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -421,4 +424,22 @@ func TestTokenValidator_SingleflightStampede(t *testing.T) {
 
 	// Verify the underlying validator was executed EXACTLY once
 	assert.Equal(t, 1, callCount)
+}
+
+func TestNewGRPCServer_OnlyOneTLSFile(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	// The files are not read, the server runs without TLS as documented.
+	s, err := NewGRPCServer(&GRPCServerOpts{Server: mockRemoteCloser{}, CertFile: "missing.crt"})
+	require.NoError(t, err)
+	s.Stop()
+	require.Contains(t, buf.String(), "running without TLS")
+
+	buf.Reset()
+	s, err = NewGRPCServer(&GRPCServerOpts{Server: mockRemoteCloser{}})
+	require.NoError(t, err)
+	s.Stop()
+	require.Empty(t, buf.String())
 }

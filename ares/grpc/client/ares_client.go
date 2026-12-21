@@ -96,6 +96,7 @@ func NewARESClientWithOptions(o *ARESClientOpts) (*ARESClient, error) {
 		ServerMinVersion: serverMinVersion,
 		TokenSource:      tokenSource,
 		RootCAFile:       o.AuthInfo.RootCAFile,
+		TLSServerName:    o.AuthInfo.TLSServerName,
 		RetryPolicy:      retryPolicy,
 		DisableTLS:       o.AuthInfo.DisableTLS,
 		SkipHealthCheck:  o.SkipHealthCheck,

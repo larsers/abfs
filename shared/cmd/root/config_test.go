@@ -53,6 +53,7 @@ func TestConfigFromFlags(t *testing.T) {
 		"--rbe-instance", "rbe-inst",
 		"--rbe-remote", "rbe-rem",
 		"--disable-tls",
+		"--tls-server-name", "abfs.example",
 		"--eager-push",
 	}
 
@@ -118,6 +119,9 @@ func TestConfigFromFlags(t *testing.T) {
 
 	require.NotNil(overrides.DisableTLS)
 	require.True(*overrides.DisableTLS)
+
+	require.NotNil(overrides.TLSServerName)
+	require.Equal("abfs.example", *overrides.TLSServerName)
 
 	require.NotNil(overrides.EagerPush)
 	require.True(*overrides.EagerPush)

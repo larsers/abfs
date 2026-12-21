@@ -38,6 +38,7 @@ type Config struct {
 	AuthType            AuthType      `yaml:"auth-type,omitempty" json:",omitempty" desc:"Authentication type"`
 	AuthAudience        string        `yaml:"auth-audience,omitempty" json:",omitempty" desc:"Audience for authentication token"`
 	RootCAFile          string        `yaml:"root-ca-file,omitempty" json:",omitempty" desc:"Custom root CA certificate file path"`
+	TLSServerName       string        `yaml:"tls-server-name,omitempty" json:",omitempty" desc:"Name to expect in the server certificate instead of the remote server host"`
 	DisableTLS          bool          `yaml:"disable-tls,omitempty" json:",omitempty" desc:"Disable TLS for remote connections"`
 	RemoteReadOnly      bool          `yaml:"remote-read-only,omitempty" json:",omitempty" desc:"Run with read-only access to remote servers"`
 	PartialClone        bool          `yaml:"partial-clone,omitempty" json:",omitempty" desc:"Enable Git partial clone"`
@@ -108,6 +109,7 @@ type ConfigOptional struct {
 	AuthType            *AuthType      `yaml:"auth-type,omitempty" json:",omitempty"`
 	AuthAudience        *string        `yaml:"auth-audience,omitempty" json:",omitempty"`
 	RootCAFile          *string        `yaml:"root-ca-file,omitempty" json:",omitempty"`
+	TLSServerName       *string        `yaml:"tls-server-name,omitempty" json:",omitempty"`
 	DisableTLS          *bool          `yaml:"disable-tls,omitempty" json:",omitempty"`
 	RemoteReadOnly      *bool          `yaml:"remote-read-only,omitempty" json:",omitempty"`
 	PartialClone        *bool          `yaml:"partial-clone,omitempty" json:",omitempty"`

@@ -27,7 +27,9 @@ type AuthInfo struct {
 	Type       AuthType
 	Audience   string
 	RootCAFile string
-	DisableTLS bool
+	// TLSServerName is the name to expect in the server certificate, if not the host dialed.
+	TLSServerName string
+	DisableTLS    bool
 }
 
 const (

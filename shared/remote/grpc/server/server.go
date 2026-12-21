@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,6 @@ import (
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -38,6 +38,7 @@ import (
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
+	"github.com/google/abfs/shared/remote/grpc/tlsconf"
 	"github.com/google/abfs/shared/remote/servers"
 )
 
@@ -235,12 +236,14 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 
 	needTLS := o.CertFile != "" && o.KeyFile != ""
 	if needTLS {
-		creds, err := credentials.NewServerTLSFromFile(o.CertFile, o.KeyFile)
+		creds, err := tlsconf.ServerCredentials(o.CertFile, o.KeyFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load TLS credentials: %v", err)
 		}
 		serverOpts = append(serverOpts, grpc.Creds(creds))
 		fmt.Println("TLS enabled.")
+	} else if o.CertFile != "" || o.KeyFile != "" {
+		log.Printf("WARNING: running without TLS because only one of the certificate and key files is set")
 	}
 
 	needAuth := o.AuthEnabled

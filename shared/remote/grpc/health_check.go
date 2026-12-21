@@ -16,12 +16,11 @@ package grpc
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"log"
-	"os"
+	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/mod/semver"
@@ -32,6 +31,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 
+	"github.com/google/abfs/shared/remote/grpc/tlsconf"
 	"github.com/google/abfs/shared/remote/servers/auth"
 )
 
@@ -129,9 +129,11 @@ type GrpcDialOpts struct {
 	ServerMinVersion string
 	TokenSource      auth.TokenSource
 	RootCAFile       string
-	RetryPolicy      string
-	DisableTLS       bool
-	SkipHealthCheck  bool
+	// TLSServerName is the name to expect in the server certificate, by default the host in Address.
+	TLSServerName   string
+	RetryPolicy     string
+	DisableTLS      bool
+	SkipHealthCheck bool
 }
 
 type tokenSourceCreds struct {
@@ -153,6 +155,21 @@ func (t tokenSourceCreds) RequireTransportSecurity() bool {
 	return t.requireTLS
 }
 
+var plaintextTokenWarning sync.Once
+
+// isLoopback reports whether address is on this host, as with an ssh tunnel.
+func isLoopback(address string) bool {
+	if strings.HasPrefix(address, "unix:") {
+		return true
+	}
+	host, _, err := net.SplitHostPort(address[strings.LastIndex(address, "/")+1:])
+	if err != nil {
+		return false
+	}
+	// gRPC dials localhost if the host is empty.
+	return host == "" || host == "localhost" || net.ParseIP(host).IsLoopback()
+}
+
 // GrpcDialHealthy is like grpc.Dial but returns error on an unhealthy connection
 func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	byteCounter := &ByteCounter{o.BytesStatHandler}
@@ -172,27 +189,21 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	var creds credentials.TransportCredentials
 	if o.DisableTLS {
 		creds = insecure.NewCredentials()
-	} else if o.RootCAFile == "" {
-		// Use default system trust store
-		creds = credentials.NewClientTLSFromCert(nil, "")
 	} else {
-		// Use provided CA (useful for testing or internal CAs)
-		certBytes, err := os.ReadFile(o.RootCAFile)
+		var err error
+		creds, err = tlsconf.ClientCredentials(o.Address, o.RootCAFile, o.TLSServerName)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read root CA file: %v", err)
+			return nil, err
 		}
-		certPool := x509.NewCertPool()
-		if !certPool.AppendCertsFromPEM(certBytes) {
-			return nil, fmt.Errorf("failed to add root CA to pool")
-		}
-		creds = credentials.NewTLS(&tls.Config{
-			ServerName: strings.Split(o.Address, ":")[0], // Extract hostname from address
-			RootCAs:    certPool,
-		})
 	}
 	opts = append(opts, grpc.WithTransportCredentials(creds))
 
 	if o.TokenSource != nil {
+		if o.DisableTLS && !isLoopback(o.Address) {
+			plaintextTokenWarning.Do(func() {
+				log.Printf("WARNING: sending the auth token to %s without TLS, anyone on the network path can read it", o.Address)
+			})
+		}
 		perRPCAuth := tokenSourceCreds{
 			ts:         o.TokenSource,
 			requireTLS: !o.DisableTLS,

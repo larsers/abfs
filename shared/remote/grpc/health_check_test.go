@@ -15,7 +15,11 @@
 package grpc
 
 import (
+	"bytes"
+	"log"
 	"net"
+	"os"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,6 +27,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/google/abfs/shared/remote/servers/auth"
 )
 
 type mockTokenSource struct{}
@@ -119,3 +125,35 @@ type mockBytesStatHandler struct{}
 
 func (m mockBytesStatHandler) AddBytesSent(int64)     {}
 func (m mockBytesStatHandler) AddBytesReceived(int64) {}
+
+func TestGrpcDialHealthy_PlaintextTokenWarning(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	plaintextTokenWarning = sync.Once{}
+
+	dial := func(address string, ts auth.TokenSource, disableTLS bool) {
+		conn, err := GrpcDialHealthy(&GrpcDialOpts{
+			Address:          address,
+			BytesStatHandler: mockBytesStatHandler{},
+			TokenSource:      ts,
+			DisableTLS:       disableTLS,
+			SkipHealthCheck:  true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	}
+
+	dial("localhost:1", mockTokenSource{}, true)
+	dial("127.0.0.1:1", mockTokenSource{}, true)
+	dial("[::1]:1", mockTokenSource{}, true)
+	dial(":1", mockTokenSource{}, true)
+	dial("unix:///tmp/abfs.sock", mockTokenSource{}, true)
+	dial("abfs.example:1", nil, true)
+	dial("abfs.example:1", mockTokenSource{}, false)
+	require.Empty(t, buf.String())
+
+	dial("abfs.example:1", mockTokenSource{}, true)
+	dial("dns:///abfs.example:1", mockTokenSource{}, true)
+	require.Equal(t, 1, bytes.Count(buf.Bytes(), []byte("without TLS")), buf.String())
+}

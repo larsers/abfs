@@ -81,9 +81,11 @@ LOG_SAMPLE_RATE=.01
 abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE --tls-cert-file "$TLS_CERT_FILE" --tls-key-file "$TLS_KEY_FILE" file-based --local-dir "$SERVER_DIR"
 ```
 
-The output should include "TLS enabled." If you pass an empty `TLS_CERT_FILE` or `TLS_KEY_FILE`, it will fall back to running without TLS.
+The output should include "TLS enabled." If you pass an empty `TLS_CERT_FILE` or `TLS_KEY_FILE`, it will fall back to running without TLS. If only one of them is empty, it also logs a warning.
 
-The server only reads certificates at startup so it needs to be restarted when the certificates are renewed.
+New connections use renewed certificate files within a minute, so the server doesn't need a restart. Replace the files with a rename, so that the server never reads a half-written one. If the new files can't be loaded, it logs a warning and keeps using the previous certificate. It also logs a warning when the certificate has less than a quarter of its lifetime left.
+
+Running clients read a changed `root-ca-file` again in the same way. To move to a new private CA, first give clients a file with both the old and the new CA certificate, then renew the server certificate, and then remove the old CA certificate.
 </details>
 
 <details>
@@ -117,6 +119,8 @@ The bootstrapping process could use some improvements here, but you currently ne
 <summary>With TLS</summary>
 
 If you used a private CA, also pass `--root-ca-file` with the absolute path to the certificate file before the `init` part of the command.
+
+If clients connect with TLS through `--tunnel-ports`, they connect to `localhost`, so also pass `--tls-server-name` with a name that is in the certificate of every remote server.
 
 ```sh
 SERVER= # must match a name in the certificate
@@ -236,7 +240,7 @@ This is run on the client you set up above.
 
 Every client running abfs has their own configuration file. This is written by their initial `abfs init` and can be viewed and edited with `abfs config` flags and subcommands. However, most clients connected to your CAS server should be using the same configuration, so we have this feature to manage most of the configuration centrally.
 
-Don't put `disable-tls` or `root-ca-file` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
+Don't put `disable-tls`, `root-ca-file` or `tls-server-name` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
 
 Replace the `manifest-server:` and any other needed values below for your setup. On your client machine, run the following:
 

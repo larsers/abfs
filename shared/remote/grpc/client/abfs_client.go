@@ -60,7 +60,7 @@ func NewABFSClient(o *ABFSClientOpts) (*ABFSClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.DisableTLS, o.SkipHealthCheck)
+	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.TLSServerName, o.AuthInfo.DisableTLS, o.SkipHealthCheck)
 	if err != nil {
 		return nil, err
 	}
