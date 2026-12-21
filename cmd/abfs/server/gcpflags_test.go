@@ -80,6 +80,8 @@ func TestGCPAuthFlags(t *testing.T) {
 		{name: "roles without authentication", args: []string{"--roles-file", rolesFile}, wantErr: "--roles-file needs --auth-enabled"},
 		{name: "roles without hash validation", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile, "--no-hash-validation"}, wantErr: "--roles-file can't be combined with --no-hash-validation"},
 		{name: "missing roles file", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file=missing.yaml"}, wantErr: "failed to load --roles-file missing.yaml"},
+		{name: "wrong trust domain", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-agent-trust-domain=org-1"}, wantErr: "invalid trust domain"},
+		{name: "half a login service", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-oidc=issuer=https://a.example"}, wantErr: "client-id is missing"},
 		{name: "ACLs", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled"}, wantErr: flagsAccepted, wantLog: "Use --roles-file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

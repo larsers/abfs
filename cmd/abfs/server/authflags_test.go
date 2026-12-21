@@ -49,7 +49,10 @@ func TestServeAuthFlags(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lis.Close() })
 	port := fmt.Sprintf("--port=%d", lis.Addr().(*net.TCPAddr).Port)
-	const flagsAccepted = "failed to listen"
+	const (
+		flagsAccepted = "failed to listen"
+		loginService  = "issuer=https://a.example,client-id=c,domain=example.com,domain=example.org"
+	)
 
 	for _, tc := range []struct {
 		name    string
@@ -71,6 +74,14 @@ func TestServeAuthFlags(t *testing.T) {
 		{name: "no hash validation", args: []string{"--auth-enabled", "--auth-audience=a", "--no-hash-validation"}, wantErr: flagsAccepted},
 		{name: "ACLs", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled"}, wantErr: flagsAccepted, wantLog: "Use --roles-file"},
 		{name: "ACLs and roles", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled", "--roles-file=roles.yaml"}, wantErr: flagsAccepted},
+		{name: "agents", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-agent-trust-domain=agents.global.org-1.system.id.goog"}, wantErr: flagsAccepted},
+		{name: "agents without authentication", args: []string{"--auth-agent-trust-domain=agents.global.org-1.system.id.goog"}, wantErr: "--auth-agent-trust-domain needs --auth-enabled"},
+		{name: "wrong trust domain", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-agent-trust-domain=org-1"}, wantErr: `invalid trust domain "org-1"`},
+		{name: "login services", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-oidc=" + loginService, "--auth-oidc=issuer=https://b.example,client-id=c,domain=example.com"}, wantErr: flagsAccepted},
+		{name: "login service without authentication", args: []string{"--auth-oidc=" + loginService}, wantErr: "--auth-oidc needs --auth-enabled"},
+		{name: "login service twice", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-oidc=" + loginService, "--auth-oidc=" + loginService}, wantErr: "is set twice"},
+		{name: "half a login service", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-oidc=issuer=https://a.example"}, wantErr: "client-id is missing"},
+		{name: "empty login service", args: []string{"--auth-enabled", "--auth-audience=a", "--auth-oidc="}, wantErr: "--auth-oidc: invalid value"},
 		{name: "any audience and another", args: []string{"--auth-enabled", "--auth-audience=a,*"}, wantErr: "can't be combined"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
