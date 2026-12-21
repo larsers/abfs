@@ -315,7 +315,9 @@ func TestDropTakesRequestedPushOfMissingObject(t *testing.T) {
 
 	push := &PutObjectRequest{hash: pushed}
 	d.handle(&newRequest{request: push, dropAfter: time.Hour, callbacks: []Callback{func(err error) { errs <- err }}})
-	d.handle(&requestLinked{node: d.nodes[pushed.String()], links: []entities.Hash{lost}, oldType: push.Type()})
+	n := d.nodes[pushed.String()]
+	d.handle(&requestLinked{node: n, links: []entities.Hash{lost}, oldType: push.Type()})
+	d.transit(n, BlockedState) // as after the server reports the link missing
 	m := d.nodes[lost.String()]
 	d.transit(m, InitialLinkBuildingState)
 	d.handle(&requestLinked{node: m, err: entities.ErrNotExist})
