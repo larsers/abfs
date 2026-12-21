@@ -17,11 +17,14 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc/oidctest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -216,6 +219,45 @@ func TestRefUser(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestAgent(t *testing.T) {
+	const (
+		trustDomain = "agents.global.org-123.system.id.goog"
+		builder     = "spiffe://" + trustDomain + "/resources/container/builder"
+		other       = "spiffe://" + trustDomain + "/resources/aiplatform/other"
+	)
+	s := newAuthServer(t, &GRPCServerOpts{
+		Server:               inmemory.New(),
+		Roles:                openRoles(t, testRoles+"  - agent:spiffe://"+trustDomain+"/resources/container/*\n"),
+		AuthAgentTrustDomain: trustDomain,
+	})
+	client := abfsgrpc.NewPBClient(pb.NewABFSClient(s.conn))
+	as := func(id string) context.Context {
+		return withToken(clientContext(t), oidctest.SignIDToken(s.key, "key", "RS256", fmt.Sprintf(
+			`{"iss":"https://sts.googleapis.com/v1/organizations/123/locations/global/workloadIdentityPools/%s","aud":%q,"sub":%q,"iat":%d,"exp":%d}`,
+			trustDomain, testAudience, id, time.Now().Unix(), time.Now().Add(time.Hour).Unix())))
+	}
+	require := require.New(t)
+
+	name, err := remote.RefUser(as(builder), client)
+	require.NoError(err)
+	require.Regexp("^agent\\.[0-9a-f]{16}$", name)
+	putRef := func(kind string) error {
+		return client.PutRefs(as(builder), entities.ABFSMetaServer, entities.ABFSMetaProject,
+			[]remote.RefHash{{Ref: "refs/abfs/" + kind + "/user/" + name + "/1", Hash: entities.EmptyFileHash}})
+	}
+	require.NoError(putRef("build"))
+	err = putRef("ws")
+	require.Equal(codes.PermissionDenied, status.Code(err), "error: %v", err)
+	require.ErrorContains(err, "--tmp-ws")
+
+	who, err := client.WhoAmI(as(other))
+	require.NoError(err)
+	require.NotContains(who, "roles")
+	_, err = client.Headers(as(other), []remote.Hash{entities.EmptyFileHash})
+	require.Equal(codes.PermissionDenied, status.Code(err), "error: %v", err)
+	require.ErrorContains(err, other+" needs the role ")
 }
 
 func TestNewGRPCServer_RolesWithoutAuth(t *testing.T) {

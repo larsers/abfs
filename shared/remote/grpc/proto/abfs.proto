@@ -42,11 +42,17 @@ service ABFS {
 message WhoAmIRequest {}
 
 message WhoAmIReply {
+  // For an agent, this is its SPIFFE ID.
   string sub = 1;
+  // Empty for an agent.
   string email = 2;
   bool email_verified = 3;
   // The name of the user in refs/abfs/*/user/<name>/. Only a server with a roles file sets it.
   string ref_user = 4;
+  // The identity provider that signed the token.
+  string issuer = 5;
+  // The roles of the user. Only a server with a roles file sets them.
+  repeated string roles = 6;
 }
 
 // Proto doesn't have constants, so this is a hack that GCS client uses for constant integers.

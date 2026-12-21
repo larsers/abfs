@@ -270,10 +270,11 @@ func (s *PBServer) WhoAmI(ctx context.Context, req *pb.WhoAmIRequest) (*pb.WhoAm
 		}
 	}
 
+	caller, hasRoles := authz.FromContext(ctx)
 	// In audit mode, everybody keeps the names that they had without roles.
 	var refUser string
-	if caller, ok := authz.FromContext(ctx); ok && !caller.Audit && caller.Has(authz.Writer|authz.CI) {
-		refUser = authz.PersonalName(caller.Email)
+	if hasRoles && !caller.Audit && caller.Has(authz.Writer|authz.CI) {
+		refUser = caller.PersonalName()
 		if refUser == "" {
 			return nil, status.Errorf(codes.FailedPrecondition, "the email %q has characters that can't be in the name of a ref, so this user can't have workspaces and build records", caller.Email)
 		}
@@ -282,7 +283,9 @@ func (s *PBServer) WhoAmI(ctx context.Context, req *pb.WhoAmIRequest) (*pb.WhoAm
 	return &pb.WhoAmIReply{
 		Sub:           user.Subject,
 		Email:         user.Email,
-		EmailVerified: ok,
+		EmailVerified: ok && user.Email != "",
 		RefUser:       refUser,
+		Issuer:        user.Issuer,
+		Roles:         caller.Roles.Names(),
 	}, nil
 }

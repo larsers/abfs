@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
@@ -79,4 +80,26 @@ func TestWhoAmI(t *testing.T) {
 	require.NoError(err)
 	require.Equal("kim@example.com", reply.Email)
 	require.True(reply.EmailVerified)
+	require.Empty(reply.Roles)
+
+	const id = "spiffe://agents.global.org-123.system.id.goog/resources/x"
+	user := remote.User{SPIFFEID: id, Subject: id, Issuer: "https://issuer.example"}
+	ctx = remote.NewContextWithUser(context.Background(), user)
+	caller := authz.Caller{User: user, Roles: authz.Reader | authz.CI}
+	reply, err = s.WhoAmI(authz.NewContext(ctx, caller), &pb.WhoAmIRequest{})
+	require.NoError(err)
+	require.Empty(reply.Email)
+	require.False(reply.EmailVerified)
+	require.Equal(id, reply.Sub)
+	require.Equal("https://issuer.example", reply.Issuer)
+	require.Equal([]string{"reader", "ci"}, reply.Roles)
+	require.Equal(caller.PersonalName(), reply.RefUser)
+	require.NotEmpty(reply.RefUser)
+
+	// In a trial, the roles show if the entries match, but the names stay as they are.
+	caller.Audit = true
+	reply, err = s.WhoAmI(authz.NewContext(ctx, caller), &pb.WhoAmIRequest{})
+	require.NoError(err)
+	require.Equal([]string{"reader", "ci"}, reply.Roles)
+	require.Empty(reply.RefUser)
 }

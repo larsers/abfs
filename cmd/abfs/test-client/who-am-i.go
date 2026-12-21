@@ -36,7 +36,7 @@ func (c *whoAmICmd) Spec() cmd.CmdSpec {
 		Name:    "who-am-i",
 		Usage:   "",
 		Aliases: []string{},
-		Desc:    `Ask the server for the authenticated user`,
+		Desc:    `Ask the server for the authenticated user or agent, the issuer of the token and the roles`,
 	}
 }
 
