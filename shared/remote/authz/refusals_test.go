@@ -39,14 +39,14 @@ func TestRequire(t *testing.T) {
 	var denied *remote.ErrPermissionDenied
 	require.ErrorAs(err, &denied)
 	require.EqualError(err, "permission denied on PutObject: build@example.com needs the role writer or pusher")
-	require.Contains(logs.String(), "Refused: "+err.Error())
+	require.Contains(logs.String(), "Refused: "+err.Error()+" (the token has no hosted domain)")
 
 	f, err = OpenRolesFile(writeRoles(t, "audit: true\n"+roles))
 	require.NoError(err)
 	logs.Reset()
-	require.NoError(f.Caller(remote.User{Email: "kim@example.com"}).Require("Headers", AnyRole))
+	require.NoError(f.Caller(remote.User{Email: "kim@example.com", HostedDomain: "example.com"}).Require("Headers", AnyRole))
 	require.Contains(logs.String(), "Would refuse without audit: true: permission denied on Headers: "+
-		"kim@example.com needs the role reader, writer, ci, pusher or admin")
+		"kim@example.com needs the role reader, writer, ci, pusher or admin (the hosted domain of the token is \"example.com\")")
 }
 
 func (l *refusalLog) size() int {

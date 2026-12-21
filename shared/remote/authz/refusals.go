@@ -15,6 +15,7 @@
 package authz
 
 import (
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -53,10 +54,14 @@ func (l *refusalLog) add(caller Caller, needs string, err error) {
 		return
 	}
 	l.counts[key] = 0
+	domain := "the token has no hosted domain"
+	if caller.HostedDomain != "" {
+		domain = fmt.Sprintf("the hosted domain of the token is %q", caller.HostedDomain)
+	}
 	if caller.Audit {
-		log.Printf("Would refuse without audit: true: %v", err)
+		log.Printf("Would refuse without audit: true: %v (%s)", err, domain)
 	} else {
-		log.Printf("Refused: %v", err)
+		log.Printf("Refused: %v (%s)", err, domain)
 	}
 	time.AfterFunc(refusalLogInterval, func() { l.logCount(key) })
 }

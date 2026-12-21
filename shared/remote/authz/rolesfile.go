@@ -92,7 +92,7 @@ func (f *RolesFile) Caller(user remote.User) Caller {
 	if user.HostedDomain != "" {
 		roles |= table.domains[lowerASCII(user.HostedDomain)]
 	}
-	return Caller{Email: user.Email, Roles: roles, Audit: table.audit, refusals: f.refusals}
+	return Caller{Email: user.Email, HostedDomain: user.HostedDomain, Roles: roles, Audit: table.audit, refusals: f.refusals}
 }
 
 func (f *RolesFile) logAudit(audit bool) {

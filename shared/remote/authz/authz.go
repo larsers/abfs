@@ -57,7 +57,9 @@ func (r Roles) String() string {
 // Caller is who made a call, and what the roles file said about them at that time.
 type Caller struct {
 	Email string
-	Roles Roles
+	// HostedDomain is what the token has for a "domain:" entry of the roles file. It can be empty.
+	HostedDomain string
+	Roles        Roles
 	// Audit is true if a call that the caller may not make is only logged.
 	Audit bool
 
