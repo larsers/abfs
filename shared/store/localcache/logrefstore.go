@@ -136,6 +136,19 @@ func checkScheme(server string) error {
 	return nil
 }
 
+// checkProject refuses the projects whose refs the store would mix up or could not read again.
+func checkProject(project string) error {
+	if project == "" {
+		// The key of ref "a/b" in this project is the one of ref "a" in project "b".
+		return errors.New("cannot store refs of an empty project")
+	}
+	if strings.Contains(project, " ") {
+		// A line of the file has the project, the hash and the ref, with a space between them.
+		return fmt.Errorf("cannot store refs of the project %q with a space", project)
+	}
+	return nil
+}
+
 // Removes linux path separators.
 func cleanServerPath(server string) string {
 	return strings.ReplaceAll(server, string(os.PathSeparator), "_")
@@ -148,9 +161,8 @@ func (s *LogRefStore) Put(server string, project string, refs []entities.RefHash
 	if err := checkScheme(server); err != nil {
 		return err
 	}
-	if project == "" {
-		// The key of ref "a/b" in this project is the one of ref "a" in project "b".
-		return errors.New("cannot store refs of an empty project")
+	if err := checkProject(project); err != nil {
+		return err
 	}
 	cleaned := cleanServerPath(server)
 	project = strings.ReplaceAll(project, "/", "@")
@@ -178,8 +190,8 @@ func (s *LogRefStore) Xchg(server string, project string, refs []entities.RefXch
 	if len(refs) == 0 {
 		return nil
 	}
-	if project == "" {
-		return errors.New("cannot store refs of an empty project")
+	if err := checkProject(project); err != nil {
+		return err
 	}
 	cleaned := cleanServerPath(server)
 	project = strings.ReplaceAll(project, "/", "@")

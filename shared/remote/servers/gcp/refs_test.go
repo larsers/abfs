@@ -27,6 +27,8 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
 func putTestBlob(t *testing.T, s remote.RemoteProvider, content string) entities.Hash {
@@ -94,6 +96,19 @@ func refsScenario(t *testing.T, s remote.RemoteProvider) map[string]refsCallResu
 	get("get, unknown project", "host-b.example", "no/such", "refs/heads/main")
 	get("get, unknown server", "host-x.example", "no/such", "refs/heads/main")
 	return results
+}
+
+func TestPutRefs_ProjectWithSpace(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	backend, _ := createTestServerWithCASDB(t)
+	blob := putTestBlob(t, backend, "content")
+	s := abfsgrpc.NewPBServer(backend)
+	_, err := s.PutRefs(ctx, &pb.PutRefsRequest{Server: "srv", Project: "a b", Refs: []*pb.RefHash{{Ref: "refs/heads/main", Hash: blob[:]}}})
+	require.NoError(err)
+	hashes, err := backend.GetRefs(ctx, "srv", "a b", []string{"refs/heads/main"})
+	require.NoError(err)
+	require.Equal([]entities.Hash{blob}, hashes)
 }
 
 func TestXchgRefs_TooManyRefsIsInvalidArgument(t *testing.T) {

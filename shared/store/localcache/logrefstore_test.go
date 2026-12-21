@@ -223,6 +223,8 @@ func TestRefStore_RestartKeepsSpaces(t *testing.T) {
 	require.NoError(store.Put("server", "project", []entities.RefHash{{Ref: "acl", Hash: hash1}, {Ref: "acl ", Hash: hash2}}))
 	require.ErrorContains(store.Put("server", "", []entities.RefHash{{Ref: "acl/project", Hash: hash3}}), "empty project")
 	require.ErrorContains(store.Xchg("server", "", []entities.RefXchg{{Ref: "acl/project", Current: hash1, Desired: hash3}}), "empty project")
+	require.ErrorContains(store.Put("server", "a b", []entities.RefHash{{Ref: "acl", Hash: hash3}}), "with a space")
+	require.ErrorContains(store.Xchg("server", "a b", []entities.RefXchg{{Ref: "acl", Desired: hash3}}), "with a space")
 	require.NoError(store.Close())
 
 	store, err = NewLogRefStore(dir)

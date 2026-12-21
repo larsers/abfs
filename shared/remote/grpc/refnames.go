@@ -42,8 +42,7 @@ func checkRefPath(server, project string, refs ...string) error {
 	return nil
 }
 
-// checkNewRef refuses the names of a ref that a backend can't keep apart from others. The file-based
-// backend reads a line with the project, the hash and the ref for each ref when it starts.
+// checkNewRef refuses the names of a ref that a backend can't keep apart from others.
 func checkNewRef(server, project, ref string) error {
 	for _, name := range []string{server, project, ref} {
 		if len(name) > maxNameLength {
@@ -52,9 +51,6 @@ func checkNewRef(server, project, ref string) error {
 	}
 	if err := checkRefPath(server, project, ref); err != nil {
 		return err
-	}
-	if strings.Contains(project, " ") {
-		return status.Errorf(codes.InvalidArgument, "invalid project %q: it has a space", project)
 	}
 	if ref == "" {
 		return status.Error(codes.InvalidArgument, "the name of a ref is empty")

@@ -63,7 +63,6 @@ func TestPutRefs_RefusedNames(t *testing.T) {
 		{"carriage return in the ref", "s", "p", "acl\r", "control character"},
 		{"newline in the project", "s", "p\nq", "refs/heads/main", "control character"},
 		{"delete character in the server", "s\x7f", "p", "refs/heads/main", "control character"},
-		{"space in the project", "s", "a b", "refs/heads/main", "has a space"},
 		{"long ref", "s", "p", "refs/heads/" + strings.Repeat("x", maxNameLength), "4107 bytes"},
 		{"long project", "s", strings.Repeat("p", maxNameLength+1), "refs/heads/main", "4097 bytes"},
 		{"long server", strings.Repeat("s", maxNameLength+1), "p", "refs/heads/main", "4097 bytes"},
@@ -128,8 +127,11 @@ func TestPutRefs_NamesInUse(t *testing.T) {
 		require.Equal([]entities.Hash{entities.EmptyDirHash}, HashesFromInputBytes(reply.Hashes), "%q after a restart", n)
 	}
 
-	// abfs acl update without --project. The file-based backend can't store it.
-	require.NoError(putRef(ctx, NewPBServer(inmemory.New()), "s", "", "acl", entities.EmptyDirHash))
+	// abfs acl update without --project, and a project with a space. The file-based backend can't store them.
+	for _, project := range []string{"", "a b"} {
+		require.Error(putRef(ctx, NewPBServer(backend), "s", project, "acl", entities.EmptyDirHash))
+		require.NoError(putRef(ctx, NewPBServer(inmemory.New()), "s", project, "acl", entities.EmptyDirHash))
+	}
 }
 
 func TestReadRefs_RefusedNames(t *testing.T) {
