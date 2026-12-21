@@ -1097,36 +1097,36 @@ func (d *DAGSync) dropIfStuck(n *node) bool {
 	}
 	err := fmt.Errorf("%w after %s: %s is in no local store", ErrDropped, wait, n)
 	var roots []*node
-	for _, m := range group {
+	for m := range group {
 		if len(m.revDeps) == 0 {
 			roots = append(roots, m)
 		}
 	}
 	for _, m := range roots {
-		d.drop(m, wait, err)
+		d.drop(m, group, wait, err)
 	}
 	// The cascade leaves n, whose failure is being handled, as if work on it were in flight.
-	d.drop(n, wait, err)
+	d.drop(n, group, wait, err)
 	return true
 }
 
 // dropGroup returns n and every node that waits for it, with the longest wait of the
 // requests among them that may be dropped. The wait is zero when one of them may not be
 // dropped now.
-func (d *DAGSync) dropGroup(n *node) ([]*node, time.Duration) {
+func (d *DAGSync) dropGroup(n *node) (map[*node]bool, time.Duration) {
 	var wait time.Duration
-	seen := map[*node]bool{n: true}
-	group := []*node{n}
-	for i := 0; i < len(group); i++ {
-		m := group[i]
+	group := map[*node]bool{n: true}
+	nodes := []*node{n}
+	for i := 0; i < len(nodes); i++ {
+		m := nodes[i]
 		if m.keep || (m != n && !droppableState(m.state)) {
 			return nil, 0
 		}
 		wait = max(wait, m.dropAfter)
 		for p := range m.revDeps {
-			if !seen[p] {
-				seen[p] = true
-				group = append(group, p)
+			if !group[p] {
+				group[p] = true
+				nodes = append(nodes, p)
 			}
 		}
 	}
@@ -1134,8 +1134,9 @@ func (d *DAGSync) dropGroup(n *node) ([]*node, time.Duration) {
 }
 
 // drop removes n, which no node waits for, and then each node it waited for that nothing
-// else needs.
-func (d *DAGSync) drop(n *node, wait time.Duration, err error) {
+// else needs. A push that was requested by itself stays, unless it is in the group and so
+// waits for the missing object too.
+func (d *DAGSync) drop(n *node, group map[*node]bool, wait time.Duration, err error) {
 	if d.nodes[n.tag] != n {
 		return
 	}
@@ -1150,11 +1151,11 @@ func (d *DAGSync) drop(n *node, wait time.Duration, err error) {
 	d.delete(n)
 	d.executedCallback(n, err)
 	for m := range children {
-		if d.nodes[m.tag] != m || m.keep || len(m.revDeps) > 0 {
+		if d.nodes[m.tag] != m || m.keep || len(m.revDeps) > 0 || (m.dropCallbacks && !group[m]) {
 			continue
 		}
 		if droppableState(m.state) {
-			d.drop(m, wait, err)
+			d.drop(m, group, wait, err)
 		} else {
 			// Work on it is in flight; it is dropped at a later failure if it is stuck too.
 			d.setDropAfter(m, wait)
