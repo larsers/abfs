@@ -160,11 +160,12 @@ func (m *mountTracker) mountedSince(t time.Time) bool {
 	return m.lastMount.After(t)
 }
 
-// uploadsIdle reports whether dagsync holds no upload work. Failed uploads stay
-// queued and retry, so this also covers an unreachable server.
+// uploadsIdle reports whether dagsync holds no upload work and no build evidence
+// is uploading. Failed uploads of dagsync stay queued and retry, so this also
+// covers an unreachable server.
 func (c *CacheMan) uploadsIdle() bool {
 	sync := c.getSync()
-	if sync == nil || c.localWrites.queued() > 0 {
+	if sync == nil || c.localWrites.queued() > 0 || !c.evidenceIdle() {
 		return false
 	}
 	for state, counts := range sync.Stats().States {

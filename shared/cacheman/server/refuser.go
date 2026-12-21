@@ -45,7 +45,7 @@ func (c *CacheMan) refUser(ctx context.Context, offlineOK bool) (string, error) 
 	if c.config.RBEAsCAS || len(servers) == 0 {
 		return "", nil
 	}
-	client := c.abfsClient
+	client := c.remoteClient()
 	last := c.lastRefUser.Load()
 	// Another client has other servers or login settings.
 	current := last != nil && last.client == client

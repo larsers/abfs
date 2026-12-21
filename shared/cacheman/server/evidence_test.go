@@ -217,6 +217,34 @@ func TestPushBuildEvidence_ServerError(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 }
 
+// The output of a failed step is only in the local cache, so the idle sweep must wait for its upload.
+func TestPushBuildEvidence_NotIdle(t *testing.T) {
+	c, client := newEvidenceCacheman(t)
+	first := putEvidenceBlob(t, c, []byte("first log"))
+	second := putEvidenceBlob(t, c, []byte("second log"))
+	uploads, release := make(chan entities.Hash, 2), make(chan struct{})
+	client.onPut = func(key entities.Hash) error {
+		uploads <- key
+		select {
+		case <-release:
+		case <-t.Context().Done():
+		}
+		return nil
+	}
+	require.True(t, c.uploadsIdle())
+
+	postEvidence(t, c, first)
+	postEvidence(t, c, second)
+	require.Equal(t, first, <-uploads)
+	require.False(t, c.uploadsIdle())
+	release <- struct{}{}
+	require.Equal(t, second, <-uploads)
+	require.False(t, c.uploadsIdle())
+	release <- struct{}{}
+	requireSyncWait(t, c)
+	require.True(t, c.uploadsIdle())
+}
+
 func TestPushBuildEvidence_NoRemotePush(t *testing.T) {
 	tests := []struct {
 		name   string

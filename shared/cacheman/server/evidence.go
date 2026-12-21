@@ -46,7 +46,7 @@ func (c *CacheMan) handlePushBuildEvidence(w http.ResponseWriter, r *http.Reques
 	if !c.ReadJSON(w, r, &req) {
 		return
 	}
-	if c.abfsClient != nil && !c.noRemotePush() {
+	if c.remoteClient() != nil && !c.noRemotePush() {
 		c.startEvidencePush(req.Objects)
 	}
 	c.WriteJSON(w, r, true)
@@ -86,10 +86,30 @@ func (c *CacheMan) waitForEvidence(timeout time.Duration) {
 	}
 }
 
+// evidenceIdle reports whether no evidence is uploading or waiting for that.
+func (c *CacheMan) evidenceIdle() bool {
+	c.evidenceLock.Lock()
+	defer c.evidenceLock.Unlock()
+	if c.evidenceDone == nil {
+		return true
+	}
+	select {
+	case <-c.evidenceDone:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *CacheMan) pushEvidence(ctx context.Context, objects []entities.Hash) {
+	client := c.remoteClient()
+	if _, ok := client.(*localOnlyClient); ok {
+		c.printer.Printf("Left out %d logs and failed steps of a build, because cacheman is not connected to a server\n", len(objects))
+		return
+	}
 	p := &evidencePush{
 		c:        c,
-		client:   c.abfsClient,
+		client:   client,
 		accessor: &dagSyncObjectAccessor{cache: c.store},
 		onServer: make(map[entities.Hash]bool),
 	}
