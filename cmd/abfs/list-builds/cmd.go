@@ -31,6 +31,7 @@ import (
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/remote"
 )
 
 // getDashboardURL returns the build dashboard URL for the given hash, or "" if
@@ -100,7 +101,7 @@ func (c *listBuildsCmd) Spec() cmd.CmdSpec {
 func (c *listBuildsCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVarP(&c.buildStart, "build-start", "", false, "Set to search BuildStart refs instead of BuildInfo")
 	fl.BoolVarP(&c.verbose, "verbose", "v", true, "Display additional information related to the build (ignored if --json is set)")
-	fl.StringVarP(&c.refPrefix, "ref-prefix", "r", "", "Ref prefix to query for builds (default 'user/$USER')")
+	fl.StringVarP(&c.refPrefix, "ref-prefix", "r", "", "Ref prefix to query for builds (default is user/$USER, or the email if the server has roles)")
 	fl.IntVarP(&c.count, "count", "c", 10, "Set to limit the results to 'count' number of recent builds")
 	fl.StringVarP(&c.server, "server", "s", "", "The server that the refs belong to (default is the manifest-server)")
 	fl.BoolVarP(&c.allUsers, "all-users", "a", false, "List builds across all users")
@@ -124,7 +125,17 @@ func (c *listBuildsCmd) run(ctx context.Context) error {
 		if c.allUsers {
 			c.refPrefix = "user/"
 		} else {
-			c.refPrefix = "user/" + os.Getenv("USER")
+			name := ""
+			if !c.Config.LocalOnly {
+				var err error
+				if name, err = remote.RefUser(ctx, c.ABFSClient); err != nil {
+					return fmt.Errorf("failed to ask the server for the name of this user: %w", err)
+				}
+			}
+			if name == "" {
+				name = os.Getenv("USER")
+			}
+			c.refPrefix = "user/" + name
 		}
 	}
 

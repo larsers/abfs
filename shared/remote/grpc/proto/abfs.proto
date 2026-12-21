@@ -45,6 +45,8 @@ message WhoAmIReply {
   string sub = 1;
   string email = 2;
   bool email_verified = 3;
+  // The name of the user in refs/abfs/*/user/<name>/. Only a server with a roles file sets it.
+  string ref_user = 4;
 }
 
 // Proto doesn't have constants, so this is a hack that GCS client uses for constant integers.

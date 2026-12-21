@@ -85,8 +85,7 @@ func (s *LoggingServer) logFunc(ctx context.Context, start time.Time, format str
 		}
 	}
 
-	userName := strings.SplitN(user.Email, "@", 2)[0]
-	newArgs := []any{clientIP, userName, time.Since(start).Seconds()}
+	newArgs := []any{clientIP, user.Email, time.Since(start).Seconds()}
 
 	s.log.Printf("%s (%s) %.3f "+format, append(newArgs, args...)...)
 }

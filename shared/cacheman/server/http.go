@@ -49,6 +49,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/xchg-ref", c.handleXchgRef).Methods("POST")
 	r.HandleFunc("/xchg-refs", c.handleXchgRefs).Methods("POST")
 	r.HandleFunc("/search-refs", c.handleSearchRefs).Methods("POST")
+	r.HandleFunc("/ref-user", c.handleRefUser).Methods("GET")
 	r.HandleFunc("/sync/dump", c.handleSyncDump).Methods("GET")
 	r.HandleFunc("/sync/validate", c.handleSyncValidate).Methods("GET")
 	r.HandleFunc("/sync/wait", c.handleSyncWait).Methods("GET")
@@ -354,6 +355,15 @@ func (c *CacheMan) handleSearchRefs(w http.ResponseWriter, r *http.Request) {
 		result[i].Hash = ref.Hash.String()
 	}
 	c.WriteJSON(w, r, result)
+}
+
+func (c *CacheMan) handleRefUser(w http.ResponseWriter, r *http.Request) {
+	name, err := c.refUser(r.Context(), r.URL.Query().Get("offline-ok") == "true")
+	if err != nil {
+		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
+		return
+	}
+	c.WriteJSON(w, r, name)
 }
 
 func (c *CacheMan) handleSyncDump(w http.ResponseWriter, r *http.Request) {

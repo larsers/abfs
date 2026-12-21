@@ -386,7 +386,9 @@ func (c *Config) EffectiveRemoteServers() []string {
 }
 
 func (c *Config) GetAuthInfo() AuthInfo {
-	return CreateAuthInfo(c.AuthType, c.AuthAudience, c.RootCAFile, c.DisableTLS)
+	info := CreateAuthInfo(c.AuthType, c.AuthAudience, c.RootCAFile, c.DisableTLS)
+	info.TLSServerName = c.TLSServerName
+	return info
 }
 
 func ReadConfig[T configer](fileName string) (c T, retErr error) {

@@ -70,7 +70,6 @@ type casfs struct {
 	cleanups        []func()
 	mountedCallback func()
 	http            *filesystem.HTTP
-	workspaces      *workspaces.Workspaces
 	wsLock          sync.Mutex
 	activeWS        *workspaces.ActiveWS
 	snapshotService *SnapshotService
@@ -108,8 +107,6 @@ func (c *casfs) SetInitConfig(cfg *entities.FSConfig) {
 
 func (c *casfs) Serve(ctx context.Context) error {
 	c.startCleanupWatch(ctx)
-
-	c.workspaces = workspaces.NewWorkspaces(c.store, c.cacheman)
 
 	c.addCleanup(c.mnt.Unmount)
 

@@ -19,16 +19,20 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
+	"net/http"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/abfs/binding"
+	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/objects"
-	"github.com/google/abfs/workspaces"
 )
 
 type putRefsCall struct {
@@ -89,7 +93,7 @@ func TestSnapshotCmd_WritesRefWithKeepAlive(t *testing.T) {
 			config.LocalOnly = tt.localOnly
 			refs := &fakeRefPutter{err: tt.err}
 
-			putSnapshotRef(config, refs, "u", h)
+			putSnapshotRef(config, refs, func() (string, error) { return "u", nil }, h)
 			require.Equal(t, tt.want, refs.calls)
 			if tt.warning == "" {
 				require.Empty(t, out.String())
@@ -99,6 +103,21 @@ func TestSnapshotCmd_WritesRefWithKeepAlive(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newRefUserCacheman returns a client of a cacheman that answers every request with name.
+func newRefUserCacheman(t *testing.T, status int, name string) *client.Client {
+	t.Helper()
+	dir := t.TempDir()
+	lis, err := net.Listen("unix", filepath.Join(dir, "http.socket"))
+	require.NoError(t, err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`"` + name + `"`))
+	})}
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return client.NewClient(dir, time.Second)
 }
 
 type fakeObjectStore struct {
@@ -159,8 +178,8 @@ func TestSnapshotCmd_ExecWritesRef(t *testing.T) {
 		refs := &fakeRefPutter{}
 		c := &snapshotCmd{
 			wsCmd: &wsCmd{
-				ConfigProvider: &cmd.ConfigProvider{Config: config},
-				workspaces:     &workspaces.Workspaces{User: "u"},
+				ConfigProvider:   &cmd.ConfigProvider{Config: config},
+				CachemanProvider: &cmd.CachemanProvider{Cacheman: newRefUserCacheman(t, http.StatusOK, "u")},
 			},
 			abfs: abfs,
 			refs: refs,

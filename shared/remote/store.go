@@ -49,6 +49,12 @@ func NewRemoteStore(remote RemoteCloser) *RemoteStore {
 		remote: remote,
 	}
 }
+
+// RefUser is like the function RefUser, for the server of the store.
+func (s *RemoteStore) RefUser() (string, error) {
+	return RefUser(context.TODO(), s.remote)
+}
+
 func (s *RemoteStore) CAS() cas.Store {
 	return newCASRemoteStore(s)
 }

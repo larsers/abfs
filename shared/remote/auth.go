@@ -81,6 +81,9 @@ type userKey struct{}
 type User struct {
 	Email   string
 	Subject string
+	// HostedDomain is the Google Workspace or Cloud Identity domain that manages the account. It is
+	// empty for other accounts, whatever the domain of their email.
+	HostedDomain string
 }
 
 // NewContextWithUser returns a new context with the given user.
@@ -560,8 +563,8 @@ func (a *ACLEvaluator) getOrLoadSnapshot(ctx context.Context, server, project st
 		return val, nil
 	}
 
-	// Find 'acl' ref latest treehash through CAS.
-	hp := &hashpath.HashPath{Ref: ACLRef}
+	// Find 'acl' ref latest treehash through CAS. A branch with this name is not the ACL.
+	hp := &hashpath.HashPath{Ref: ACLRef, ExactRef: true}
 	bdr, err := a.resolver.ResolveBase(ctx, a.store, hp, server, project)
 	if err != nil {
 		if entities.IsNotExist(err) {

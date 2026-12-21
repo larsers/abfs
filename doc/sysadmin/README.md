@@ -35,7 +35,7 @@ Start the main CAS gRPC server with an existing backing directory.
 To keep the CAS in Google Cloud (Spanner, Bigtable and Cloud Storage) instead of a local directory, see [GCP_SERVER.md](GCP_SERVER.md). Its garbage collection is described in [GCP_GC.md](GCP_GC.md).
 
 > [!WARNING]
-> This release is missing authentication and authorization. Anyone who has network access to the CAS server can read and write any data. Please ensure it is firewalled appropriately.
+> By default, the CAS server has no authentication or authorization. Anyone who has network access to it can read and write any data. Please ensure it is firewalled appropriately. The server can also [require authentication](#require-authentication) and [limit what each user can do](#give-roles-to-users).
 
 #### Choose a transport mode
 
@@ -45,7 +45,7 @@ You should choose a transport mode that satisfies your company's security requir
 | --- | --- | --- |
 | Traffic between clients, git-pushers, and CAS server | Encrypted and clients verify the server's identity | Plaintext |
 | Setup | A server certificate (ideally from a CA your clients already trust) | No certificates |
-| Client authentication/authorization | **None** (TLS doesn't identify clients) | **None** |
+| Client authentication/authorization | **None** by default (TLS doesn't identify clients). You can [require authentication](#require-authentication) | **None** by default. Authentication needs TLS to protect the tokens |
 
 Based on your selection, you will need to provide different initialization instructions to your developers or anyone else using an ABFS client. So you should decide before onboarding clients because existing clients would all need to modify their configuration.
 
@@ -83,9 +83,11 @@ LOG_SAMPLE_RATE=.01
 abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE --tls-cert-file "$TLS_CERT_FILE" --tls-key-file "$TLS_KEY_FILE" file-based --local-dir "$SERVER_DIR"
 ```
 
-The output should include "TLS enabled." If you pass an empty `TLS_CERT_FILE` or `TLS_KEY_FILE`, it will fall back to running without TLS.
+The output should include "TLS enabled." If you pass an empty `TLS_CERT_FILE` or `TLS_KEY_FILE`, it will fall back to running without TLS. If only one of them is empty, it also logs a warning.
 
-The server only reads certificates at startup so it needs to be restarted when the certificates are renewed.
+New connections use renewed certificate files within a minute, so the server doesn't need a restart. Replace the files with a rename, so that the server never reads a half-written one. If the new files can't be loaded, it logs a warning and keeps using the previous certificate. It also logs a warning when the certificate has less than a quarter of its lifetime left.
+
+Running clients read a changed `root-ca-file` again in the same way. To move to a new private CA, first give clients a file with both the old and the new CA certificate, then renew the server certificate, and then remove the old CA certificate.
 </details>
 
 <details>
@@ -107,6 +109,140 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE file-based --local-d
 
 </details>
 
+#### Require authentication
+
+With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
+
+Use this together with TLS. Without TLS, anyone on the network path can read a token and use it until it expires.
+
+Add these flags after `server` in the start command, with the audiences to accept separated by commas:
+
+```sh
+--auth-enabled --auth-audience https://abfs.example.com
+```
+
+The audience of a token says which service it was made for. What to list depends on the `auth-type` of your clients and git-pushers:
+
+* **gcpsa**: the value of `auth-audience` in the client configuration. This can be any string, such as the URL of your server, but don't use one that belongs to another service.
+* **gcpuser**: the OAuth client ID that was used to create the application default credentials of the user. `auth-audience` has no effect for these clients.
+
+> [!WARNING]
+> The audience keeps out tokens that were made for other services. It does not show that a user belongs to your company:
+>
+> * The owner of any Google Cloud project can get a token for any audience with a service account of that project.
+> * `gcloud` has a client ID of its own that all its users share. If you list it, the server accepts the `gcloud` login of any Google account.
+>
+> So keep the server firewalled as you would without authentication. With [roles](#give-roles-to-users), the server also refuses users that you don't list.
+
+If you don't know the values, start the server with `--auth-audience '*'` for a while. It then accepts tokens that were made for any service, and logs each different audience once (up to 100). Replace the `*` with the values you expect from your clients.
+
+The server needs outbound HTTPS access to `www.googleapis.com` to fetch the keys that verify the tokens. If a fetch fails, it logs a warning and uses the previous keys until they are 6 to 7 hours old. After that, calls fail with `identity provider unavailable`, and clients keep retrying file downloads for up to an hour. The clock of the server must be right to within a minute.
+
+The clients and git-pushers need `--auth-type`, and `--auth-audience` for gcpsa, before the `init` or `git-pusher` part of their commands below. To check the token of a client, run `abfs test-client who-am-i` on it.
+
+#### Give roles to users
+
+With `--roles-file`, the server refuses users without a role, and limits what the others can do. The flag needs `--auth-enabled` and names a YAML file on the server:
+
+```yaml
+# audit: true      # only log what the server would refuse
+reader:            # for example a dashboard that collects statistics
+  - user:dashboard@acme-tools.iam.gserviceaccount.com
+writer:            # developers, and builds of unreviewed code
+  - domain:example.com
+  - user:presubmit@acme-ci.iam.gserviceaccount.com
+ci:                # builds of reviewed code
+  - user:release-build@acme-ci.iam.gserviceaccount.com
+pusher:
+  - user:git-pusher@acme-abfs.iam.gserviceaccount.com
+admin:
+  - user:kim@example.com
+```
+
+| Role | What it allows |
+| --- | --- |
+| `reader` | Read files, build results, git refs and build records, but not the workspaces and snapshots of others |
+| `writer` | The same as `reader`, and mount, build, and save own workspaces and snapshots |
+| `ci` | The same as `writer`, and store build results for everyone, record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
+| `pusher` | The same as `reader`, and store sources and git refs. This is the role for git-pushers |
+| `admin` | Everything, including the central configuration and removing build records |
+
+* `user:` is the email of a person or a service account.
+* `domain:` is the domain of a Google Workspace or Cloud Identity organization, without its subdomains. It covers the accounts that the organization manages, which have the domain in the hosted domain (`hd`) claim of their token. It doesn't cover service accounts, or a personal Google account with an email address in the domain. List those with `user:`.
+* A user in several lists has all of these roles.
+
+The server reads a changed file within a minute. Replace the file with a rename, so that the server never reads a half-written one. The server doesn't start with a file that has a mistake. If a mistake gets into the file later, the server logs a warning and keeps using the previous roles.
+
+Before you turn this on, note that:
+
+* Developers no longer share build results with each other. They use the results of `ci` builds, and their own stay in their local cache.
+* ARES workers, buildman, and everyone who runs actions on ARES need `ci`.
+* The in-memory server doesn't check the hash of an object, so use roles there only for tests.
+
+**Try it without refusing anything**
+
+1. Put `audit: true` into the file and start the server with `--roles-file`. The server then allows every call, and logs a warning about this at the start and once a day.
+2. Let everyone work as usual, and search the server log for `Would refuse`. The message names the user, the call and the missing role. For each user and missing role, the server logs the first call and then once a minute how many followed.
+
+   Lines about workspaces and about mount and build records are normal in the trial, for everyone who mounts. With roles, these belong to the email of a user, but the clients use the OS user name until you remove `audit: true`. For example:
+
+   ```
+   Would refuse without audit: true: permission denied on PutRefs of "refs/abfs/mount/user/kim/1766300000000000000" in project "abfs-meta": kim@example.com needs a ref below refs/abfs/mount/user/kim=example.com/, because other names belong to other users
+   ```
+
+   The same goes for `needs the role admin to read the workspaces and snapshots of others`. Don't make these users `admin`, because an admin can change everything.
+
+   Two of these cases do fail later: a client that is too old to know the names of a server with roles, and a CI job that mounts with `--ref-prefix user/<something>`. The records of the mounts show both. This lists the mounts of the last week:
+
+   ```sh
+   abfs test-client search-ref -p abfs-meta -r refs/abfs/mount/user |
+     awk -F'[ /]' -v since="$(date -d '7 days ago' +%s%N)" '$NF > since { print $2 }' |
+     while read -r hash; do abfs inspect -j "$hash"; done |
+     jq -r '[.ABFSVersion, .HostName, .UserName, .MetaRefPrefix] | @tsv' | sort -u
+   ```
+
+   Upgrade the clients whose version in the first column is older than the one that you installed. If the last column is not `user/` and the name in the third column, the mount used `--ref-prefix`. Change such a job to a prefix that doesn't start with `user/`, such as `ci/nightly`, and give its account the role `ci`.
+3. Add the missing accounts to the file. For example, for `Would refuse without audit: true: permission denied on PutObject: nightly@acme-ci.iam.gserviceaccount.com needs the role writer, ci or pusher`, add `user:nightly@acme-ci.iam.gserviceaccount.com` below `ci`.
+4. When only calls are left that you want to refuse, [copy the workspaces](#move-workspaces-to-the-new-names) and remove `audit: true`.
+
+To add an account later, search the log for `Refused` in the same way. Refused calls don't appear in the request log.
+
+##### Move workspaces to the new names
+
+Without roles, and with `audit: true`, a workspace belongs to the OS user name on the client. When you remove `audit: true`, it belongs to the email of the user, in lower case and with `=` in place of `@`. Users then no longer see their old workspaces, so copy them right before that:
+
+1. Upgrade all clients and run `abfs cacheman wait -t 600 && abfs cacheman restart` on them, so that cacheman finishes its uploads before it stops. The server refuses the workspaces and the mount and build records of older clients, because they still use the OS user name.
+2. Ask everyone to run `abfs unmount --all`, and to wait with new mounts until you are done. A workspace keeps its name while it is attached to a mount, and so do the build records of the mount, so the server refuses what they save later. If a mount was forgotten, run `abfs ws detach` and `abfs ws attach -s local-wins <workspace>` in it after step 4. That saves its changes under the new name. In a mount of an older client this doesn't work, so copy the changes out of it.
+3. As a user with the role `admin`, copy the workspaces of each user. A copy replaces a workspace with the same name, so first check that there is nothing below the new name. This must print nothing:
+
+   ```sh
+   OLD=kim             # the OS user name
+   NEW=kim=example.com # the email with = in place of @
+   REFS=refs/abfs/ws/user
+   abfs test-client search-ref -s default-server -p abfs-meta -r "$REFS/$NEW"
+   ```
+
+   Then copy:
+
+   ```sh
+   abfs test-client search-ref -s default-server -p abfs-meta -r "$REFS/$OLD" |
+     sed -nE "s#^abfs-meta ([0-9a-f]+) $REFS/$OLD(/|\$)#\1 $REFS/$NEW\2#p" |
+     abfs test-client put-ref -s default-server -p abfs-meta
+   ```
+
+   `put-ref` skips a workspace with a space in its name and prints `expected a pair of hash and reference`. Its user can first make a copy with another name with `abfs ws clone`.
+4. Remove `audit: true`. After two minutes, `abfs ws list` shows the copies.
+
+If everyone has the same OS user name, as on many cloud workstations, `abfs ws list` shows the workspaces of all users before the change. Each user then has to tell you which ones are theirs. Copy them one at a time, for example with `OLD=user/feature-a` and `NEW=kim=example.com/feature-a`.
+
+If two OS users log in with the same account, their workspaces get the same new name. Don't copy both to `NEW=kim=example.com`, because then a workspace of one replaces one of the other. Copy those of the second user one at a time and rename them, for example with `OLD=build/feature-a` and `NEW=kim=example.com/build-feature-a`.
+
+Don't copy again after users have started to work with the new names, because that puts the old content back. The old names stay on the server, and only an admin can read them.
+
+If you stop using roles, or put `audit: true` back, the clients use the OS user name again, and users see their workspaces as they were before the copy. The newer work is still there, under the email. To bring it back, make the same copy with `OLD` and `NEW` exchanged. The check then prints the workspaces from before the copy, which the newer ones replace.
+
+On a machine that mounts right after cacheman has started, such as a CI node, wait for `abfs cacheman remote-ok` first. A mount also works without the server, but if cacheman doesn't know the name of the user yet, the mount takes the OS user name and the server refuses its records.
+
 ### Configuration
 
 Some configuration of ABFS is still done through command-line flags, but we are trying to move everything to use configuration stored in the CAS itself for dynamic update purposes. We call this feature Hashpaths and you can read more in the [Hashpath code comments](../../shared/hashpath/README.md).
@@ -119,6 +255,8 @@ The bootstrapping process could use some improvements here, but you currently ne
 <summary>With TLS</summary>
 
 If you used a private CA, also pass `--root-ca-file` with the absolute path to the certificate file before the `init` part of the command.
+
+If clients connect with TLS through `--tunnel-ports`, they connect to `localhost`, so also pass `--tls-server-name` with a name that is in the certificate of every remote server.
 
 ```sh
 SERVER= # must match a name in the certificate
@@ -238,7 +376,7 @@ This is run on the client you set up above.
 
 Every client running abfs has their own configuration file. This is written by their initial `abfs init` and can be viewed and edited with `abfs config` flags and subcommands. However, most clients connected to your CAS server should be using the same configuration, so we have this feature to manage most of the configuration centrally.
 
-Don't put `disable-tls` or `root-ca-file` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
+Don't put `disable-tls`, `root-ca-file`, `tls-server-name`, `auth-type` or `auth-audience` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
 
 Replace the `manifest-server:` and any other needed values below for your setup. On your client machine, run the following:
 
@@ -284,6 +422,8 @@ To enable faster source control operations, ABFS requires a slightly patched ver
     abfs --no-local-cache push -r "$REPO_DIR"
     echo "$(git -C "$REPO_DIR" rev-parse HEAD) refs/heads/stable-abfs" | abfs test-client put-ref -s gerrit.googlesource.com -p git-repo
     ```
+
+    If the server has [roles](#give-roles-to-users), `put-ref` needs the role `pusher` or `admin`.
 
 3. Check that the ref is there. This prints the commit hash followed by `refs/heads/stable-abfs`:
 

@@ -29,6 +29,7 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.LocalOnly, "local-only", "l", fmt.Sprintf("Run %s locally without remote access (override config)", flavor.Name))
 	optflags.OptVar(fl, &c.AuthType, "auth-type", "", fmt.Sprintf("Auth type [%s] (override config)", instance.AuthTypes()))
 	optflags.OptString(fl, &c.RootCAFile, "root-ca-file", "", "If provided, this is used as the root CA rather than system defaults")
+	optflags.OptString(fl, &c.TLSServerName, "tls-server-name", "", "The name to expect in the server certificate, needed with TLS over --tunnel-ports (default is the host in --remote-servers)")
 	optflags.OptStringSlice(fl, &c.RemoteServers, "remote-servers", "s", "The remote servers to talk to (override config)")
 	optflags.OptIntSlice(fl, &c.TunnelPorts, "tunnel-ports", "t", "The local ports to use for ssh port-forwarding, zero means no port-forwarding (override config)")
 	optflags.OptString(fl, &c.RemoteProject, "remote-project", "", "The GCP project of the buildman Pub/Sub topics and subscriptions")

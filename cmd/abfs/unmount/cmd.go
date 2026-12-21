@@ -135,7 +135,7 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 		return err
 	}
 	mountPoint = resolvedMP
-	wss := workspaces.NewWorkspaces(c.Store, c.Cacheman)
+	wss := workspaces.NewWorkspaces(c.Store, c.Cacheman, c.Config.LocalOnly)
 
 	wsStatus, err := wss.StatusFromPath(mountPoint)
 	wsStatusNotExists := entities.IsNotExist(err)
@@ -174,6 +174,9 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 			}
 		}
 
+		if err := wss.SetUserFromStatus(wsStatus); err != nil {
+			return err
+		}
 		if err := wss.Remove(wsStatus.Name, entities.ZeroHash); err != nil {
 			return fmt.Errorf("failed to remove workspace %s: %v", wsStatus.Name, err)
 		}

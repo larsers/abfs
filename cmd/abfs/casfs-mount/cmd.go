@@ -42,6 +42,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/user"
 	"github.com/google/abfs/shared/version"
+	"github.com/google/abfs/workspaces"
 )
 
 const CASFSDaemonEnvVar = "CASFS_MOUNT_DAEMON"
@@ -91,7 +92,7 @@ func (c *casfsMountCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringVar(&c.cpuProf, "cpu-pprof", "", "Enable cpu pprof, writing data to this file")
 	fl.BoolVar(&c.useDaemon, "daemon", false, "Run the server in a daemon more (puts the server in background on a successful mount)")
 	args.OptChoice(fl, &c.checkMount, "check-mount", "", "check", []string{"ignore", "check", "force"}, "Check the mount point before mounting, 'force' will force unmount any ABFS mounted file systems.")
-	fl.StringVarP(&c.metaRefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER)")
+	fl.StringVarP(&c.metaRefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER, or the email if the server has roles)")
 	args.SetPath(fl, "cpu-pprof")
 
 }
@@ -218,7 +219,11 @@ func (c *casfsMountCmd) newMountDetails() (*binding.MountDetails, error) {
 
 	refPrefix := c.metaRefPrefix
 	if refPrefix == "" {
-		refPrefix = "user/" + currUser.Username
+		name, err := workspaces.RecordUserName(c.Config.LocalOnly, c.Cacheman)
+		if err != nil {
+			return nil, err
+		}
+		refPrefix = "user/" + name
 	}
 
 	refPrefix = path.Clean(refPrefix)

@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
+	"github.com/google/abfs/workspaces"
 )
 
 // snapshotRefTimeout bounds how long ws snapshot waits for cacheman to
@@ -44,8 +45,13 @@ func snapshotRef(user string, h entities.Hash) string {
 // again moves its update time, which keeps the snapshot for another retention
 // period. A failed or unconfirmed write only logs a warning: the snapshot
 // itself is stored, and a write still queued in cacheman can land later.
-func putSnapshotRef(config *instance.Config, refs refPutter, user string, h entities.Hash) {
+func putSnapshotRef(config *instance.Config, refs refPutter, userName func() (string, error), h entities.Hash) {
 	if config == nil || !config.GCKeepAlive || config.LocalOnly {
+		return
+	}
+	user, err := userName()
+	if err != nil {
+		log.Printf("Warning: no ref was written for snapshot %s: %v; the server GC may remove it", h, err)
 		return
 	}
 	ref := snapshotRef(user, h)
@@ -55,5 +61,11 @@ func putSnapshotRef(config *instance.Config, refs refPutter, user string, h enti
 }
 
 func (c *snapshotCmd) putRef(h entities.Hash) {
-	putSnapshotRef(c.Config, c.refs, c.workspaces.User, h)
+	putSnapshotRef(c.Config, c.refs, c.recordUserName, h)
+}
+
+// recordUserName is like the name of a mount record, because a snapshot has to work while the server
+// is away too. Cacheman then keeps the write of the ref until the server is back.
+func (c *snapshotCmd) recordUserName() (string, error) {
+	return workspaces.RecordUserName(c.Config.LocalOnly, c.Cacheman)
 }

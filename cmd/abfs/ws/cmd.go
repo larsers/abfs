@@ -81,7 +81,7 @@ func (c *wsCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *wsCmd) initWorkspaces() {
-	c.workspaces = workspaces.NewWorkspaces(c.Store, c.Cacheman)
+	c.workspaces = workspaces.NewWorkspaces(c.Store, c.Cacheman, c.Config.LocalOnly)
 }
 
 func (c *wsCmd) run(path string) error {
