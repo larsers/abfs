@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 )
 
 type ACLServer struct {
@@ -60,13 +61,18 @@ func (s *ACLServer) isMatchingUserRef(server, project, ref, email string) bool {
 	return false
 }
 
-func (s *ACLServer) hasAccess(server, project, ref, email string, accessType remote.AccessType) (bool, error) {
+func (s *ACLServer) hasAccess(ctx context.Context, server, project, ref, email string, accessType remote.AccessType) (bool, error) {
 	if s.evaluator == nil {
 		return true, nil
 	}
 
 	ref = withoutEmptyParts(ref)
-	if s.isMatchingUserRef(server, project, ref, email) {
+	// With roles, a personal ref has the full email in its name. A trial of the roles changes nothing.
+	if caller, ok := authz.FromContext(ctx); ok && !caller.Audit {
+		if caller.OwnsRef(project, ref) {
+			return true, nil
+		}
+	} else if s.isMatchingUserRef(server, project, ref, email) {
 		return true, nil
 	}
 
@@ -107,7 +113,7 @@ func (s *ACLServer) GetRefs(ctx context.Context, server string, project string, 
 
 	filteredRefs := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		hasAccess, err := s.hasAccess(server, project, ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, project, ref, user.Email, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +142,7 @@ func (s *ACLServer) SearchRefs(ctx context.Context, server string, project strin
 
 	filteredRefs := make([]entities.ProjectRefHash, 0, len(result))
 	for _, rh := range result {
-		hasAccess, err := s.hasAccess(server, rh.Project, rh.Ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, rh.Project, rh.Ref, user.Email, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +164,7 @@ func (s *ACLServer) PutRefs(ctx context.Context, server string, project string, 
 	}
 
 	for _, rh := range refs {
-		hasAccess, err := s.hasAccess(server, project, rh.Ref, user.Email, remote.AuthWrite)
+		hasAccess, err := s.hasAccess(ctx, server, project, rh.Ref, user.Email, remote.AuthWrite)
 		if err != nil {
 			return err
 		}

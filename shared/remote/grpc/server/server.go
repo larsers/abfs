@@ -15,6 +15,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/remote/grpc/authn"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
@@ -58,6 +60,8 @@ type GRPCServerOpts struct {
 	// AuthAudiences are the audiences of the ID tokens to accept, needed with AuthEnabled. "*"
 	// accepts a token made for any service.
 	AuthAudiences []string
+	// Roles limits what callers can do. It needs AuthEnabled. Without it they can do everything.
+	Roles *authz.RolesFile
 
 	ExtraServerOpts []grpc.ServerOption
 }
@@ -96,6 +100,16 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 		streamInterceptors = append(streamInterceptors, streamAuth)
 		fmt.Println("Auth interceptors enabled.")
 	}
+	abfsServer := o.Server
+	if o.Roles != nil {
+		if !needAuth {
+			return nil, errors.New("roles need authentication")
+		}
+		gate := &roleGate{roles: o.Roles, aresServices: o.ProxyPrefixToConnManager}
+		unaryInterceptors = append(unaryInterceptors, gate.unaryInterceptor)
+		streamInterceptors = append(streamInterceptors, gate.streamInterceptor)
+		abfsServer = servers.NewRoleServer(abfsServer)
+	}
 
 	// Add the chained interceptors to server options
 	if len(unaryInterceptors) > 0 {
@@ -121,7 +135,7 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 		}
 	}
 	s := grpc.NewServer(serverOpts...)
-	pbServer := abfsgrpc.NewPBServer(o.Server)
+	pbServer := abfsgrpc.NewPBServer(abfsServer)
 	pb.RegisterABFSServer(s, pbServer)
 	hs.SetServingStatus(pb.ABFS_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
 	grpc_health_v1.RegisterHealthServer(s, hs)

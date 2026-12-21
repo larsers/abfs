@@ -60,7 +60,16 @@ func (s *keyServer) RoundTrip(*http.Request) (*http.Response, error) {
 	return rec.Result(), nil
 }
 
-func TestNewGRPCServer_Auth(t *testing.T) {
+const testAudience = "https://abfs.example"
+
+// authServer is a running server that checks tokens.
+type authServer struct {
+	conn *grpc.ClientConn
+	key  *rsa.PrivateKey
+}
+
+func newAuthServer(t *testing.T, o *GRPCServerOpts) *authServer {
+	t.Helper()
 	require := require.New(t)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(err)
@@ -70,11 +79,9 @@ func TestNewGRPCServer_Auth(t *testing.T) {
 		PublicKeys: []oidctest.PublicKey{{PublicKey: key.Public(), KeyID: "key", Algorithm: "RS256"}},
 	}}
 
-	s, err := NewGRPCServer(&GRPCServerOpts{
-		Server:        mockRemoteCloser{},
-		AuthEnabled:   true,
-		AuthAudiences: []string{"https://abfs.example"},
-	})
+	o.AuthEnabled = true
+	o.AuthAudiences = []string{testAudience}
+	s, err := NewGRPCServer(o)
 	require.NoError(err)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(err)
@@ -83,27 +90,43 @@ func TestNewGRPCServer_Auth(t *testing.T) {
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(err)
 	t.Cleanup(func() { _ = conn.Close() })
+	return &authServer{conn: conn, key: key}
+}
 
+func (s *authServer) token(audience, email, hostedDomain string) string {
+	return oidctest.SignIDToken(s.key, "key", "RS256", fmt.Sprintf(
+		`{"iss":"https://accounts.google.com","aud":%q,"sub":"test-sub","email":%q,"email_verified":true,"hd":%q,"iat":%d,"exp":%d}`,
+		audience, email, hostedDomain, time.Now().Unix(), time.Now().Add(time.Hour).Unix()))
+}
+
+func clientContext(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	ctx = metadata.AppendToOutgoingContext(ctx, "client-version", "0.1.2")
-	withAudience := func(audience string) context.Context {
-		token := oidctest.SignIDToken(key, "key", "RS256", fmt.Sprintf(
-			`{"iss":"https://accounts.google.com","aud":%q,"sub":"test-sub","email":"test@example.com","email_verified":true,"iat":%d,"exp":%d}`,
-			audience, time.Now().Unix(), time.Now().Add(time.Hour).Unix()))
-		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
-	}
-	client := pb.NewABFSClient(conn)
+	t.Cleanup(cancel)
+	return metadata.AppendToOutgoingContext(ctx, "client-version", "0.1.2")
+}
 
-	_, err = client.WhoAmI(ctx, &pb.WhoAmIRequest{})
+func withToken(ctx context.Context, token string) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+}
+
+func TestNewGRPCServer_Auth(t *testing.T) {
+	require := require.New(t)
+	s := newAuthServer(t, &GRPCServerOpts{Server: mockRemoteCloser{}})
+	ctx := clientContext(t)
+	withAudience := func(audience string) context.Context {
+		return withToken(ctx, s.token(audience, "test@example.com", ""))
+	}
+	client := pb.NewABFSClient(s.conn)
+
+	_, err := client.WhoAmI(ctx, &pb.WhoAmIRequest{})
 	require.Equal(codes.Unauthenticated, status.Code(err), "without a token: %v", err)
 	_, err = client.WhoAmI(withAudience("https://other.example"), &pb.WhoAmIRequest{})
 	require.Equal(codes.Unauthenticated, status.Code(err), "token for another service: %v", err)
-	resp, err := client.WhoAmI(withAudience("https://abfs.example"), &pb.WhoAmIRequest{})
+	resp, err := client.WhoAmI(withAudience(testAudience), &pb.WhoAmIRequest{})
 	require.NoError(err)
 	require.Equal("test@example.com", resp.Email)
 	require.Equal("test-sub", resp.Sub)
-	_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	_, err = grpc_health_v1.NewHealthClient(s.conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
 	require.NoError(err)
 }
 

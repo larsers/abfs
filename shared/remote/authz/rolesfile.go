@@ -49,6 +49,8 @@ type RolesFile struct {
 	path  string
 	table *reload.Reloader[*roleTable]
 
+	refusals *refusalLog
+
 	mu         sync.Mutex
 	auditLogAt time.Time
 }
@@ -77,7 +79,7 @@ func OpenRolesFile(path string) (*RolesFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &RolesFile{path: path, table: table}
+	f := &RolesFile{path: path, table: table, refusals: &refusalLog{counts: make(map[refusalKey]int)}}
 	f.logAudit(table.Get().audit)
 	return f, nil
 }
@@ -90,7 +92,7 @@ func (f *RolesFile) Caller(user remote.User) Caller {
 	if user.HostedDomain != "" {
 		roles |= table.domains[lowerASCII(user.HostedDomain)]
 	}
-	return Caller{Email: user.Email, Roles: roles, Audit: table.audit}
+	return Caller{Email: user.Email, Roles: roles, Audit: table.audit, refusals: f.refusals}
 }
 
 func (f *RolesFile) logAudit(audit bool) {

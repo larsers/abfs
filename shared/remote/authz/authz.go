@@ -16,8 +16,12 @@
 package authz
 
 import (
+	"context"
+	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/google/abfs/shared/remote"
 )
 
 // Roles is a set of roles.
@@ -29,7 +33,26 @@ const (
 	CI
 	Pusher
 	Admin
+
+	AnyRole = Reader | Writer | CI | Pusher | Admin
 )
+
+var roleNames = []string{"reader", "writer", "ci", "pusher", "admin"}
+
+// String returns for example "writer, ci or pusher".
+func (r Roles) String() string {
+	var names []string
+	for i, name := range roleNames {
+		if r&(1<<i) != 0 {
+			names = append(names, name)
+		}
+	}
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	last := len(names) - 1
+	return strings.Join(names[:last], ", ") + " or " + names[last]
+}
 
 // Caller is who made a call, and what the roles file said about them at that time.
 type Caller struct {
@@ -37,11 +60,45 @@ type Caller struct {
 	Roles Roles
 	// Audit is true if a call that the caller may not make is only logged.
 	Audit bool
+
+	refusals *refusalLog
+}
+
+type callerKey struct{}
+
+// NewContext returns a context with the caller, so that all checks of a call use the same roles.
+func NewContext(ctx context.Context, caller Caller) context.Context {
+	return context.WithValue(ctx, callerKey{}, caller)
+}
+
+// FromContext returns the caller from the context. There is none on a server without a roles file.
+func FromContext(ctx context.Context) (Caller, bool) {
+	caller, ok := ctx.Value(callerKey{}).(Caller)
+	return caller, ok
 }
 
 // Has reports whether the caller has one of the roles. An admin has every role.
 func (c Caller) Has(roles Roles) bool {
 	return c.Roles&(roles|Admin) != 0
+}
+
+// Require refuses the call if the caller has none of the roles.
+func (c Caller) Require(call string, roles Roles) error {
+	if c.Has(roles) {
+		return nil
+	}
+	return c.Refuse(call, "the role "+roles.String())
+}
+
+// Refuse logs that the caller may not make a call without what it needs, and returns the error for
+// the caller. It returns nil if the roles file asks only for the log.
+func (c Caller) Refuse(call, needs string) error {
+	err := &remote.ErrPermissionDenied{Action: fmt.Sprintf("%s: %s needs %s", call, c.Email, needs)}
+	c.refusals.add(c, needs, err)
+	if c.Audit {
+		return nil
+	}
+	return err
 }
 
 var personalEmail = regexp.MustCompile(`^[a-z0-9._+'-]+@[a-z0-9.-]+$`)

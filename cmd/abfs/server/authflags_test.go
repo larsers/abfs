@@ -17,13 +17,19 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc/oidctest"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -59,6 +65,12 @@ func TestServeAuthFlags(t *testing.T) {
 		{name: "no audience", args: []string{"--auth-enabled"}, wantErr: "abfs server --auth-enabled --auth-audience"},
 		{name: "empty value", args: []string{"--auth-enabled", "--auth-audience="}, wantErr: "no audience is set"},
 		{name: "empty entry", args: []string{"--auth-enabled", "--auth-audience=a,,b"}, wantErr: "is empty"},
+		{name: "roles", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file=roles.yaml"}, wantErr: flagsAccepted},
+		{name: "roles without authentication", args: []string{"--roles-file=roles.yaml"}, wantErr: "--roles-file needs --auth-enabled"},
+		{name: "roles without hash validation", args: []string{"--auth-enabled", "--auth-audience=a", "--roles-file=roles.yaml", "--no-hash-validation"}, wantErr: "--roles-file can't be combined with --no-hash-validation"},
+		{name: "no hash validation", args: []string{"--auth-enabled", "--auth-audience=a", "--no-hash-validation"}, wantErr: flagsAccepted},
+		{name: "ACLs", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled"}, wantErr: flagsAccepted, wantLog: "Use --roles-file"},
+		{name: "ACLs and roles", args: []string{"--auth-enabled", "--auth-audience=a", "--acl-enabled", "--roles-file=roles.yaml"}, wantErr: flagsAccepted},
 		{name: "any audience and another", args: []string{"--auth-enabled", "--auth-audience=a,*"}, wantErr: "can't be combined"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,7 +93,9 @@ func TestServeAuthFlags(t *testing.T) {
 	}
 }
 
-func TestServeWithAuth(t *testing.T) {
+// startServer runs a server with the flags and returns a context and a connection for calls to it.
+func startServer(t *testing.T, args ...string) (context.Context, *grpc.ClientConn) {
+	t.Helper()
 	require := require.New(t)
 	lis, err := net.Listen("tcp", "localhost:0")
 	require.NoError(err)
@@ -91,9 +105,9 @@ func TestServeWithAuth(t *testing.T) {
 	c := NewCmd(nil)
 	fl := pflag.NewFlagSet("server", pflag.ContinueOnError)
 	c.RegisterFlags(fl)
-	require.NoError(fl.Parse([]string{"--auth-enabled", "--auth-audience=a,b", fmt.Sprintf("--port=%d", addr.Port)}))
+	require.NoError(fl.Parse(append(args, fmt.Sprintf("--port=%d", addr.Port))))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	go func() {
 		// Serve has no way to stop, so it only returns if the server can't start.
 		log.Printf("Serve returned: %v", c.Serve(context.Background(), inmemory.New()))
@@ -103,7 +117,76 @@ func TestServeWithAuth(t *testing.T) {
 	conn, err := grpc.NewClient(addr.String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(err)
 	t.Cleanup(func() { _ = conn.Close() })
-	ctx = metadata.AppendToOutgoingContext(ctx, "client-version", servers.ClientMinVersion)
-	_, err = pb.NewABFSClient(conn).WhoAmI(ctx, &pb.WhoAmIRequest{}, grpc.WaitForReady(true))
-	require.Equal(codes.Unauthenticated, status.Code(err), "error: %v", err)
+	return metadata.AppendToOutgoingContext(ctx, "client-version", servers.ClientMinVersion), conn
+}
+
+func TestServeWithAuth(t *testing.T) {
+	ctx, conn := startServer(t, "--auth-enabled", "--auth-audience=a,b")
+	_, err := pb.NewABFSClient(conn).WhoAmI(ctx, &pb.WhoAmIRequest{}, grpc.WaitForReady(true))
+	require.Equal(t, codes.Unauthenticated, status.Code(err), "error: %v", err)
+}
+
+func TestServeRolesFileErrors(t *testing.T) {
+	for _, tc := range []struct{ name, content, wantErr string }{
+		{"missing", "", "no such file"},
+		{"empty", "# nothing yet\n", "no user or domain has a role"},
+		{"unknown key", "admin:\n  - user:kim@example.com\nwriters:\n  - domain:example.com\n", "line 3: field writers not found"},
+		{"wrong entry", "admin:\n  - kim@example.com\n", `line 2: invalid entry "kim@example.com"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			path := filepath.Join(t.TempDir(), "roles.yaml")
+			if tc.content != "" {
+				require.NoError(os.WriteFile(path, []byte(tc.content), 0600))
+			}
+			c := NewCmd(nil)
+			fl := pflag.NewFlagSet("server", pflag.ContinueOnError)
+			c.RegisterFlags(fl)
+			require.NoError(fl.Parse([]string{"--auth-enabled", "--auth-audience=a", "--roles-file", path, "--port=0"}))
+			err := c.Serve(context.Background(), inmemory.New())
+			require.ErrorContains(err, "--roles-file "+path)
+			require.ErrorContains(err, tc.wantErr)
+		})
+	}
+
+	fl := pflag.NewFlagSet("server", pflag.ContinueOnError)
+	NewCmd(nil).RegisterFlags(fl)
+	require.ErrorContains(t, fl.Parse([]string{"--roles-file="}), "the path is empty")
+}
+
+// keyServer answers the requests of the server for the signing keys of Google.
+type keyServer struct {
+	oidctest.Server
+}
+
+func (s *keyServer) RoundTrip(*http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/keys", nil))
+	return rec.Result(), nil
+}
+
+func TestServeWithRoles(t *testing.T) {
+	require := require.New(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(err)
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	http.DefaultTransport = &keyServer{oidctest.Server{
+		PublicKeys: []oidctest.PublicKey{{PublicKey: key.Public(), KeyID: "key", Algorithm: "RS256"}},
+	}}
+	rolesFile := filepath.Join(t.TempDir(), "roles.yaml")
+	require.NoError(os.WriteFile(rolesFile, []byte("reader:\n  - user:kim@example.com\n"), 0600))
+
+	ctx, conn := startServer(t, "--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile)
+	headers := func(email string) error {
+		token := oidctest.SignIDToken(key, "key", "RS256", fmt.Sprintf(
+			`{"iss":"https://accounts.google.com","aud":"a","sub":"1","email":%q,"email_verified":true,"iat":%d,"exp":%d}`,
+			email, time.Now().Unix(), time.Now().Add(time.Hour).Unix()))
+		ctx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+		_, err := pb.NewABFSClient(conn).Headers(ctx, &pb.HeadersRequest{}, grpc.WaitForReady(true))
+		return err
+	}
+	require.NoError(headers("kim@example.com"))
+	err = headers("sam@example.com")
+	require.Equal(codes.PermissionDenied, status.Code(err), "error: %v", err)
 }

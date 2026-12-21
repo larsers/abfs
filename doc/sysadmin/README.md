@@ -33,7 +33,7 @@ Depending on your Android history, the full git-pusher source code run could tak
 Start the main CAS gRPC server with an existing backing directory.
 
 > [!WARNING]
-> By default, the CAS server has no authentication or authorization. Anyone who has network access to it can read and write any data. Please ensure it is firewalled appropriately. The server can also [require authentication](#require-authentication).
+> By default, the CAS server has no authentication or authorization. Anyone who has network access to it can read and write any data. Please ensure it is firewalled appropriately. The server can also [require authentication](#require-authentication) and [limit what each user can do](#give-roles-to-users).
 
 #### Choose a transport mode
 
@@ -109,7 +109,7 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE file-based --local-d
 
 #### Require authentication
 
-With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. Only health checks need no token. It does not limit what a user with a valid token can read and write.
+With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
 
 Use this together with TLS. Without TLS, anyone on the network path can read a token and use it until it expires.
 
@@ -130,13 +130,69 @@ The audience of a token says which service it was made for. What to list depends
 > * The owner of any Google Cloud project can get a token for any audience with a service account of that project.
 > * `gcloud` has a client ID of its own that all its users share. If you list it, the server accepts the `gcloud` login of any Google account.
 >
-> So keep the server firewalled as you would without authentication.
+> So keep the server firewalled as you would without authentication. With [roles](#give-roles-to-users), the server also refuses users that you don't list.
 
 If you don't know the values, start the server with `--auth-audience '*'` for a while. It then accepts tokens that were made for any service, and logs each different audience once (up to 100). Replace the `*` with the values you expect from your clients.
 
 The server needs outbound HTTPS access to `www.googleapis.com` to fetch the keys that verify the tokens. If a fetch fails, it logs a warning and uses the previous keys until they are 6 to 7 hours old. After that, calls fail with `identity provider unavailable`, and clients keep retrying file downloads for up to an hour. The clock of the server must be right to within a minute.
 
 The clients and git-pushers need `--auth-type`, and `--auth-audience` for gcpsa, before the `init` or `git-pusher` part of their commands below. To check the token of a client, run `abfs test-client who-am-i` on it.
+
+#### Give roles to users
+
+With `--roles-file`, the server refuses users without a role, and limits what the others can do. The flag needs `--auth-enabled` and names a YAML file on the server:
+
+```yaml
+# audit: true      # only log what the server would refuse
+reader:            # for example a dashboard that collects statistics
+  - user:dashboard@acme-tools.iam.gserviceaccount.com
+writer:            # developers, and builds of unreviewed code
+  - domain:example.com
+  - user:presubmit@acme-ci.iam.gserviceaccount.com
+ci:                # builds of reviewed code
+  - user:release-build@acme-ci.iam.gserviceaccount.com
+pusher:
+  - user:git-pusher@acme-abfs.iam.gserviceaccount.com
+admin:
+  - user:kim@example.com
+```
+
+| Role | What it allows |
+| --- | --- |
+| `reader` | Read files, build results, git refs and build records, but not the workspaces and snapshots of others |
+| `writer` | The same as `reader`, and mount, build, and save own workspaces and snapshots |
+| `ci` | The same as `writer`, and store build results for everyone, record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
+| `pusher` | The same as `reader`, and store sources and git refs. This is the role for git-pushers |
+| `admin` | Everything, including the central configuration and removing build records |
+
+* `user:` is the email of a person or a service account.
+* `domain:` is the domain of a Google Workspace or Cloud Identity organization, without its subdomains. It covers the accounts that the organization manages, which have the domain in the hosted domain (`hd`) claim of their token. It doesn't cover service accounts, or a personal Google account with an email address in the domain. List those with `user:`.
+* A user in several lists has all of these roles.
+
+The server reads a changed file within a minute. Replace the file with a rename, so that the server never reads a half-written one. The server doesn't start with a file that has a mistake. If a mistake gets into the file later, the server logs a warning and keeps using the previous roles.
+
+Before you turn this on, note that:
+
+* Developers no longer share build results with each other. They use the results of `ci` builds, and their own stay in their local cache.
+* ARES workers, buildman, and everyone who runs actions on ARES need `ci`.
+* The in-memory server doesn't check the hash of an object, so use roles there only for tests.
+
+**Try it without refusing anything**
+
+1. Put `audit: true` into the file and start the server with `--roles-file`. The server then allows every call, and logs a warning about this at the start and once a day.
+2. Let everyone work as usual, and search the server log for `Would refuse`. The message names the user, the call and the missing role. For each user and missing role, the server logs the first call and then once a minute how many followed.
+
+   Lines about workspaces and about mount and build records are normal in the trial, for everyone who mounts. With roles, these belong to the email of a user, but the clients still use the OS user name. For example:
+
+   ```
+   Would refuse without audit: true: permission denied on PutRefs of "refs/abfs/mount/user/kim/1766300000000000000" in project "abfs-meta": kim@example.com needs a ref below refs/abfs/mount/user/kim=example.com/, because other names belong to other users
+   ```
+
+   The same goes for `needs the role admin to read the workspaces and snapshots of others`. Don't make these users `admin`, because an admin can change everything.
+3. Add the missing accounts to the file. For example, for `Would refuse without audit: true: permission denied on PutObject: nightly@acme-ci.iam.gserviceaccount.com needs the role writer, ci or pusher`, add `user:nightly@acme-ci.iam.gserviceaccount.com` below `ci`.
+4. When only calls are left that you want to refuse, remove `audit: true`.
+
+To add an account later, search the log for `Refused` in the same way. Refused calls don't appear in the request log.
 
 ### Configuration
 
@@ -317,6 +373,8 @@ To enable faster source control operations, ABFS requires a slightly patched ver
     abfs --no-local-cache push -r "$REPO_DIR"
     echo "$(git -C "$REPO_DIR" rev-parse HEAD) refs/heads/stable-abfs" | abfs test-client put-ref -s gerrit.googlesource.com -p git-repo
     ```
+
+    If the server has [roles](#give-roles-to-users), `put-ref` needs the role `pusher` or `admin`.
 
 3. Check that the ref is there. This prints the commit hash followed by `refs/heads/stable-abfs`:
 

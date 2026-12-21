@@ -19,6 +19,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,8 +37,32 @@ func writeRoles(t *testing.T, content string) string {
 	return path
 }
 
-func captureLog(t *testing.T) *bytes.Buffer {
-	var buf bytes.Buffer
+// logBuffer can be read while a timer logs.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *logBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func captureLog(t *testing.T) *logBuffer {
+	var buf logBuffer
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	return &buf
@@ -75,7 +101,10 @@ admin:
 		{"no email", remote.User{}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, Caller{Email: tc.user.Email, Roles: tc.want}, f.Caller(tc.user))
+			caller := f.Caller(tc.user)
+			require.Equal(t, tc.user.Email, caller.Email)
+			require.Equal(t, tc.want, caller.Roles)
+			require.False(t, caller.Audit)
 		})
 	}
 }
@@ -133,7 +162,7 @@ func TestRolesFileReload(t *testing.T) {
 		update(broken)
 		require.Equal(Admin, f.Caller(kim).Roles, "broken file %q", broken)
 	}
-	require.Equal(3, bytes.Count(logs.Bytes(), []byte("still using the previous one")), logs.String())
+	require.Equal(3, strings.Count(logs.String(), "still using the previous one"), logs.String())
 	require.NoError(os.Remove(path))
 	now = now.Add(reload.Interval)
 	require.Equal(Admin, f.Caller(kim).Roles)
@@ -148,7 +177,7 @@ func TestAuditWarning(t *testing.T) {
 	path := writeRoles(t, "audit: true\n"+roles)
 	f, err := OpenRolesFile(path)
 	require.NoError(err)
-	warnings := func() int { return bytes.Count(logs.Bytes(), []byte("has audit: true")) }
+	warnings := func() int { return strings.Count(logs.String(), "has audit: true") }
 	require.Equal(1, warnings(), "at the start")
 
 	now := time.Now()
