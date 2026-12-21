@@ -28,6 +28,7 @@ const (
 	configRef = "config"
 
 	needsAdmin = "the role admin"
+	needsPlain = "a ref name without a slash at the start or the end and without two slashes in a row"
 )
 
 var (
@@ -38,7 +39,8 @@ var (
 )
 
 // splitRef returns the parts of a ref without empty ones, which the file-based backend drops too.
-// It returns false if a part is "." or "..".
+// It returns false if a part is "." or "..". The Spanner backend keeps the empty parts, and a ref from
+// the time without roles can have some, so who may read it depends on the name without them.
 func splitRef(ref string) ([]string, bool) {
 	parts := strings.FieldsFunc(ref, func(r rune) bool { return r == '/' })
 	return parts, !slices.Contains(parts, ".") && !slices.Contains(parts, "..")
@@ -62,8 +64,12 @@ func (c Caller) OwnsRef(project, ref string) bool {
 }
 
 // NeedsToPutRef returns what the caller lacks to write a ref, or to remove it. It returns an empty
-// string if the caller may do that.
+// string if the caller may do that. Nobody may write a ref with an empty part: the collector and the
+// searches of clients would not see "refs/abfs//ws/x" as a workspace.
 func (c Caller) NeedsToPutRef(project, ref string, remove bool) string {
+	if ref != "" && slices.Contains(strings.Split(ref, "/"), "") {
+		return needsPlain
+	}
 	if c.Has(Admin) {
 		return ""
 	}

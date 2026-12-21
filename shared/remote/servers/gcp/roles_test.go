@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -295,6 +296,65 @@ func TestRoles_FailedExchangeHidesValue(t *testing.T) {
 	for _, err := range exchange("pusher@example.com", "p", "refs/heads/main") {
 		require.ErrorAs(err, &mismatch)
 		require.Equal(secret, mismatch.Actual)
+	}
+}
+
+// Spanner keeps the slashes of a name, so "refs/abfs//ws/x" is not a workspace for the collector.
+func TestRoles_RefsWithEmptyParts(t *testing.T) {
+	require := require.New(t)
+	const meta = entities.ABFSMetaProject
+	s := newEmulatorCASDBServer(t)
+	client := newRoleClient(t, s)
+	blob := putTestBlob(t, s, "content")
+	// These are from the time without roles.
+	own := []string{"/refs/abfs/ws/user/writer=example.com/x", "refs/abfs/ws/user/writer=example.com/x"}
+	others := []string{
+		"/refs/abfs/ws/user/kim=example.com/x",
+		"refs/abfs//ws/user/kim=example.com/x",
+		"refs/abfs/ws/user/kim=example.com/x/",
+		"refs/abfs/ws/user/kim=example.com/x",
+	}
+	for _, ref := range append(slices.Clone(own), others...) {
+		require.NoError(s.PutRefs(context.Background(), "srv", meta, []remote.RefHash{{Ref: ref, Hash: blob}}))
+	}
+
+	for _, email := range []string{"writer@example.com", "admin@example.com"} {
+		for _, ref := range []string{"/refs/abfs/build/user/writer=example.com/1", "refs/abfs/ws/user/writer=example.com/x/", "refs/abfs//ws/user/writer=example.com/x"} {
+			for _, err := range []error{
+				client.PutRefs(client.as(email), "srv", meta, []remote.RefHash{{Ref: ref, Hash: blob}}),
+				client.XchgRef(client.as(email), "srv", meta, ref, blob, entities.ZeroHash),
+				client.XchgRefs(client.as(email), "srv", meta, []remote.RefXchg{{Ref: ref, Desired: blob}}),
+			} {
+				require.True(abfsgrpc.IsAccessRefusal(err), "%q as %s: %v", ref, email, err)
+				require.ErrorContains(err, "without two slashes in a row")
+			}
+		}
+	}
+
+	read := func(email string) (got []string) {
+		all := append(slices.Clone(own), others...)
+		hashes, err := client.GetRefs(client.as(email), "srv", meta, all)
+		require.NoError(err)
+		for i, hash := range hashes {
+			if hash == blob {
+				got = append(got, all[i])
+			}
+		}
+		return got
+	}
+	search := func(email, project string) (got []string) {
+		found, err := client.SearchRefs(client.as(email), "srv", project, "", 0)
+		require.NoError(err)
+		for _, rh := range found {
+			got = append(got, rh.Ref)
+		}
+		return got
+	}
+	require.Equal(own, read("writer@example.com"))
+	require.Equal(append(slices.Clone(own), others...), read("admin@example.com"))
+	for _, project := range []string{meta, ""} {
+		require.ElementsMatch(own, search("writer@example.com", project))
+		require.ElementsMatch(append(slices.Clone(own), others...), search("admin@example.com", project))
 	}
 }
 

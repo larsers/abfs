@@ -52,7 +52,7 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "parent part", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.com/../sam=example.com/x", want: needsAdmin},
 		{name: "own name in another project", caller: kim, project: "platform/build", ref: "refs/abfs/ws/user/kim=example.com/x", want: needsAdmin},
 		{name: "email without a name", caller: Caller{Email: "kim/x@example.com", Roles: Writer}, project: meta, ref: "refs/abfs/ws/user/kim/x=example.com/x", want: needsAdmin},
-		{name: "no email", caller: Caller{Roles: Writer}, project: meta, ref: "refs/abfs/ws/user//x/y", want: needsAdmin},
+		{name: "no email", caller: Caller{Roles: Writer}, project: meta, ref: "refs/abfs/ws/user//x/y", want: needsPlain},
 		{name: "reader", caller: Caller{Email: "kim@example.com", Roles: Reader}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", want: "the role writer or ci"},
 		{name: "old name of a user who is not listed yet", caller: Caller{Email: "kim@example.com"}, project: meta, ref: "refs/abfs/ws/user/kim/x", want: "the role writer or ci"},
 
@@ -71,7 +71,7 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "branch with the name of a protected ref", caller: pusher, project: "platform/build", ref: "refs/heads/acl"},
 		{name: "branch as CI", caller: ci, project: "platform/build", ref: "refs/heads/main", want: "the role pusher"},
 		{name: "ACLs", caller: pusher, project: "platform/build", ref: "acl", want: needsAdmin},
-		{name: "ACLs with a slash", caller: pusher, project: "platform/build", ref: "/acl/", want: needsAdmin},
+		{name: "ACLs with a slash", caller: pusher, project: "platform/build", ref: "/acl/", want: needsPlain},
 		{name: "configuration", caller: pusher, project: "platform/build", ref: "config", want: needsAdmin},
 		{name: "ABFS ref", caller: pusher, project: "platform/build", ref: "refs/abfs/x", want: needsAdmin},
 		{name: "configuration of clients", caller: pusher, project: meta, ref: "config", want: needsAdmin},
@@ -81,6 +81,11 @@ func TestNeedsToPutRef(t *testing.T) {
 		{name: "empty ref", caller: pusher, project: "platform/build", ref: "", want: needsAdmin},
 
 		{name: "admin", caller: Caller{Email: "sam@example.com", Roles: Admin}, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x", remove: true},
+		{name: "slash at the start as admin", caller: Caller{Email: "sam@example.com", Roles: Admin}, project: meta, ref: "/config", want: needsPlain},
+		{name: "slash at the start", caller: kim, project: meta, ref: "/refs/abfs/build/user/kim=example.com/1", want: needsPlain},
+		{name: "slash at the end", caller: kim, project: meta, ref: "refs/abfs/ws/user/kim=example.com/x/", want: needsPlain},
+		{name: "two slashes", caller: ci, project: meta, ref: "refs/abfs/mount//ci/1", want: needsPlain},
+		{name: "branch with two slashes", caller: pusher, project: "platform/build", ref: "refs/heads//main", want: needsPlain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, tc.caller.NeedsToPutRef(tc.project, tc.ref, tc.remove))
@@ -99,6 +104,9 @@ func TestNeedsToReadRef(t *testing.T) {
 		{meta, "refs/abfs/ws/user/sam=example.com/x", false},
 		{meta, "refs/abfs/ws/user/kim=example.org/x", false},
 		{meta, "refs/abfs//ws/user/sam=example.com/x", false},
+		{meta, "/refs/abfs/ws/user/sam=example.com/x", false},
+		{meta, "refs/abfs/ws/user//sam=example.com/x/", false},
+		{meta, "/refs/abfs/ws/user/kim=example.com/x", true},
 		{meta, "refs/abfs/ws/user/kim=example.com/../sam=example.com/x", false},
 		{meta, "refs/abfs/ws/user/sam", false},
 		{meta, "refs/abfs/snapshot/user/sam=example.com/x", false},
