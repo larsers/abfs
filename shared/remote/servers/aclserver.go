@@ -65,6 +65,7 @@ func (s *ACLServer) hasAccess(server, project, ref, email string, accessType rem
 		return true, nil
 	}
 
+	ref = withoutEmptyParts(ref)
 	if s.isMatchingUserRef(server, project, ref, email) {
 		return true, nil
 	}
@@ -82,6 +83,11 @@ func (s *ACLServer) hasAccess(server, project, ref, email string, accessType rem
 	}
 
 	return s.evaluator.Evaluate(query)
+}
+
+// withoutEmptyParts returns the name under which the file-based backend stores a ref.
+func withoutEmptyParts(ref string) string {
+	return strings.Join(strings.FieldsFunc(ref, func(r rune) bool { return r == '/' }), "/")
 }
 
 func (s *ACLServer) requireUser(ctx context.Context) (remote.User, error) {
@@ -168,7 +174,7 @@ func (s *ACLServer) PutRefs(ctx context.Context, server string, project string, 
 	// Invalidate the ACL evaluation caches if any ACL reference is updated.
 	if s.evaluator != nil {
 		for _, rh := range refs {
-			if rh.Ref == remote.ACLRef {
+			if withoutEmptyParts(rh.Ref) == remote.ACLRef {
 				s.evaluator.DropCaches()
 				break
 			}

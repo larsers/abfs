@@ -32,6 +32,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// maxLineLength is far above a gRPC message, because older servers stored a ref name of any length.
+const maxLineLength = 16 << 20
+
 type LogRefStore struct {
 	dir           string
 	mu            sync.RWMutex
@@ -144,6 +147,10 @@ func (s *LogRefStore) Put(server string, project string, refs []entities.RefHash
 	}
 	if err := checkScheme(server); err != nil {
 		return err
+	}
+	if project == "" {
+		// The key of ref "a/b" in this project is the one of ref "a" in project "b".
+		return errors.New("cannot store refs of an empty project")
 	}
 	cleaned := cleanServerPath(server)
 	project = strings.ReplaceAll(project, "/", "@")
@@ -272,10 +279,11 @@ func (s *serverRefs) open(fileName string) error {
 
 func (s *serverRefs) load(reader io.Reader) error {
 	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, maxLineLength)
 	for lineNum := 1; scanner.Scan(); lineNum++ {
-		line := strings.TrimSpace(scanner.Text())
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) < 3 || fields[2] == "" {
+		// A ref can end with a space, so the line must not be trimmed.
+		fields := strings.SplitN(scanner.Text(), " ", 3)
+		if len(fields) < 3 || fields[0] == "" || fields[2] == "" {
 			return fmt.Errorf("unexpected number of fields in line %d", lineNum)
 		}
 		project, hashHex, ref := fields[0], fields[1], fields[2]

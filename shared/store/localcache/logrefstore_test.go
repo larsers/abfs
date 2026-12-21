@@ -140,3 +140,37 @@ func TestPutRefSeparator(t *testing.T) {
 
 	require.NoError(t, err)
 }
+
+func TestRefStore_RestartKeepsSpaces(t *testing.T) {
+	require := require.New(t)
+	dir := t.TempDir()
+	store, err := NewLogRefStore(dir)
+	require.NoError(err)
+	require.NoError(store.Put("server", "project", []entities.RefHash{{Ref: "acl", Hash: hash1}, {Ref: "acl ", Hash: hash2}}))
+	require.ErrorContains(store.Put("server", "", []entities.RefHash{{Ref: "acl/project", Hash: hash3}}), "empty project")
+	require.NoError(store.Close())
+
+	store, err = NewLogRefStore(dir)
+	require.NoError(err)
+	t.Cleanup(func() { _ = store.Close() })
+	got, err := store.Get("server", "project", []string{"acl", "acl "})
+	require.NoError(err)
+	require.Equal([]entities.Hash{hash1, hash2}, got)
+}
+
+func TestRefStore_RestartWithLongRef(t *testing.T) {
+	require := require.New(t)
+	dir := t.TempDir()
+	store, err := NewLogRefStore(dir)
+	require.NoError(err)
+	long := "refs/heads/" + strings.Repeat("x", 4<<20)
+	require.NoError(store.Put("server", "project", []entities.RefHash{{Ref: "refs/heads/main", Hash: hash1}, {Ref: long, Hash: hash2}}))
+	require.NoError(store.Close())
+
+	store, err = NewLogRefStore(dir)
+	require.NoError(err)
+	t.Cleanup(func() { _ = store.Close() })
+	got, err := store.Get("server", "project", []string{"refs/heads/main", long})
+	require.NoError(err)
+	require.Equal([]entities.Hash{hash1, hash2}, got)
+}
