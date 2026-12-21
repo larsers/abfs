@@ -62,7 +62,7 @@ func (s *PBServer) Headers(ctx context.Context, req *pb.HeadersRequest) (*pb.Hea
 	keys := HashesFromInputBytes(req.Keys)
 	headers, err := s.server.Headers(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	pbHeaders := make([]*pb.ObjectHeader, len(headers))
 	flatHeaders := make([]pb.ObjectHeader, len(headers))
@@ -78,7 +78,7 @@ func (s *PBServer) SHA256(ctx context.Context, req *pb.SHA256Request) (*pb.SHA25
 	keys := HashesFromInputBytes(req.Keys)
 	shas, err := s.server.SHA256(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 
 	return &pb.SHA256Reply{Sha256: OutputBytesFromSHA256(shas)}, nil
@@ -93,7 +93,7 @@ func (s *PBServer) GetObject(req *pb.GetObjectRequest, stream pb.ABFS_GetObjectS
 			return status.Error(codes.NotFound, "object not found on the server")
 		}
 
-		return err
+		return WrapErrorInStatus(err)
 	}
 	defer entities.CloseErrCheck(reader, &retErr)
 
@@ -119,7 +119,7 @@ func (s *PBServer) MapResults(ctx context.Context, req *pb.MapResultsRequest) (*
 	key := HashFromInputBytes(req.Id)
 	results, err := s.server.MapResults(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.MapResultsReply{Results: OutputBytesFromHashes(results)}, nil
 }
@@ -145,9 +145,7 @@ func (s *PBServer) GetRefs(ctx context.Context, req *pb.GetRefsRequest) (*pb.Get
 		return nil, status.Errorf(codes.NotFound, "the server %q not found", req.Server)
 	}
 	if err != nil {
-		// Currently, these errors don't need wrapped in a gRPC status because we just log and don't return an error
-		// if there is permission denied.
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.GetRefsReply{Hashes: OutputBytesFromHashes(hashes)}, nil
 }
@@ -159,9 +157,7 @@ func (s *PBServer) SearchRefs(ctx context.Context, req *pb.SearchRefsRequest) (*
 	}
 	result, err := s.server.SearchRefs(ctx, req.Server, req.Project, req.RefPrefix, int(req.Limit))
 	if err != nil {
-		// Currently, these errors don't need wrapped in a gRPC status because we just log and don't return an error
-		// if there is permission denied.
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 
 	refs := make([]*pb.ProjectRefHash, len(result))
@@ -209,7 +205,7 @@ func (s *PBServer) PutRefs(ctx context.Context, req *pb.PutRefsRequest) (*pb.Put
 func (s *PBServer) GetVersion(ctx context.Context, req *pb.GetVersionRequest) (*pb.GetVersionReply, error) {
 	version, err := s.server.Version(ctx)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.GetVersionReply{Version: version}, nil
 }
@@ -229,6 +225,6 @@ func (s *PBServer) WhoAmI(ctx context.Context, req *pb.WhoAmIRequest) (*pb.WhoAm
 	return &pb.WhoAmIReply{
 		Sub:           user.Subject,
 		Email:         user.Email,
-		EmailVerified: true,
+		EmailVerified: ok,
 	}, nil
 }
