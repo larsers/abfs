@@ -419,3 +419,8 @@ func (c *HttpClient) PushBuildMetrics(req *protocol.PushBuildMetricsReq) error {
 	}
 	return nil
 }
+
+// PushBuildEvidence starts the upload of the objects in cacheman and returns at once.
+func (c *HttpClient) PushBuildEvidence(objects []entities.Hash) error {
+	return c.postJSON("/push-build-evidence", protocol.PushBuildEvidenceReq{Objects: objects}, nil)
+}

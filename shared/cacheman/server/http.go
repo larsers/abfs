@@ -73,6 +73,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/local-gc", c.handleLocalGC).Methods("POST")
 	r.HandleFunc("/prefetch", c.handlePrefetch).Methods("POST")
 	r.HandleFunc("/push-build-metrics", c.handlePushBuildMetrics).Methods("POST")
+	r.HandleFunc("/push-build-evidence", c.handlePushBuildEvidence).Methods("POST")
 	return r
 }
 
@@ -350,11 +351,13 @@ func (c *CacheMan) handleSyncWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	deadline := time.Now().Add(timeout)
 	err = sync.Wait(timeout)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusRequestTimeout)
 		return
 	}
+	c.waitForEvidence(time.Until(deadline))
 
 	c.WriteJSON(w, r, true)
 }

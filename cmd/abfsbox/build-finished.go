@@ -149,6 +149,7 @@ func (c *BuildFinishedCmd) run() error {
 		if err := c.putBuildInfo(context.Background(), info); err != nil {
 			return err
 		}
+		pushEvidence(c.store.CachemanClient().PushBuildEvidence, info, status == "failure")
 		if !skipMetrics {
 			androidTarget := metrics.AndroidTarget()
 
@@ -205,6 +206,18 @@ func (c *BuildFinishedCmd) putBuildInfo(ctx context.Context, info *binding.Build
 	ref := fmt.Sprintf("refs/abfs/build/%s/%s", c.mntDetails.MetaRefPrefix, info.BuildID)
 	refs := []entities.RefHash{{Ref: ref, Hash: info.Hash}}
 	return c.store.PutRefs(c.mntDetails.Config.ManifestServer, entities.ABFSMetaProject, refs)
+}
+
+// pushEvidence uploads the logs and the failed steps of a failed build. A successful build can have failed
+// steps too, which failed remotely and passed locally.
+func pushEvidence(push func([]entities.Hash) error, info *binding.BuildInfo, failed bool) {
+	if !failed {
+		return
+	}
+	if hashes := info.Evidence(); len(hashes) > 0 {
+		// The build record is complete without them, and an older cacheman does not know this request.
+		_ = push(hashes)
+	}
 }
 
 func (c *BuildFinishedCmd) newBuildInfo() (*binding.BuildInfo, error) {
