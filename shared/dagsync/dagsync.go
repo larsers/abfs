@@ -28,6 +28,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 )
 
 var Debug = false
@@ -49,6 +50,7 @@ const (
 	failCooldown           = 5 * time.Second
 	waitTickerCooldown     = 10 * time.Millisecond
 	maxSkipSetSize         = 1000
+	refusedLogInterval     = 1 * time.Minute
 )
 
 type NodeState int
@@ -118,10 +120,16 @@ type node struct {
 	dropCallbacks bool
 	// missingSince is when the node first failed because no local store holds its object.
 	missingSince time.Time
+	// requested is false for a node that is in the graph only because another node links to it.
+	requested bool
 }
 
 func (n *node) String() string {
 	return n.tag
+}
+
+func (n *node) needed() bool {
+	return n.requested || len(n.revDeps) > 0
 }
 
 type DAGSync struct {
@@ -157,6 +165,14 @@ type DAGSync struct {
 
 	// droppable is the number of nodes with a dropAfter.
 	droppable int64
+
+	// waiters is the number of nodes with callbacks.
+	waiters int
+
+	// refusedMaps counts the refused cache entries since the last log line about them.
+	refusedMaps         int
+	lastRefusal         error
+	refusedMapsLoggedAt time.Time
 
 	MailboxDelay time.Duration
 }
@@ -551,6 +567,7 @@ func (d *DAGSync) execute(ctx context.Context, n *node) {
 
 // maintain iterates over the nodes and removes stale holder nodes or retry failed jobs
 func (d *DAGSync) maintain() {
+	d.logRefusedMaps()
 	for _, n := range d.nodes {
 		switch n.state {
 		case HolderState:
@@ -577,6 +594,12 @@ func (d *DAGSync) delete(n *node) {
 		if d.lastRefNode[rk] == n {
 			delete(d.lastRefNode, rk)
 		}
+	}
+	if n.state == QueuedState {
+		d.queue.Remove(n)
+	}
+	if len(n.callbacks) > 0 {
+		d.waiters--
 	}
 	delete(d.nodes, n.tag)
 }
@@ -651,8 +674,8 @@ func (d *DAGSync) handle(m Message) {
 	case *executed:
 		d.handleExecuted(r)
 	case *retryFailedNode:
-		// A scheduled retry can outlive a dropped node.
-		if d.nodes[r.node.tag] == r.node {
+		// By the time a scheduled retry is handled, the node can be dropped or active again.
+		if d.nodes[r.node.tag] == r.node && r.node.state == FailedState {
 			d.handleRetryFailedNode(r)
 		}
 	case *runMaintenance:
@@ -683,6 +706,9 @@ func (d *DAGSync) handleNewRequest(r *newRequest) {
 	}
 	n := d.node(r.request)
 	d.setPriorities(n, r.priority)
+	if !r.link {
+		n.requested = true
+	}
 	callbacks := r.callbacks
 	switch {
 	case r.dropAfter > 0:
@@ -695,6 +721,9 @@ func (d *DAGSync) handleNewRequest(r *newRequest) {
 		n.dropCallbacks = true
 	case !r.link:
 		n.keep = true
+	}
+	if len(n.callbacks) == 0 && len(callbacks) > 0 {
+		d.waiters++
 	}
 	n.callbacks = append(n.callbacks, callbacks...)
 
@@ -733,6 +762,10 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	n, links, err := r.node, r.links, r.err
 
 	if err != nil {
+		if !n.needed() {
+			d.dropNode(n)
+			return
+		}
 		d.logger.Printf("failed to load links node %q, request %s (retried=%d), err: %s", n, n.request, n.retries, err)
 		n.retries++
 		noteMissing(n, err)
@@ -750,6 +783,11 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	if newType != oldType {
 		d.stateCounts[n.state][oldType]--
 		d.stateCounts[n.state][newType]++
+	}
+
+	if !n.needed() {
+		d.dropNode(n)
+		return
 	}
 
 	n.retries = 0
@@ -826,7 +864,30 @@ func (d *DAGSync) handleExecuted(e *executed) {
 	}
 
 	if err != nil {
+		refused := abfsgrpc.IsAccessRefusal(err)
+		if refused {
+			switch n.request.(type) {
+			case *AddMapRequest:
+				d.refusedMaps++
+				d.lastRefusal = err
+				d.logRefusedMaps()
+				d.dropNode(n)
+				d.executedCallback(n, err)
+				return
+			case *PhonyRequest:
+				d.dropNode(n)
+				d.executedCallback(n, err)
+				return
+			}
+		}
+		if !n.needed() {
+			d.dropNode(n)
+			return
+		}
 		d.handleFailedExec(n, err)
+		if refused {
+			d.notifyBlocked(n, err)
+		}
 		return
 	}
 
@@ -863,6 +924,62 @@ func (d *DAGSync) handleFailedExec(n *node, err error) {
 		d.schedule(d.failedNodeCooldown(n), n, func() { d.Send(&retryFailedNode{n}) })
 	}
 	d.executedCallback(n, err)
+}
+
+// dropNode takes n out of the graph, and with it the links that nothing else needs.
+func (d *DAGSync) dropNode(n *node) {
+	d.cleanupNodeEdges(n)
+	d.delete(n)
+	for m := range n.deps {
+		if m.needed() || d.nodes[m.tag] != m {
+			continue
+		}
+		switch m.state {
+		case RunningState, InitialLinkBuildingState, FailedLinkBuildState:
+			// Work on m can be in flight. m is checked again when the result arrives.
+		default:
+			d.dropNode(m)
+		}
+	}
+}
+
+// notifyBlocked calls the callbacks of the nodes that cannot run because the server refused n.
+// Phony requests are dropped after that, because their callers have the answer. The others stay in the
+// graph and run once a retry of n succeeds.
+func (d *DAGSync) notifyBlocked(n *node, err error) {
+	if d.waiters == 0 {
+		return
+	}
+	var phonies []*node
+	seen := map[*node]bool{n: true}
+	nodes := []*node{n}
+	for i := 0; i < len(nodes); i++ {
+		for m := range nodes[i].revDeps {
+			if m.state != BlockedState || seen[m] {
+				continue
+			}
+			seen[m] = true
+			nodes = append(nodes, m)
+			d.executedCallback(m, err)
+			if _, isPhony := m.request.(*PhonyRequest); isPhony {
+				phonies = append(phonies, m)
+			}
+		}
+	}
+	for _, m := range phonies {
+		d.dropNode(m)
+	}
+}
+
+// logRefusedMaps logs the first refused cache entry at once and later ones as a count, because a
+// build can have very many of them.
+func (d *DAGSync) logRefusedMaps() {
+	if d.refusedMaps == 0 || time.Since(d.refusedMapsLoggedAt) < refusedLogInterval {
+		return
+	}
+	d.logger.Printf("Dropped %d cache entries that the server refused, last error: %v", d.refusedMaps, d.lastRefusal)
+	d.refusedMaps = 0
+	d.refusedMapsLoggedAt = time.Now()
 }
 
 func (d *DAGSync) handleRetryFailedNode(r *retryFailedNode) {

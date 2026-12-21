@@ -61,9 +61,9 @@ func (f *emptyCASFS) Hash(string) (entities.Hash, error) {
 
 func (f *emptyCASFS) SetExcluded(string, bool) error { return nil }
 
-// cachedStore is a store that uses cacheman, so not a RemoteStore.
+// cachedStore is a store that uses cacheman, so it can't ask the server for the name.
 type cachedStore struct {
-	*remote.RemoteStore
+	entities.CASStore
 }
 
 func newWorkspaceCacheman(t *testing.T, server remote.RemoteProvider, refUser *string) *client.Client {

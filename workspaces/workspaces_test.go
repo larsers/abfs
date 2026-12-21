@@ -149,9 +149,9 @@ func TestWorkspaces_NoLocalCache(t *testing.T) {
 	require.ErrorContains(t, err, "server is down")
 }
 
-// cachedStore is a store that uses cacheman, so not a RemoteStore.
+// cachedStore is a store that uses cacheman, so it can't ask the server for the name.
 type cachedStore struct {
-	*remote.RemoteStore
+	entities.CASStore
 }
 
 func TestWorkspaces_KeepName(t *testing.T) {

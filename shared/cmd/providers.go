@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/remote/grpc/client"
 	"github.com/google/abfs/store"
 )
@@ -87,7 +89,7 @@ func newStoreProvider(c *CliExec) (*StoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		s = remote.NewRemoteStore(cliProvider.ABFSClient)
+		s = &directStore{remote.NewRemoteStore(cliProvider.ABFSClient)}
 	}
 
 	c.storeProvider = &StoreProvider{
@@ -100,6 +102,21 @@ func newStoreProvider(c *CliExec) (*StoreProvider, error) {
 
 func (p *StoreProvider) Close() error {
 	return p.Store.Close()
+}
+
+// directStore is the store of a command that runs without a local cache.
+type directStore struct {
+	*remote.RemoteStore
+}
+
+// AddMapResult implements entities.CASStore. A cache entry that the server refuses is not an error, because
+// the result itself is stored. With a local cache, cacheman drops such an entry in the background.
+func (s *directStore) AddMapResult(ctx context.Context, from, to entities.Hash) error {
+	err := s.RemoteStore.AddMapResult(ctx, from, to)
+	if abfsgrpc.IsAccessRefusal(err) {
+		return nil
+	}
+	return err
 }
 
 type CachemanProvider struct {

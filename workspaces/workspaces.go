@@ -23,7 +23,6 @@ import (
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/user"
 )
 
@@ -80,7 +79,7 @@ func (s *Workspaces) User() (string, error) {
 		return s.user, nil
 	}
 	ask := func() (string, error) { return s.Cacheman.RefUser(false) }
-	if store, ok := s.Store.(*remote.RemoteStore); ok {
+	if store, ok := s.Store.(interface{ RefUser() (string, error) }); ok {
 		// With --no-local-cache, there may be no cacheman.
 		ask = store.RefUser
 	}

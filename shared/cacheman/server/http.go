@@ -31,6 +31,7 @@ import (
 	"github.com/google/abfs/shared/dagsync"
 	"github.com/google/abfs/shared/entities"
 	rbemodel "github.com/google/abfs/shared/rbe/model"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
 	"github.com/google/abfs/shared/version"
 )
 
@@ -595,26 +596,30 @@ func (c *CacheMan) handleWaitFor(w http.ResponseWriter, r *http.Request) {
 
 	timeout := time.Duration(req.TimeoutSecs * float64(time.Second))
 
-	doneC := make(chan struct{})
+	doneC := make(chan error, 1)
 	c.Phony(dagsync.RequestPriority(req.Priority), req.Objects, func(err error) {
-		// Right now we are just returning success and dropping errors because we can't stream multiple results back to caller over HTTP.
-		// So caller should have a timeout.
-		if err != nil {
+		// Right now we are just returning success or a refusal and dropping other errors because we can't stream multiple results
+		// back to caller over HTTP. So caller should have a timeout.
+		if err != nil && !abfsgrpc.IsAccessRefusal(err) {
 			c.printer.Printf("WaitFor http handler is waiting for success for req %s, so dropping error: %v\n", req.Objects, err)
 			return
 		}
-		close(doneC)
+		doneC <- err
 	})
 
+	var timeoutC <-chan time.Time
 	if timeout > 0 {
-		select {
-		case <-doneC:
-		case <-time.After(timeout):
-			c.ErrorJSON(w, r, fmt.Errorf("wait for objects timed out after %v", timeout), http.StatusRequestTimeout)
+		timeoutC = time.After(timeout)
+	}
+	select {
+	case err := <-doneC:
+		if err != nil {
+			c.ErrorJSON(w, r, fmt.Errorf("the server refused the objects: %w", err), http.StatusForbidden)
 			return
 		}
-	} else {
-		<-doneC
+	case <-timeoutC:
+		c.ErrorJSON(w, r, fmt.Errorf("wait for objects timed out after %v", timeout), http.StatusRequestTimeout)
+		return
 	}
 
 	c.WriteJSON(w, r, true)
