@@ -16,8 +16,10 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,8 +29,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/google/abfs/shared/cmd/root"
+	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
@@ -157,4 +161,32 @@ func TestServe_REAPIDigestFunctions(t *testing.T) {
 			require.Equal(t, tt.want, caps.CacheCapabilities.DigestFunctions)
 		})
 	}
+}
+
+// A build step with tens of thousands of output files has a result above the 4 MiB that gRPC accepts by default.
+func TestServe_REAPILargeResult(t *testing.T) {
+	require := require.New(t)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
+	_, port, err := net.SplitHostPort(addr)
+	require.NoError(err)
+	serve(t, inmemory.New(), "--reapi-enabled", "--port", port)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
+	require.NoError(err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	empty := &re.Digest{Hash: entities.EmptyFileHash.String()}
+	result := &re.ActionResult{OutputFiles: make([]*re.OutputFile, 40_000)}
+	for i := range result.OutputFiles {
+		result.OutputFiles[i] = &re.OutputFile{Path: fmt.Sprintf("bazel-out/k8-fastbuild/bin/%s/%d", strings.Repeat("directory/", 5), i), Digest: empty}
+	}
+	require.Greater(proto.Size(result), 4<<20)
+	cache := re.NewActionCacheClient(conn)
+	action := gitSHA1Digest("action")
+	_, err = cache.UpdateActionResult(ctx, &re.UpdateActionResultRequest{ActionDigest: action, ActionResult: result, DigestFunction: re.DigestFunction_GITSHA1}, grpc.WaitForReady(true))
+	require.NoError(err)
+	stored, err := cache.GetActionResult(ctx, &re.GetActionResultRequest{ActionDigest: action, DigestFunction: re.DigestFunction_GITSHA1})
+	require.NoError(err)
+	require.Len(stored.OutputFiles, len(result.OutputFiles))
 }

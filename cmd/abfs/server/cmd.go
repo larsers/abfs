@@ -183,9 +183,11 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if !c.noLogging {
 		composedServer = servers.NewLoggingServer(composedServer, log.Default(), 3, c.logSampleRate)
 	}
+	serverOpts := []grpc.ServerOption{grpc.StatsHandler(otelgrpc.NewServerHandler())}
 	var methodRoles map[string]authz.Roles
 	if c.reapiEnabled {
 		methodRoles = reapi.MethodRoles
+		serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(reapi.MaxRequestSize))
 	}
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
@@ -199,9 +201,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 		CertFile:                 c.tlsCertFile,
 		KeyFile:                  c.tlsKeyFile,
 		AuthEnabled:              c.authEnabled,
-		ExtraServerOpts: []grpc.ServerOption{
-			grpc.StatsHandler(otelgrpc.NewServerHandler()),
-		},
+		ExtraServerOpts:          serverOpts,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create grpc server: %w", err)

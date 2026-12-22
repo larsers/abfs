@@ -48,6 +48,10 @@ const (
 	maxReadMemory   = 1 << 30
 )
 
+// MaxRequestSize is the size of the messages that a gRPC server with these services should accept. The result of an
+// action lists all its output files in one message, which can be above the 4 MiB that gRPC accepts by default.
+const MaxRequestSize = 64 << 20
+
 // Server implements the REAPI services. It keeps no state of its own: every answer comes from the ABFS server, whose
 // garbage collector counts on being asked.
 type Server struct {
