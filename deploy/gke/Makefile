@@ -15,8 +15,9 @@
 # Checks and builds of the GKE deployment. Run from deploy/gke or the root of the
 # release bundle. lint, template, upgrade, kustomize, examples and ddl-check need helm and
 # kubectl, upgrade also jq, and no network. ddl, and ddl-check with DDL_SOURCE, read the
-# GCP server schema from a source tree or a commit of DDL_REPO. images and bundle need the
-# ABFS repository and docker; bundle also needs the output of images.
+# GCP server schema from a source tree or a commit of DDL_REPO. terraform needs Terraform
+# and, for the providers, the network; the tf- targets also Google credentials. images and
+# bundle need the ABFS repository and docker; bundle also needs the output of images.
 
 SHELL := /bin/bash
 .SHELLFLAGS := -euo pipefail -c
@@ -51,6 +52,7 @@ CASFS ?=
 IMAGES_TXT ?= $(OUT)/images/images.txt
 
 .PHONY: all check lint template upgrade kustomize examples ddl ddl-check images bundle clean
+.PHONY: terraform tf-plan tf-apply tf-values tf-install
 
 all: check
 
@@ -693,6 +695,8 @@ ddl-check:
 
 # Offline checks of both Terraform roots, with the inputs of installs/example and
 # mocked providers. Not part of check: the first run downloads the providers.
+# Mocks do not show the order of creation, so the graph of the platform root is read
+# too, from a copy with a local state, because terraform graph wants the state bucket.
 TF_ROOTS := platform backend
 
 terraform:
@@ -711,10 +715,22 @@ terraform:
 	  done; \
 	  tf test -var-file=$(CURDIR)/installs/example/common.tfvars -var-file=$(CURDIR)/installs/example/$$r.tfvars; \
 	done
+	@g=$(CURDIR)/$(OUT)/terraform/graph; mkdir -p $$g; \
+	cat terraform/platform/*.tf >$$g/main.tf; \
+	cp terraform/platform/.terraform.lock.hcl $$g/; \
+	printf 'terraform {\n  backend "local" {}\n}\n' >$$g/override.tf; \
+	tf() { TF_DATA_DIR=$$g/data terraform -chdir=$$g "$$@"; } ; \
+	tf init -input=false -lockfile=readonly -plugin-dir=$(CURDIR)/$(OUT)/terraform/platform/providers >$$g/init.log 2>&1 || \
+	  { cat $$g/init.log >&2; exit 1; }; \
+	tf graph >$$g/graph.dot; \
+	grep -qF '"google_dns_managed_zone.google_apis" -> "google_compute_global_forwarding_rule.endpoint"' $$g/graph.dot || \
+	  { echo "FAIL: the DNS zones do not wait for the endpoint they point to" >&2; exit 1; }; \
+	echo "OK: the DNS zones wait for the endpoint they point to"
 
 # The Terraform of one install, installs/<name>, a copy of installs/example:
 #   make tf-plan INSTALL=<name>     saves the plans of both roots; read them
-#   make tf-apply INSTALL=<name>    applies exactly these plans
+#   make tf-apply INSTALL=<name>    applies exactly these plans; ALLOW_DELETE=1 when
+#                                   they delete or replace something
 #   make tf-values INSTALL=<name>   writes installs/<name>/values-infra.yaml
 tf-plan tf-apply tf-values: tf-install
 
@@ -744,12 +760,27 @@ tf-plan:
 	done; \
 	echo "Read both plans. To apply exactly these: make tf-apply INSTALL=$(INSTALL)"
 
+# Deletion protection acts only when Terraform reaches the protected resource, after it
+# deleted what depends on it. So both plans are read before anything is applied, and a
+# plan that deletes or replaces something needs ALLOW_DELETE=1.
 tf-apply:
+	@command -v jq >/dev/null || { echo "jq not found on the PATH" >&2; exit 2; }
 	@$(TF_SH); \
 	for r in $(TF_ROOTS); do \
 	  [[ -f $$d/$$r.tfplan ]] || \
 	    { echo "installs/$(INSTALL)/$$r.tfplan not found; run make tf-plan INSTALL=$(INSTALL) and read the plans" >&2; exit 2; }; \
 	done; \
+	gone=; \
+	for r in $(TF_ROOTS); do \
+	  plan=$$(tf $$r show -json $$d/$$r.tfplan); \
+	  list=$$(jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | (if .change.actions == ["delete"] then "delete " else "replace " end) + .address' <<<"$$plan"); \
+	  [[ -z $$list ]] || gone+="$$r:"$$'\n'"$$list"$$'\n'; \
+	done; \
+	if [[ -n $$gone ]]; then \
+	  printf 'These plans delete or replace:\n%s' "$$gone" >&2; \
+	  [[ "$(ALLOW_DELETE)" == 1 ]] || \
+	    { echo "Nothing was applied. If you want exactly this: make tf-apply INSTALL=$(INSTALL) ALLOW_DELETE=1" >&2; exit 1; }; \
+	fi; \
 	for r in $(TF_ROOTS); do \
 	  echo "== terraform apply: $$r"; \
 	  tf $$r apply -input=false $$d/$$r.tfplan || \

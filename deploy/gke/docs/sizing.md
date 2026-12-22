@@ -72,7 +72,7 @@ Keep the Gateway access log at `sampleRate: 1000` (0.1 %); full logging halves t
 
 ## Backend
 
-Bigtable: settings `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget` in `settings.yaml` (`backend-new`). Bigtable requires the maximum to be at most 10 x the minimum and a CPU target from 10 to 80; `make check` refuses other values. Keep the target at 60 for latency. Set the minimum for the morning ramp: new nodes take up to 20 minutes to carry load. The default node quota is 30 SSD nodes per zone in most regions, and the configured maximum counts against it; request more before you raise `bigtableMaxNodes`.
+Bigtable: settings `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget` in `settings.yaml` (not with `backend-existing`). Bigtable requires the maximum to be at most 10 x the minimum and a CPU target from 10 to 80; `make check` refuses other values. Keep the target at 60 for latency. Set the minimum for the morning ramp: new nodes take up to 20 minutes to carry load. The default node quota is 30 SSD nodes per zone in most regions, and the configured maximum counts against it; request more before you raise `bigtableMaxNodes`.
 
 Spanner: setting `spannerProcessingUnits` (default 100; 100 to 1,000 in steps of 100, then steps of 1,000). Spanner holds refs only. The managed autoscaler needs at least 1,000 processing units and the Enterprise or Enterprise Plus edition, so the chart does not use it; raise the setting on CPU.
 

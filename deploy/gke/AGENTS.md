@@ -4,7 +4,7 @@ Read this first. It routes a coding agent or a person who installs ABFS from thi
 
 ## What this is
 
-The open-source ABFS (Android Build File System) on GKE Standard, for CI builds of Android trees. `abfs-server` is a content-addressable store with refs in Spanner, objects in Bigtable and blobs in Cloud Storage, behind an internal Gateway. Git-pushers push from Gerrit into it. CI nodes load casfs and run one cacheman for all build pods. Config Connector (`kcc/`) creates the Google Cloud resources, a Helm chart (`chart/abfs`) the workloads. A release bundle (`abfs-gke-<version>/`) has `COMMIT`, `images.txt`, `images/`, `source/` and `SHA256SUMS` at its root; `deploy/gke` of the ABFS repository has no `COMMIT` file and builds the images.
+The open-source ABFS (Android Build File System) on GKE Standard, for CI builds of Android trees. `abfs-server` is a content-addressable store with refs in Spanner, objects in Bigtable and blobs in Cloud Storage, behind an internal Gateway. Git-pushers push from Gerrit into it. CI nodes load casfs and run one cacheman for all build pods. Terraform (`terraform/`) creates the Google Cloud resources of a new install; installs that use Config Connector (`kcc/`) stay with it. A Helm chart (`chart/abfs`) creates the workloads. A release bundle (`abfs-gke-<version>/`) has `COMMIT`, `images.txt`, `images/`, `source/` and `SHA256SUMS` at its root; `deploy/gke` of the ABFS repository has no `COMMIT` file and builds the images.
 
 ## Rules for the agent
 
@@ -22,9 +22,10 @@ The open-source ABFS (Android Build File System) on GKE Standard, for CI builds 
 ## Rules that protect a running deployment
 
 - **The Spanner `ddl` list is append-only** (`kcc/components/backend-new/spanner-database-ddl.yaml`). Never edit, reorder or remove an entry; append. Run `make ddl-check` after any change.
-- **One backend mode per overlay.** `backend-new` must never point at existing resources: adopting a live Bigtable table can delete its column families. Use `backend-existing` for those.
+- **One backend mode per overlay.** `backend-new` must never point at existing resources: adopting a live Bigtable table can delete its column families. Use `backend-existing` for those. An install leaves `backend-new` only by the procedure "Move the tables to init" in `docs/runbook.md`.
 - **Garbage collection is off by default.** To turn it on: `components/gc` after `backend-new`, then `abfs server gcp init --gc`, then `server.gc.enabled=true`, then the collector CronJob (`gcCollector`) in mode `dry-run`, then `condemn` for at least 7 daily cycles, then `delete`. Each mode change needs a yes; `delete` deletes data. The garbage collector's Spanner tables never go into the ddl list; `init --gc` creates them. With `backend-new`, Bigtable changes go into `components/gc`: Config Connector deletes a family that `init` creates alone. Keep `components/gc` in the overlay while its resources exist, or Config Connector deletes the family `objects:abfsgc`. See `docs/runbook.md`, "Garbage collection".
-- **`abfs server gcp init` runs with admin credentials from a workstation**, never as the server's service account. It creates what is missing and changes nothing else.
+- **`abfs server gcp init` never runs as the server's service account.** With `server.init.enabled` the chart runs it as the Job `abfs-init` with an account of its own; otherwise an admin runs it from a workstation. It creates what is missing, sets a cleanup policy on a column family that has none, and changes nothing else. Never turn `server.init.enabled` on while Config Connector manages the tables (`backend-new`).
+- **Terraform: apply only a saved plan that the human has read** (`make tf-plan`, then `make tf-apply`). Stop when a plan replaces or destroys something. Never run `terraform destroy` or remove a state without a yes. Never print a state or a plan file.
 - **Images are referenced by digest.** Take the digests from `load-images.sh` (`values-images.yaml`) or `images.txt`. `image.allowTag=true` is for development only.
 - **Never restart cacheman under running builds.** A stopped cacheman stops every mount on its node. Build pods stay below the PriorityClass `<release>-ci-node` of cacheman and the casfs loader.
 - **Client tools and casfs must match.** With `ci.casfs.provider: image`, the COS image must ship casfs 0.1.24 or later; a wrong module cannot be unloaded, so the node must be replaced. Do not install client packages from other ABFS releases.
@@ -66,6 +67,7 @@ Ask for each; say which defaults they may keep.
 | Question | Document |
 | --- | --- |
 | The install in order, every command and check, the tests, the first seed | `docs/install.md` |
+| A new install with Terraform, up to the chart | `docs/terraform.md` |
 | How ABFS is used here | `docs/usage.md` |
 | What the cluster, network, identities and Config Connector need | `docs/prerequisites.md` |
 | Backend modes, garbage collection, seed and steady phase, upgrades, cache reset, teardown, security, building images | `docs/runbook.md` |

@@ -1,6 +1,6 @@
 # ABFS on GKE
 
-This folder deploys the open-source ABFS GCP server, the git-pushers and the CI build node setup on GKE Standard. Google Cloud resources come from Config Connector (KCC), workloads from a Helm chart. Coding agents start at [AGENTS.md](AGENTS.md).
+This folder deploys the open-source ABFS GCP server, the git-pushers and the CI build node setup on GKE Standard. For a new install, Google Cloud resources come from Terraform; Config Connector (KCC) stays supported. Workloads come from a Helm chart. Coding agents start at [AGENTS.md](AGENTS.md).
 
 > [!WARNING]
 > The server has no authentication and no TLS by default. Any host that reaches the Gateway address can read and write the whole store. The network is the only boundary. See [Security](docs/runbook.md#security). With a domain of your own, you can turn on TLS and a [Google login](docs/google-login.md).
@@ -50,6 +50,7 @@ The offline checks need `helm`, `kubectl` and `jq`; a schema source given as a c
 make check        # lint, template, upgrade, kustomize, examples, ddl-check against the hash in the ddl file
 make check DDL_REPO=<abfs repo> DDL_SOURCE=<commit>   # ddl-check also against the GCP server schema
 make ddl DDL_REPO=<abfs repo> DDL_SOURCE=<commit>     # regenerate the ddl list into out/ and compare it
+make terraform    # fmt, validate and tests of terraform/ with mocked providers; needs terraform, the first run downloads the providers
 make images CASFS=<abfs-casfs repo> COMMIT=<commit>   # local build, no push; needs docker
 make bundle CASFS=<abfs-casfs repo> COMMIT=<commit>  # after make images; needs docker
 ```
@@ -58,7 +59,8 @@ From a source tree, build the images instead of loading them ([runbook](docs/run
 
 ## Documents
 
-- [install.md](docs/install.md): the install in one order, every command and check, the tests, and the seed of your manifest.
+- [terraform.md](docs/terraform.md): a new install with Terraform, up to the chart. Start here.
+- [install.md](docs/install.md): the install with `gcloud` and Config Connector in one order, every command and check, the tests, and the seed of your manifest.
 - [usage.md](docs/usage.md): how ABFS is used here. Read it first.
 - [prerequisites.md](docs/prerequisites.md): cluster, network, identities and Config Connector.
 - [runbook.md](docs/runbook.md): backend modes, garbage collection, seed and steady phase, upgrades, cache reset, teardown, security, the bundle.

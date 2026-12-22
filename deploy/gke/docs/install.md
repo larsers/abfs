@@ -1,5 +1,7 @@
 # ABFS on GKE / Install
 
+For a new install, use [Terraform](terraform.md): it takes the place of steps 4 to 10 and 12. This page is the install with `gcloud` and Config Connector.
+
 The whole install in order, with a check after each step. Start a step only after the previous check passed; when a check fails, stop and follow its pointer. Background: [prerequisites](prerequisites.md), [runbook](runbook.md), [configuration](configuration.md), [usage](usage.md).
 
 A **Creates** line lists the resources, IAM changes and costs of a step. Steps without one change nothing.
@@ -85,7 +87,7 @@ gcloud services enable container.googleapis.com compute.googleapis.com iam.googl
   servicedirectory.googleapis.com dns.googleapis.com --project $P
 ```
 
-In a Shared VPC, also enable `compute.googleapis.com`, `servicedirectory.googleapis.com` and `dns.googleapis.com` in `$NET_P`.
+In a Shared VPC, also enable `compute.googleapis.com`, `container.googleapis.com`, `servicedirectory.googleapis.com` and `dns.googleapis.com` in `$NET_P`.
 
 Check:
 
@@ -93,7 +95,7 @@ Check:
 gcloud services list --enabled --project $P --format 'value(config.name)' | sort
 ```
 
-It lists all nine. In a Shared VPC, run it with `--project $NET_P` too; it lists the three.
+It lists all nine. In a Shared VPC, run it with `--project $NET_P` too; it lists the four.
 
 ### Check the quota
 
@@ -507,7 +509,7 @@ cp -r kcc/overlays/example kcc/overlays/<name>
 - `kccServiceAccount`: `kcc-abfs@<project>.iam.gserviceaccount.com`.
 - `serverWorkloadIdentityMember`: always `serviceAccount:<project>.svc.id.goog[abfs/abfs-server]`.
 - `spannerInstance`, `spannerDatabase`, `bigtableInstance`, `bigtableCluster`, `bucket`: backend names (bucket names are global; with `backend-existing`, the existing names).
-- `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`, `spannerProcessingUnits`: the backend size, `backend-new` only (defaults 1, 3, 60, 100; [sizing](sizing.md#backend)).
+- `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`, `spannerProcessingUnits`: the backend size, not used with `backend-existing` (defaults 1, 3, 60, 100; [sizing](sizing.md#backend)).
 
 In `kustomization.yaml`, list exactly one of `backend-new` and `backend-existing` ([Backend modes](runbook.md#backend-modes)), `network/proxy-subnet` when 4.3 found none, and `settings`; `links-content` only with `server.linksContent.enabled`, `google-login` only with [`googleLogin`](google-login.md). Leave `gc` out ([Garbage collection](runbook.md#garbage-collection)).
 
