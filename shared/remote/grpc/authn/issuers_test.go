@@ -185,6 +185,7 @@ func TestIssuers(t *testing.T) {
 		{name: "login, verified is a number", key: loginKey, claims: loginClaims(claims{"email_verified": 0}), wantErr: "is not verified"},
 		{name: "login, own azp", key: loginKey, claims: loginClaims(claims{"azp": testClientID, "aud": []string{"other", testClientID}}), want: login},
 		{name: "login, other azp", key: loginKey, claims: loginClaims(claims{"azp": "other", "aud": []string{"other", testClientID}}), wantErr: "another application"},
+		{name: "login, several audiences without azp", key: loginKey, claims: loginClaims(claims{"aud": []string{testClientID, "other"}}), wantErr: "does not say which one"},
 		{name: "login, azp is not a text", key: loginKey, claims: loginClaims(claims{"azp": []string{testClientID}}), wantErr: "another application"},
 		{name: "login, other client", key: loginKey, claims: loginClaims(claims{"aud": "other"}), wantErr: "does not accept the audience"},
 		{name: "login, audience of Google tokens", key: loginKey, claims: loginClaims(claims{"aud": testAudience}), wantErr: "does not accept the audience"},

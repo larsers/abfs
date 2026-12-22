@@ -133,10 +133,14 @@ func (a *authenticator) addLoginService(service LoginService, transport http.Rou
 }
 
 // user returns the user of a token from the service.
-func (s LoginService) user(_ *oidc.IDToken, claims map[string]any) (remote.User, error) {
+func (s LoginService) user(token *oidc.IDToken, claims map[string]any) (remote.User, error) {
 	// The audience alone does not show that the token was made for ABFS, because a service can add the
 	// client ID to the tokens of other applications.
-	if party, ok := claims["azp"]; ok && party != s.ClientID {
+	party, ok := claims["azp"]
+	if !ok && len(token.Audience) > 1 {
+		return remote.User{}, fmt.Errorf("the token is for several applications %q and does not say which one it was issued to (azp claim)", token.Audience)
+	}
+	if ok && party != s.ClientID {
 		return remote.User{}, fmt.Errorf("the token was issued to another application (azp claim %q)", fmt.Sprint(party))
 	}
 	email, _ := claims["email"].(string)
