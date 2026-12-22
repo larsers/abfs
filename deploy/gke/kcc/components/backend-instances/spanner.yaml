@@ -34,7 +34,8 @@ spec:
   labels:
     app: abfs
 ---
-# The ddl list is in spanner-database-ddl.yaml, written by scripts/gen-ddl.sh.
+# Without a ddl list: `abfs server gcp init` owns the schema. backend-new adds the
+# list with a patch.
 apiVersion: spanner.cnrm.cloud.google.com/v1beta1
 kind: SpannerDatabase
 metadata:

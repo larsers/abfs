@@ -1,0 +1,69 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Opt-in, with the chart value server.init.enabled: the Google service account of
+# the Job abfs-init and its roles on the backend (docs/runbook.md, Move the tables
+# to init). Turn the value on only when `abfs server gcp init` owns the tables,
+# with backend-instances or backend-existing. With backend-new, Config Connector
+# deletes a family that init alone creates.
+#
+# Create the custom role abfsInit first, step 2 of that procedure. For a role with
+# another ID, add to the overlay:
+#   patches:
+#     - target: {kind: IAMPolicyMember, name: abfs-init-bigtable-tables}
+#       patch: |-
+#         - op: replace
+#           path: /spec/role
+#           value: projects/<project>/roles/<id>
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - iam.yaml
+replacements:
+  - source:
+      kind: ConfigMap
+      name: abfs-kcc-settings
+      fieldPath: data.serverWorkloadIdentityMember
+      options: {delimiter: "[", index: 0}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-workload-identity}
+        fieldPaths: [spec.member]
+        options: {delimiter: "[", index: 0}
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.project}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-spanner-database-user}
+        fieldPaths: [spec.resourceRef.external]
+        options: {delimiter: /, index: 1}
+      - select: {kind: IAMPolicyMember, name: abfs-init-bigtable-tables}
+        fieldPaths: [spec.role, spec.resourceRef.external]
+        options: {delimiter: /, index: 1}
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.spannerInstance}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-spanner-database-user}
+        fieldPaths: [spec.resourceRef.external]
+        options: {delimiter: /, index: 3}
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.spannerDatabase}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-spanner-database-user}
+        fieldPaths: [spec.resourceRef.external]
+        options: {delimiter: /, index: 5}
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableInstance}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-bigtable-tables}
+        fieldPaths: [spec.resourceRef.external]
+        options: {delimiter: /, index: 3}
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bucket}
+    targets:
+      - select: {kind: IAMPolicyMember, name: abfs-init-storage-object-viewer}
+        fieldPaths: [spec.resourceRef.external]

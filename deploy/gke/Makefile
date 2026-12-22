@@ -459,8 +459,11 @@ examples:
 
 # Each overlay, then the components the example overlay leaves out, then the
 # rules that the two backend modes exclude each other, that backend-new holds
-# no garbage collector resource, that gc builds only with backend-new, and that
-# both backend modes grant the server the bucket reader role.
+# no garbage collector resource, that gc builds only with backend-new, that
+# backend-instances is backend-new without the tables and the schema, with the
+# same access objects, that gc-app-profile builds only with it, that init-account
+# builds with every backend, and that both backend modes grant the server the
+# bucket reader role.
 kustomize:
 	@mkdir -p $(OUT)/kustomize
 	@for k in $(OVERLAYS); do \
@@ -507,7 +510,55 @@ kustomize:
 	if kubectl kustomize "$$t" >/dev/null 2>&1; then \
 	  echo "FAIL: backend-existing and gc together built, but must fail" >&2; exit 1; \
 	fi; \
-	echo "OK: backend-existing + gc fails as expected"
+	echo "OK: backend-existing + gc fails as expected"; \
+	build() { local o=$$1; shift; kz "$$@" settings >"$$t/kustomization.yaml"; kubectl kustomize "$$t" >"$$o"; } ; \
+	kinds() { awk -v want="$$2" 'BEGIN { RS = "\n---\n" } match($$0, /(^|\n)kind: [A-Za-z]+/) { k = substr($$0, RSTART, RLENGTH); sub(/.*kind: /, "", k); if (k ~ want) print $$0 "\n---" }' "$$1"; } ; \
+	build $(OUT)/kustomize/instances.yaml backend-instances; \
+	build $(OUT)/kustomize/instances-gc.yaml backend-instances gc-app-profile; \
+	for f in instances instances-gc; do \
+	  if grep -qE '^kind: Bigtable(Table|GCPolicy)$$|^  ddl:' $(OUT)/kustomize/$$f.yaml; then \
+	    echo "FAIL: $$f.yaml holds a Bigtable table, a cleanup policy or a ddl list" >&2; exit 1; \
+	  fi; \
+	done; \
+	[[ $$(kinds $(OUT)/kustomize/new.yaml '^IAM' | grep -c '^  name: abfs-server-\(spanner\|bigtable\|storage\)-') == 4 ]] || \
+	  { echo "FAIL: backend-new does not hold the four roles of the server on the backend" >&2; exit 1; }; \
+	diff <(kinds $(OUT)/kustomize/new.yaml '^(Bigtable(Instance|AppProfile)|[^B].*)$$' | awk '/^  ddl:$$/ { d = 1; next } /^(  )?[a-zA-Z]/ || /^---$$/ { d = 0 } !d') \
+	  <(kinds $(OUT)/kustomize/instances.yaml '.') >&2 || \
+	  { echo "FAIL: backend-instances differs from backend-new in more than the tables, their cleanup policies and the ddl list" >&2; exit 1; }; \
+	echo "OK: backend-instances is backend-new without the tables, their cleanup policies and the ddl list; the access objects are equal"; \
+	diff <(kinds $(OUT)/kustomize/new-gc.yaml '^BigtableAppProfile$$') <(kinds $(OUT)/kustomize/instances-gc.yaml '^BigtableAppProfile$$') >&2 || \
+	  { echo "FAIL: the app profiles of gc and gc-app-profile differ" >&2; exit 1; }; \
+	[[ $$(grep -c '^kind:' $(OUT)/kustomize/instances-gc.yaml) == $$(( $$(grep -c '^kind:' $(OUT)/kustomize/instances.yaml) + 1 )) ]] || \
+	  { echo "FAIL: gc-app-profile adds more than the app profile" >&2; exit 1; }; \
+	echo "OK: backend-instances + gc-app-profile adds only the app profile of gc"; \
+	for bad in 'backend-instances backend-new' 'backend-instances backend-existing' 'backend-instances gc' \
+	    'backend-new gc-app-profile' 'backend-new gc gc-app-profile' 'backend-existing gc-app-profile'; do \
+	  if build /dev/null $$bad 2>/dev/null; then echo "FAIL: $$bad together built, but must fail" >&2; exit 1; fi; \
+	  echo "OK: $${bad// / + } fails as expected"; \
+	done; \
+	for mode in backend-new backend-existing backend-instances; do \
+	  build "$$t/init.yaml" $$mode init-account; \
+	  while IFS='|' read -r kind name want; do \
+	    m=$$(kinds "$$t/init.yaml" "^$$kind\$$" | awk -v n="$$name" 'BEGIN { RS = "\n---\n" } index($$0 "\n", "\n  name: " n "\n")'); \
+	    grep -qxF -- "$$want" <<<"$$m" || { echo "FAIL: init-account with $$mode: $$kind $$name lacks '$$want'" >&2; exit 1; }; \
+	  done < <(printf '%s\n' \
+	    'IAMServiceAccount|abfs-init|  displayName: ABFS init Job' \
+	    'IAMPolicyMember|abfs-init-workload-identity|  member: serviceAccount:example-project.svc.id.goog[abfs/abfs-init]' \
+	    'IAMPolicyMember|abfs-init-workload-identity|  role: roles/iam.workloadIdentityUser' \
+	    'IAMPolicyMember|abfs-init-spanner-database-user|  role: roles/spanner.databaseUser' \
+	    'IAMPolicyMember|abfs-init-spanner-database-user|    external: projects/example-project/instances/abfs/databases/cas' \
+	    'IAMPolicyMember|abfs-init-bigtable-tables|  role: projects/example-project/roles/abfsInit' \
+	    'IAMPolicyMember|abfs-init-bigtable-tables|    external: projects/example-project/instances/abfs-objects' \
+	    'IAMPolicyMember|abfs-init-storage-object-viewer|  role: roles/storage.objectViewer' \
+	    'IAMPolicyMember|abfs-init-storage-object-viewer|    external: example-project-abfs-blobs'); \
+	  if grep -q '^kind: IAMCustomRole$$' "$$t/init.yaml" || [[ $$(grep -c '^  name: abfs-init' "$$t/init.yaml") != 5 ]]; then \
+	    echo "FAIL: init-account with $$mode adds more than the account and its four access objects" >&2; exit 1; \
+	  fi; \
+	done; \
+	printf 'patches:\n  - target: {kind: IAMPolicyMember, name: abfs-init-bigtable-tables}\n    patch: |-\n      - op: replace\n        path: /spec/role\n        value: projects/example-project/roles/otherInit\n' >>"$$t/kustomization.yaml"; \
+	[[ $$(kubectl kustomize "$$t" | grep -c '^  role: projects/example-project/roles/otherInit$$') == 1 ]] || \
+	  { echo "FAIL: an overlay patch does not change the custom role that init-account names" >&2; exit 1; }; \
+	echo "OK: init-account has the account and its four access objects, with every backend; an overlay can name another custom role"
 	@br() { awk 'BEGIN { RS = "\n---\n" } /\nkind: IAMPolicyMember\n/ && /\n  name: abfs-server-storage-legacy-bucket-reader\n/' "$$1"; } ; \
 	for f in new:'    name: abfs-blobs' existing-proxy-subnet:'    external: example-project-abfs-blobs'; do \
 	  m=$$(br $(OUT)/kustomize/$${f%%:*}.yaml); \

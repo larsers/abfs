@@ -16,10 +16,11 @@ The release namespace must be `abfs`: the KCC base binds Workload Identity to `a
 
 ## Backend modes
 
-The overlay lists one of:
+A new overlay lists one of the first two. The third is for an install that has left `backend-new`:
 
 - `backend-new`: Config Connector creates the Spanner instance and database with the schema, the Bigtable instance with one cluster, the tables `objects`, `maps` and `chunks` with their Bigtable garbage collection policies, the bucket, and the server's roles. Use it only for resources that do not exist yet. It creates no resource of the ABFS garbage collector ([Garbage collection](#garbage-collection)).
 - `backend-existing`: Config Connector creates no object for the backend and only grants the server's roles on the named resources. Never put an existing backend into `backend-new`: adopting a live Bigtable instance or table can delete clusters and column families.
+- `backend-instances`: `backend-new` without the tables, their policies and the schema, which `abfs server gcp init` then owns. Reach it only through [Move the tables to init](#move-the-tables-to-init).
 
 ### What an existing backend must have
 
@@ -31,6 +32,7 @@ What `abfs server gcp init` creates:
 | Bigtable table `objects` | families `meta`, `data` |
 | Bigtable table `maps` | family `cf` |
 | Bigtable table `chunks` | family `data` |
+| Bigtable tables `sha256`, `chunkmappings` | families `blob`, `mapping`. `init` always creates them; they stay empty unless the server uses them |
 | Bigtable instance | one cluster, or an app profile with single-cluster routing (`backend.bigtableAppProfile`) |
 | Cloud Storage bucket | in the region |
 
@@ -40,40 +42,41 @@ Every family keeps one version. With garbage collection on, the backend also has
 
 Run `init` from the admin workstation with your Application Default Credentials (`gcloud auth application-default login`), which need `roles/spanner.databaseAdmin`, `roles/bigtable.admin` and `roles/storage.objectViewer` on the resources. It fails in a pod with the Kubernetes service account `abfs-server`, which holds only the runtime roles.
 
-Only the `abfs-server` image has the `server` command (`/usr/local/bin/abfs`). Run it with docker after `gcloud auth configure-docker europe-west4-docker.pkg.dev`. `P` and `SERVER_IMG` come from the install (`SERVER_IMG` is `<registry>/abfs-server@<digest from images.txt or values-images.yaml>`); set the four backend names from `settings.yaml`. Record the schema before and after:
+Only the `abfs-server` image has the `server` command (`/usr/local/bin/abfs`). Run it with docker after `gcloud auth configure-docker europe-west4-docker.pkg.dev`. `P` comes from the install; set the four backend names from `settings.yaml`. These lines only define things:
 
 ```sh
 : "${P:?set P to the project of the backend, as in the install}"
-: "${SERVER_IMG:?set SERVER_IMG to the abfs-server image by digest, <registry>/abfs-server@sha256:...}"
 SPANNER=abfs                        # settings.yaml spannerInstance
 DB=cas                              # settings.yaml spannerDatabase
 BT=abfs-objects                     # settings.yaml bigtableInstance
 BUCKET=example-project-abfs-blobs   # settings.yaml bucket
+GC=                                 # GC=--gc when garbage collection is on
 abfs_admin() {
   docker run --rm --user "$(id -u):$(id -g)" -e USER=admin -e HOME=/tmp --tmpfs /tmp \
     -e GOOGLE_APPLICATION_CREDENTIALS=/adc.json \
     -v "$HOME/.config/gcloud/application_default_credentials.json:/adc.json:ro" \
     --entrypoint /usr/local/bin/abfs "$SERVER_IMG" "$@"
 }
-GC=                 # GC=--gc when garbage collection is on
-gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P >ddl-before.sql
-for t in objects maps chunks ${GC:+abfsgc}; do
-  gcloud bigtable instances tables describe $t --instance $BT --project $P \
-    --format 'yaml(columnFamilies)'
-done >families-before.yaml
-
-abfs_admin server gcp init $GC --project $P --instance $SPANNER --db $DB \
-  --bt-instance $BT --bucket $BUCKET
-
-gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P >ddl-after.sql
-for t in objects maps chunks ${GC:+abfsgc}; do
-  gcloud bigtable instances tables describe $t --instance $BT --project $P \
-    --format 'yaml(columnFamilies)'
-done >families-after.yaml
-diff ddl-before.sql ddl-after.sql && diff families-before.yaml families-after.yaml && echo conformant
+backend_state() {
+  gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P || return 1
+  for t in objects maps chunks ${GC:+abfsgc}; do
+    gcloud bigtable instances tables describe $t --instance $BT --project $P \
+      --format 'yaml(name, columnFamilies)' || return 1
+  done
+}
 ```
 
-`init` prints `The GCP server resources are ready.` Any difference in the two files means the backend did not conform; find out why before the servers start.
+The check runs `init` and compares the schema before and after. `SERVER_IMG` is `<registry>/abfs-server@<digest from images.txt or values-images.yaml>`:
+
+```sh
+: "${SERVER_IMG:?set SERVER_IMG to the abfs-server image by digest, <registry>/abfs-server@sha256:...}"
+backend_state >backend-before.txt
+abfs_admin server gcp init $GC --project $P --instance $SPANNER --db $DB \
+  --bt-instance $BT --bucket $BUCKET &&
+  backend_state >backend-after.txt && diff backend-before.txt backend-after.txt && echo conformant
+```
+
+`init` prints `The GCP server resources are ready.` Without `conformant`, the backend did not conform or could not be read; find out why before the servers start. The check does not compare `sha256` and `chunkmappings`, which `init` creates when they are missing.
 
 `abfs_admin` needs rootful Docker without user namespace remapping to read the 0600 ADC file. With rootless Docker, `userns-remap`, or SELinux in enforcing mode, define `abfs_admin` with a readable copy in a directory only you can reach (`z` relabels it for SELinux), and remove it with `rm -r "$adc"` after the check:
 
@@ -90,15 +93,15 @@ abfs_admin() {
 
 ## Garbage collection
 
-Off by default (`server.gc.enabled`, `gcCollector.enabled`). Neither backend mode creates its resources:
+Off by default (`server.gc.enabled`, `gcCollector.enabled`). No backend mode creates its resources:
 
 | Resource | Created by |
 | --- | --- |
-| Bigtable table `abfsgc` (families `e`, `t`) and the family `abfsgc` of `objects` | `components/gc` with `backend-new`, `init --gc` with `backend-existing` |
-| Bigtable app profile `abfs-gc`: single-cluster routing, single-row transactions, priority low | `components/gc` with `backend-new`, `gcloud` with `backend-existing` (below) |
-| Spanner tables `AbfsGcState`, `AbfsGcLists`, `AbfsGcServers` | `init --gc`, in both modes |
+| Bigtable table `abfsgc` (families `e`, `t`) and the family `abfsgc` of `objects` | `components/gc` with `backend-new`, otherwise `init --gc` |
+| Bigtable app profile `abfs-gc`: single-cluster routing, single-row transactions, priority low | `components/gc` with `backend-new`, `components/gc-app-profile` with `backend-instances`, `gcloud` with `backend-existing` (below) |
+| Spanner tables `AbfsGcState`, `AbfsGcLists`, `AbfsGcServers` | `init --gc`, in every mode |
 | objects under `abfsgc/` in the bucket | the collector |
-| `roles/storage.legacyBucketReader` of the server on the bucket | both backend components |
+| `roles/storage.legacyBucketReader` of the server on the bucket | every backend component |
 
 Never add these Spanner tables to the Config Connector `ddl` list.
 
@@ -106,8 +109,8 @@ Never add these Spanner tables to the Config Connector `ddl` list.
 
 Steps of `doc/sysadmin/GCP_GC.md`, "Enable garbage collection":
 
-1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates.
-2. Run `init --gc` as in [Conformance check](#conformance-check), with `GC=--gc`; its files differ (with `backend-existing` the first describe of `abfsgc` fails). Rerun it; it must print `conformant`.
+1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates. With `backend-instances`, list `components/gc-app-profile` instead and apply.
+2. Run `init --gc` as in [Conformance check](#conformance-check), with `GC=--gc`; the first run finds a difference (with `backend-existing` the first describe of `abfsgc` fails). Rerun it; it must print `conformant`. With `server.init.enabled`, skip this step: the upgrade of step 3 runs `init --gc` first.
 3. `helm upgrade` with `server.gc.enabled=true`. A server with `--gc` stops at startup and names a missing resource. The same upgrade turns keep-alive on for the clients (`GCP_GC.md` step 4): the chart writes `gc-keepalive: true` into the client config and into the local config of cacheman. Recycle each CI node's cacheman pod as in [Upgrades](#upgrades), since cacheman updates `OnDelete`. Check a node: `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config | grep '^gc-keepalive:'` prints `gc-keepalive: true`.
 4. `abfs_admin server gcp gc backfill` with the backend flags of `init` and `--bt-app-profile abfs-gc` (`GCP_GC.md` step 3).
 5. `helm upgrade` with `gcCollector.enabled=true` (mode `dry-run`).
@@ -183,9 +186,310 @@ The undo fails while anything was not restored; run it again as `gc-undo-2`.
 
 ### Upgrade and turn off
 
-- On every upgrade, run `init --gc` of the new release before the servers. With `backend-new`, apply a Bigtable change in `components/gc` or `backend-new` first; Config Connector deletes a table or family that `init` created alone.
-- Turn off: `gcCollector.enabled=false`, then `server.gc.enabled=false`, which also writes `gc-keepalive: false`; then a new cacheman pod on each CI node. Keep `components/gc` while its resources exist, or Config Connector deletes the family `objects:abfsgc` and the five objects fail on every reconcile.
+- On every upgrade, run `init --gc` of the new release before the servers; with `server.init.enabled` the Job `abfs-init` does it. With `backend-new`, apply a Bigtable change in `components/gc` or `backend-new` first; Config Connector deletes a table or family that `init` created alone.
+- Turn off: `gcCollector.enabled=false`, then `server.gc.enabled=false`, which also writes `gc-keepalive: false`; then a new cacheman pod on each CI node. With `backend-new`, keep `components/gc` while its resources exist, or Config Connector deletes the family `objects:abfsgc` and the five objects fail on every reconcile.
 - Turning it on again needs all garbage collector state removed first: `GCP_GC.md`, "Remove garbage collection".
+
+## Move the tables to init
+
+With `backend-new`, Config Connector owns the Bigtable tables and the Spanner schema, and you append each release's schema change to the `ddl` list by hand. This procedure hands both to `abfs server gcp init`, which the chart then runs as the Job `abfs-init` before every upgrade.
+
+You do not need it. An install with `backend-new` can stay as it is; then leave `server.init.enabled` off. An install with `backend-existing` has no table objects: follow [Turn on init with backend-existing](#turn-on-init-with-backend-existing) instead of the steps.
+
+The servers, the pushers and the builds run throughout. They reach Spanner, Bigtable and the bucket directly, not through Config Connector, and no step restarts them. From step 1 until step 6 is done:
+
+- do not upgrade, do not run `init`, and do not turn on `server.init.enabled`: Config Connector deletes a column family that `init` adds to a table it still owns;
+- stop every automation that applies the overlay (GitOps, a CI job), or it creates the deleted objects again.
+
+You can stop after any step. To stop for longer before step 6, go back to the old overlay (the end of step 5) and start the automation again: Config Connector then owns the tables as before, and upgrades are fine. The role, the backups and the deletion protection can stay. Start again at step 1 later, with the `move-*` files deleted.
+
+You need `roles/spanner.admin`, `roles/bigtable.admin` and `roles/storage.admin` on the project, for `gcloud` and for the Application Default Credentials, and the right to create a custom role for step 2. Do all steps in one shell and one directory. The shell must be bash: zsh does not split `$TABLES` into words. First run the first block of the [conformance check](#conformance-check), which defines the names and `abfs_admin`. Then:
+
+```sh
+OV=kcc/overlays/<name>
+CL=abfs-objects-c1                  # settings.yaml bigtableCluster
+# The tables that Config Connector owns. The file keeps the list for the steps
+# after their objects are gone.
+[ -s move-tables ] || kubectl -n abfs get bigtabletables \
+  -o jsonpath='{range .items[*]}{.spec.resourceID}{"\n"}{end}' >move-tables
+TABLES=$(sort move-tables); echo $TABLES
+for t in chunks maps objects ${GC:+abfsgc}; do
+  grep -qx "$t" move-tables || { echo "STOP: $t is not in the list" >&2; TABLES=; }
+done
+schema() {
+  [ -n "$TABLES" ] || { echo "STOP: no list of tables" >&2; return 1; }
+  gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P || return 1
+  for t in $TABLES; do
+    gcloud bigtable instances tables describe $t --instance $BT --project $P \
+      --format 'yaml(name, columnFamilies)' || return 1
+  done
+}
+access() (   # the roles of a service account on the backend; fails when it cannot read them
+  set -o pipefail
+  roles=$({ gcloud spanner databases get-iam-policy $DB --instance $SPANNER --project $P --format json &&
+      gcloud bigtable instances get-iam-policy $BT --project $P --format json &&
+      gcloud storage buckets get-iam-policy gs://$BUCKET --format json; } |
+    jq -r --arg m "serviceAccount:$1@$P.iam.gserviceaccount.com" \
+      '.bindings[]? | select(any(.members[]; . == $m)) | .role' | sort) || exit 1
+  [ -n "$roles" ] && echo "$roles"
+)
+same() {
+  if schema >move-schema.now && access abfs-server >move-access.now &&
+      diff move-schema.before move-schema.now && diff move-access.before move-access.now; then
+    echo "schema, tables and access unchanged"
+  else
+    echo "STOP: changed, or not readable" >&2; return 1
+  fi
+}
+```
+
+The list holds at least `chunks`, `maps` and `objects`, `abfsgc` with garbage collection, and in some releases `chunkmappings` and `sha256`. If this block prints `STOP`, fix the cause, delete `move-tables` and run the block again. From step 6 to step 8, keep that file: the list cannot be read again.
+
+### 1. Check the start
+
+First [upgrade](#upgrades) to this release with the overlay unchanged, and let the upgrade end.
+
+```sh
+kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=5m
+helm get values abfs -n abfs --all -o json | jq .server.init.enabled
+schema >move-schema.before && access abfs-server >move-access.before && cat move-access.before
+```
+
+Check: every object is Ready, the value is `false`, and the last command prints the server's four roles: `roles/bigtable.user`, `roles/spanner.databaseUser`, `roles/storage.legacyBucketReader`, `roles/storage.objectUser`. Nothing has changed yet.
+
+### 2. Create the custom role
+
+`init` gets a role of its own on the Bigtable instance. It can create tables and column families, but not delete a table or the instance. Its `bigtable.tables.update` also allows deleting a column family and turning deletion protection off; `init` does neither, but whoever can run pods as `abfs-init` could. Create the role by hand, once per project; Config Connector only grants it. With the right to manage roles, Config Connector would let everyone who can create objects in the namespace `abfs` widen any custom role of the project.
+
+```sh
+ROLE=abfsInit
+gcloud iam roles create $ROLE --project $P --title "ABFS init" --stage GA --quiet \
+  --permissions bigtable.tables.create,bigtable.tables.get,bigtable.tables.list,bigtable.tables.update
+gcloud iam roles describe $ROLE --project $P --format 'yaml(name, deleted, includedPermissions)'
+```
+
+Check: the second command prints the role with exactly these four permissions, and no `deleted: true`.
+
+- The role exists already: use it if `describe` shows the four permissions. If it shows others, the role belongs to something else; use another ID.
+- `describe` shows `deleted: true`: `gcloud iam roles undelete $ROLE --project $P` brings the role back within 7 days of its deletion.
+- `create` fails because a role with this ID was deleted earlier: the ID stays taken for up to 44 days; use another ID.
+
+For another ID, set `ROLE` to it, repeat the two commands, and in step 5 also add this to `$OV/kustomization.yaml`, with your project and ID:
+
+```yaml
+patches:
+  - target: {kind: IAMPolicyMember, name: abfs-init-bigtable-tables}
+    patch: |-
+      - op: replace
+        path: /spec/role
+        value: projects/<project>/roles/<id>
+```
+
+Go back: nothing to do. A role that nobody holds has no effect, and deleting it blocks its ID.
+
+### 3. Back up and protect the tables
+
+```sh
+gcloud spanner backups create abfs-before-move --instance $SPANNER --database $DB \
+  --retention-period 4w --project $P
+for t in $TABLES; do
+  gcloud bigtable backups create abfs-before-move-$t --instance $BT --cluster $CL --table $t \
+    --retention-period 4w --project $P
+  gcloud bigtable instances tables update $t --instance $BT --project $P --deletion-protection
+done
+```
+
+Check: there is one Spanner backup and one backup for each table, all `READY`, and each table prints `True`:
+
+```sh
+gcloud spanner backups list --instance $SPANNER --project $P --filter 'name~abfs-before-move' \
+  --format 'value(name.basename(), state)'
+gcloud bigtable backups list --instance $BT --cluster $CL --project $P --filter 'name~abfs-before-move' \
+  --format 'value(name.basename(), state)'
+for t in $TABLES; do
+  gcloud bigtable instances tables describe $t --instance $BT --project $P --format 'value(deletionProtection)'
+done
+```
+
+With deletion protection, Bigtable itself refuses to delete the tables and their column families until someone turns it off. Keep it on after the move. The bucket needs no backup: no step touches it or its object.
+
+Go back: run the `tables update` with `--no-deletion-protection`, and delete the backups. They also expire after four weeks.
+
+### 4. Check that a delete keeps the data
+
+Step 6 deletes the Kubernetes objects of the tables and the database. Config Connector then deletes the resource too, unless the object has the abandon policy. This prints the number of objects, then only the objects that lack it:
+
+```sh
+kept() (
+  set -o pipefail
+  out=$(kubectl -n abfs get bigtabletables,bigtablegcpolicies,spannerdatabases -o json | jq -r '
+    "\(.items | length) objects", (.items[]
+      | select(.metadata.annotations["cnrm.cloud.google.com/deletion-policy"] != "abandon"
+          or (.kind == "BigtableGCPolicy" and .spec.deletionPolicy != "ABANDON"))
+      | "DATA AT RISK: \(.kind)/\(.metadata.name)")') || { echo "STOP: not readable" >&2; exit 1; }
+  echo "$out"
+  [[ $out == *" objects" && $out != "0 objects" && $out != *RISK* ]]
+)
+kept
+```
+
+Check: it prints the number of objects, at least 8, and no `DATA AT RISK` or `STOP` line. For an object at risk, run `kubectl apply -k $OV` with the unchanged overlay, which sets the policy, then `kept` again. Do not go on while it names one.
+
+### 5. Change the overlay, without applying it
+
+Keep a copy of the overlay to go back to, then edit `components` in `$OV/kustomization.yaml`:
+
+```sh
+cp -r $OV $OV-before-move
+```
+
+| Remove | Add |
+| --- | --- |
+| `../../components/backend-new` | `../../components/backend-instances` |
+| `../../components/gc`, if listed | `../../components/gc-app-profile`, after `backend-instances` |
+| | `../../components/init-account` |
+
+Do not use `backend-existing` instead. Its access objects have the same names and other references, and the spec of an `IAMPolicyMember` cannot change, so the servers would lose their roles on the way.
+
+Check: the new overlay builds, still holds the database, and holds no table, no cleanup policy and no `ddl` list:
+
+```sh
+kubectl kustomize $OV >move-new.yaml && grep -x 'kind: SpannerDatabase' move-new.yaml &&
+  ! grep -E '^kind: Bigtable(Table|GCPolicy)$|^  ddl:' move-new.yaml && echo "no tables, no schema"
+```
+
+It prints `kind: SpannerDatabase` and `no tables, no schema`. Without the first line, the overlay lists `backend-existing`.
+
+If it was applied too early, nothing changes in Google Cloud: `kubectl apply` leaves the objects of the tables and policies in place, and `abfs-cas` loses its `ddl` list but stays Ready, because Config Connector sends nothing for a list that is no longer there. The tables still belong to Config Connector, so go on with step 6.
+
+Go back: put the copy in place of the overlay.
+
+### 6. Hand the tables over
+
+Delete the objects of these three kinds from Kubernetes. The tables, the policies and the database stay. The first command lists what goes; every line must be an object of ABFS:
+
+```sh
+kubectl -n abfs get bigtabletables,bigtablegcpolicies,spannerdatabases
+kept && kubectl -n abfs delete bigtablegcpolicies,bigtabletables,spannerdatabases --all --timeout=10m
+```
+
+Check, before anything else:
+
+```sh
+kubectl -n abfs get bigtabletables,bigtablegcpolicies,spannerdatabases
+same
+```
+
+The first prints `No resources found`, the second `schema, tables and access unchanged`.
+
+Now `abfs-server-spanner-database-user` may report `DependencyNotFound`, because the object it refers to is gone. The server keeps the role: Config Connector changes no access while it cannot resolve the reference. Leave this object alone.
+
+Then apply the new overlay, which creates `abfs-cas` again, without a schema:
+
+```sh
+kubectl apply -k $OV
+kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
+```
+
+Check:
+
+```sh
+kubectl -n abfs get bigtabletables,bigtablegcpolicies
+kubectl -n abfs get spannerdatabase abfs-cas -o jsonpath='{.spec.ddl}{"\n"}'
+same
+access abfs-init
+```
+
+`No resources found`, an empty line, `schema, tables and access unchanged`, and three roles of `abfs-init`: `projects/<project>/roles/abfsInit`, `roles/spanner.databaseUser`, `roles/storage.objectViewer`.
+
+- If a delete hangs, read the object's events with `kubectl -n abfs describe`. A table whose delete Bigtable refused lacks the abandon policy: set it with `kubectl -n abfs annotate --overwrite bigtabletable/<name> cnrm.cloud.google.com/deletion-policy=abandon`, and the delete ends without touching the table.
+- If a table is gone, do not create it again and do not run `init`: `gcloud bigtable instances tables undelete <table> --instance $BT --project $P` brings it back within about 7 days. The backups restore only into a new table or database.
+- If `abfs-init-bigtable-tables` is not Ready, the servers are not affected. The role it names is missing or deleted: repeat step 2. To name another role, delete this `IAMPolicyMember` before you apply the patch, because its spec cannot change.
+
+Stop here: after the delete, and after the apply, the install can stay as it is for as long as you like. A release with a schema change then needs step 7 before its servers start. After the apply, point the automation at the changed overlay and start it again.
+
+Go back: `kubectl -n abfs delete spannerdatabase/abfs-cas --ignore-not-found`, then `kubectl apply -k $OV-before-move`. Config Connector takes the tables and the database over as they are and does not send the `ddl` list again. Do this only while `same` finds no difference, never after `init` has added a column family: Config Connector deletes a family that its table object does not list.
+
+### 7. Run init once by hand
+
+Use the image of the running servers. `same` comes first: `init` must not run while a table is missing, because it would create an empty one in its place.
+
+```sh
+SERVER_IMG=$(kubectl -n abfs get deployment abfs-server \
+  -o jsonpath='{.spec.template.spec.containers[?(@.name=="abfs-server")].image}')
+same && abfs_admin server gcp init $GC --project $P --instance $SPANNER --db $DB \
+  --bt-instance $BT --bucket $BUCKET
+same
+```
+
+Check: the second `same` finds no difference either: `init` changed nothing on the tables that Config Connector had created. The lines of `init`:
+
+| Line | Meaning |
+| --- | --- |
+| `Applied <n> schema statements to ...` | expected on every run; statements for what exists change nothing |
+| `Created Bigtable table sha256` or `chunkmappings`, and `Created column family sha256:blob` or `chunkmappings:mapping` | expected when `move-tables` does not list them: `init` always creates both, and they stay empty unless the server uses them |
+| `The GCP server resources are ready.` | expected, the last line |
+| `Created projects/...` (a database) | stop: the database was not there. Check the names in `settings.yaml` and your variables |
+| `Created Bigtable table` with any other name | stop: the table was not there, and the new one is empty. Check the instance name |
+| `Created column family` or `Set the missing GC policy of column family` for a table in `move-tables` | stop: that table was not as Config Connector should have left it |
+
+"Stop" means: do not go to step 8, and find the cause. `init` deletes no table and no family, so what was there before is still there. For a family that `init` added, there is no way back to `backend-new`.
+
+### 8. Turn on the init Job
+
+In your values file:
+
+```yaml
+server:
+  init:
+    enabled: true
+    computeClass: abfs-server
+```
+
+The class matters: by default the Job runs on the system pool, whose node account cannot pull the ABFS images on an install with Config Connector ([node service account](prerequisites.md#node-service-account)). Then upgrade with the same chart and images:
+
+```sh
+helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
+kubectl -n abfs get job abfs-init
+kubectl -n abfs logs job/abfs-init
+same
+```
+
+Check: the Job is `Complete`, its log ends with `The GCP server resources are ready.`, `same` finds no difference, and the full log has only the expected lines of step 7. If the Job fails, Helm stops before it changes the release, and the servers run on; the log names the missing role or resource.
+
+Go back: `server.init.enabled: false` and the same `helm upgrade`. Then run step 7 with each new release before its servers start.
+
+### Turn on init with backend-existing
+
+Config Connector owns no tables here, so nothing has to move, and the `same` of the steps does not apply. The [conformance check](#conformance-check) must print `conformant` first. Then:
+
+1. Create the custom role ([step 2](#2-create-the-custom-role)).
+2. Add `../../components/init-account` to the overlay after `backend-existing`, and the patch of step 2 if the role has another ID. Apply it:
+
+   ```sh
+   kubectl apply -k kcc/overlays/<name>
+   kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
+   ```
+
+3. Set the values of [step 8](#8-turn-on-the-init-job), `computeClass` included, and upgrade:
+
+   ```sh
+   helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
+   kubectl -n abfs get job abfs-init
+   kubectl -n abfs logs job/abfs-init
+   ```
+
+Check: the Job is `Complete`, its log ends with `The GCP server resources are ready.`, and the conformance check still prints `conformant`.
+
+Go back: `server.init.enabled: false` and the same `helm upgrade`.
+
+### After the move
+
+- Upgrades: apply the KCC overlay, then `helm upgrade`. The Job brings the schema and the tables to the new release before the new servers start. Append nothing to the `ddl` list; it belongs to `backend-new`.
+- Garbage collection: `gc-app-profile` takes the place of `gc` ([Turn it on](#turn-it-on)).
+- Never list `backend-new` or `gc` in this overlay again.
+- Delete `$OV-before-move` and the `move-*` files, and keep the changed overlay with your other configuration.
+- Deletion protection blocks `gcloud bigtable instances delete` and the removal of garbage collection until you turn it off ([Teardown](#teardown)).
 
 ## Seed and steady phase
 
@@ -327,6 +631,8 @@ kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
 helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
 ```
 
+With `server.init.enabled`, the Job `abfs-init` runs `abfs server gcp init` of the new release before Helm changes anything else, and the upgrade stops when it fails. Without it, run `init` by hand first with `backend-existing` and `backend-instances` ([Conformance check](#conformance-check)), and with `backend-new` add the release's [schema changes](#spanner-schema-changes) to the overlay.
+
 Pass your complete values file every time. `--reuse-values` fails when a release adds values, as `googleLogin` did; use `--reset-then-reuse-values` if you must.
 
 The bootstrap Job rewrites the two configs when they changed. `helm rollback abfs <revision> -n abfs --timeout 30m`, without `--wait`, runs it too and writes the configs of that revision again.
@@ -357,9 +663,11 @@ Scale settings ([sizing](sizing.md)):
 
 - `gateway.connections` reaches a CI node with its next cacheman pod (`OnDelete`, as above) and the pushers with their rolling update.
 - `computeClasses.zones`, `.ci.families` and `.ci.machineTypes` change the class rules; GKE uses them for the next nodes it creates. Running nodes stay.
-- `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget` and `spannerProcessingUnits` (`backend-new`): run `make check`, then `kubectl apply -k kcc/overlays/<name>`; Config Connector changes the instances in place. Request Bigtable node quota before a larger `bigtableMaxNodes`.
+- `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget` and `spannerProcessingUnits` (not with `backend-existing`): run `make check`, then `kubectl apply -k kcc/overlays/<name>`; Config Connector changes the instances in place. Request Bigtable node quota before a larger `bigtableMaxNodes`.
 
 ### Spanner schema changes
+
+With `backend-existing` and `backend-instances`, `abfs server gcp init` of the new release makes the schema changes, and nothing in this section applies. With `backend-new`, Config Connector makes them.
 
 The `ddl` list of `kcc/components/backend-new/spanner-database-ddl.yaml` is append-only: Config Connector refuses a changed entry, and the `SpannerDatabase` reports an update error until it is restored. Never edit or remove an entry. Append a schema change by hand at the end, as a new `ALTER` or `CREATE ... IF NOT EXISTS` entry in the same `- |-` form. Check the list before applying:
 
@@ -369,7 +677,7 @@ make ddl-check
 
 The file's `# ddl-base:` line holds the sha256 and count of the first release's entries. The release check compares the list with the GCP server schema of the ABFS commit that first created the database: `make ddl-check DDL_REPO=<abfs repo> DDL_SOURCE=<commit>`.
 
-The check guards only the base; in review, a new migration may only add lines at the end. `scripts/gen-ddl.sh` writes the list once from `casdb/schema.sql`, for the release that first creates the database; never run it over the file again. With `backend-existing`, schema changes come from `abfs server gcp init` of the new release. With garbage collection on, `init --gc` of the new release adds the garbage collector's changes in both modes ([Garbage collection](#garbage-collection)).
+The check guards only the base; in review, a new migration may only add lines at the end. `scripts/gen-ddl.sh` writes the list once from `casdb/schema.sql`, for the release that first creates the database; never run it over the file again. With garbage collection on, `init --gc` of the new release adds the garbage collector's changes in every mode ([Garbage collection](#garbage-collection)).
 
 ## Config Connector upgrade and rollback
 
@@ -421,7 +729,7 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
 
    The namespace `abfs` then stays `Terminating` for about a minute.
 
-   Every data resource and the Gateway address carry `cnrm.cloud.google.com/deletion-policy: abandon`: the Spanner instance and database, the Bigtable instance, tables, policies and the collector's app profile, the bucket, the proxy-only subnet, the Gateway address and the enabled APIs stay, with their data. [Remove the rest of the install](#remove-the-rest-of-the-install) removes the proxy-only subnet. The namespace delete also deletes the pusher PVCs and their disks. The two IAM service accounts (six with `google-login`) and every IAM grant are deleted; workloads that still run with them lose their roles at once.
+   Every data resource and the Gateway address carry `cnrm.cloud.google.com/deletion-policy: abandon`: the Spanner instance and database, the Bigtable instance, tables, policies and the collector's app profile, the bucket, the proxy-only subnet, the Gateway address and the enabled APIs stay, with their data. [Remove the rest of the install](#remove-the-rest-of-the-install) removes the proxy-only subnet. The namespace delete also deletes the pusher PVCs and their disks. The two IAM service accounts (one more with `init-account`, four more with `google-login`) and every IAM grant are deleted; workloads that still run with them lose their roles at once. The custom role `abfsInit`, created by hand for `init-account`, stays.
 
 3. Delete the CI namespace:
 
@@ -429,9 +737,16 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
    kubectl delete namespace abfs-ci
    ```
 
-4. To remove the data, delete the abandoned resources with gcloud. A Spanner instance cannot be deleted while it has backups (new instances get automated daily backups), so delete them first:
+4. To remove the data, delete the abandoned resources with gcloud. A Spanner instance cannot be deleted while it has backups (new instances get automated daily backups), so delete them first. After [Move the tables to init](#move-the-tables-to-init), delete that procedure's Bigtable backups and turn off the deletion protection of the tables too, or the instance delete fails:
 
    ```sh
+   for t in $(gcloud bigtable instances tables list --instances abfs-objects --project example-project \
+       --format 'value(name.basename())'); do
+     gcloud bigtable instances tables update $t --instance abfs-objects --project example-project --no-deletion-protection
+   done
+   gcloud bigtable backups list --instance abfs-objects --project example-project --format 'value(name.basename())' |
+     xargs -r -n 1 gcloud bigtable backups delete --instance abfs-objects --cluster abfs-objects-c1 \
+       --project example-project --quiet
    gcloud spanner backups list --instance abfs --project example-project --format 'value(name.basename())' |
      xargs -r -n 1 gcloud spanner backups delete --instance abfs --project example-project --quiet
    gcloud spanner instances delete abfs --project example-project --quiet
@@ -497,6 +812,8 @@ Delete only what the install created. The private zones, the Private Service Con
    gcloud iam service-accounts delete abfs-system-nodes@example-project.iam.gserviceaccount.com --project example-project --quiet
    ```
 
+   With `init-account`, `gcloud iam roles delete abfsInit --project example-project` deletes the custom role that you created for it. Its ID then stays taken for up to 44 days, and only `gcloud iam roles undelete` within 7 days brings it back, so keep the role if you plan to install again in this project.
+
    In a Shared VPC, first remove the grants of `kcc-abfs` in the host project: `roles/compute.networkUser` on the subnet with `gcloud compute networks subnets remove-iam-policy-binding`, and `roles/compute.networkAdmin` on the host project with `gcloud projects remove-iam-policy-binding`, each with the arguments of the grant in install step 9. A CI test account of [Check CI access to the control plane](install.md#check-ci-access-to-the-control-plane) is yours to remove as well.
 
 5. Delete the private zones of install step 4.2, first their records, since a zone with records other than SOA and NS cannot be deleted; then the endpoint and its address. The endpoint deletes its own `p.googleapis.com` zone. Leave out every zone and the endpoint that 4.0 found and the install reused, and add `gke.goog` to the list if you created that zone:
@@ -541,9 +858,9 @@ Check:
 gcloud container clusters list --project example-project
 gcloud artifacts repositories list --project example-project --location europe-west4
 gcloud iam service-accounts list --project example-project \
-  --filter 'email~^(abfs-server|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@'
+  --filter 'email~^(abfs-server|abfs-init|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@'
 gcloud projects get-iam-policy example-project --flatten 'bindings[].members' \
-  --filter 'bindings.members~"(abfs-server|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@"' \
+  --filter 'bindings.members~"(abfs-server|abfs-init|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@"' \
   --format 'value(bindings.role, bindings.members)'
 gcloud compute addresses list --project example-project --filter 'name=(abfs-gateway abfs-apis-psc)'
 gcloud compute networks subnets list --project example-project --filter 'name=abfs-proxy-only'
@@ -556,7 +873,7 @@ In a Shared VPC, run the lists of addresses, subnets, forwarding rules, zones an
 
 ## Bundle and source tree
 
-The release bundle holds this folder's `AGENTS.md`, `README.md`, `Makefile`, `chart/`, `kcc/`, `docs/` and `scripts/`, the four images as OCI archives, `images.txt`, `source/` and `SHA256SUMS`. `source/` holds the ABFS and abfs-casfs trees of the images. The `abfs-client` image has the source of its static `ps` and `fuser` in `/usr/share/abfs/source`. Check the bundle with `sha256sum -c SHA256SUMS` in its root.
+The release bundle holds this folder's `AGENTS.md`, `README.md`, `Makefile`, `.gitignore`, `chart/`, `docs/`, `kcc/`, `manifests/`, `scripts/`, `terraform/` and `installs/example/`, the four images as OCI archives, `images.txt`, `source/` and `SHA256SUMS`. `source/` holds the ABFS and abfs-casfs trees of the images. The `abfs-client` image has the source of its static `ps` and `fuser` in `/usr/share/abfs/source`. Check the bundle with `sha256sum -c SHA256SUMS` in its root.
 
 From the bundle root, these run as in `deploy/gke`:
 
@@ -602,7 +919,7 @@ The OSS server has no authentication and no TLS by default: any host reaching th
 - Keep the VPC's firewall rules and routes so only the CI nodes and admin hosts reach the address.
 - With a domain of your own, `googleLogin` adds TLS and a login with roles: [Google login](google-login.md).
 
-- Only the server's Google service account holds Google roles: `roles/spanner.databaseUser`, `roles/bigtable.user`, and `roles/storage.objectUser` and `roles/storage.legacyBucketReader` on the bucket. `init` runs with the admin's own credentials.
+- Of the pods, only the server holds Google roles while it serves: `roles/spanner.databaseUser`, `roles/bigtable.user`, and `roles/storage.objectUser` and `roles/storage.legacyBucketReader` on the bucket. `init` runs with the admin's own credentials, or with `server.init.enabled` as the account `abfs-init`: `roles/spanner.databaseUser`, `roles/storage.objectViewer`, and the custom role `abfsInit`, which can create Bigtable tables but not delete one. Its `bigtable.tables.update` also allows deleting a column family with its data and turning deletion protection off, so treat the Kubernetes service account `abfs-init` as an admin of the tables.
 - The Gerrit credentials live in one Secret, mounted only into the pushers.
 - In `abfs-ci`, the casfs loader (host root, and the host network with `ci.casfs.provider: daemonset` only) and the build pods run privileged; cacheman runs unprivileged, with a root init container for its directories. The server, the pushers and the bootstrap Job run without privileges in `abfs`; the pushers run as root, which the `baseline` level allows.
 - All builds on a CI node read the same cache, and the kernel trusts cached content by name. The chart has one CI class, so builds that must not trust each other need a deployment of their own.

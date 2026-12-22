@@ -16,11 +16,17 @@
 # components:
 #   - the backend mode: exactly one of backend-new (Config Connector creates
 #     Spanner, Bigtable and the bucket) and backend-existing (they exist; only
-#     the server's roles are granted). Listing both fails the build.
+#     the server's roles are granted). Listing both fails the build. An install
+#     that moved its tables out of backend-new lists backend-instances instead
+#     (docs/runbook.md, Move the tables to init).
 #   - network/proxy-subnet when the network has no proxy-only subnet in the
 #     region.
 #   - gc, after backend-new, only when garbage collection is turned on
-#     (docs/runbook.md, Garbage collection). Off by default.
+#     (docs/runbook.md, Garbage collection). Off by default. With
+#     backend-instances, gc-app-profile instead.
+#   - init-account with the chart value server.init.enabled: the account of the
+#     Job that runs `abfs server gcp init`. Only with backend-existing or
+#     backend-instances.
 #   - links-content with the chart value server.linksContent.enabled: the
 #     server may sign Cloud Storage URLs as itself. Either backend mode.
 #   - google-login with the chart value googleLogin.enabled: the accounts that
@@ -35,8 +41,11 @@ resources:
 components:
   - ../../components/backend-new
   # - ../../components/backend-existing
+  # - ../../components/backend-instances
   # - ../../components/network/proxy-subnet
   # - ../../components/gc
+  # - ../../components/gc-app-profile
+  # - ../../components/init-account
   # - ../../components/links-content
   # - ../../components/google-login
   - ../../components/settings
