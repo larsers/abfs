@@ -25,11 +25,13 @@ import (
 
 	"golang.org/x/mod/semver"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/remote/grpc/tlsconf"
 	"github.com/google/abfs/shared/remote/servers/auth"
@@ -217,7 +219,11 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	}
 
 	if !o.SkipHealthCheck {
-		if err := HealthCheck(conn, o.ServiceName); err != nil {
+		err := waitForLogin(o.TokenSource)
+		if err == nil {
+			err = HealthCheck(conn, o.ServiceName)
+		}
+		if err != nil {
 			if err := conn.Close(); err != nil {
 				log.Printf("Failed to close connection manager: %v", err)
 			}
@@ -226,6 +232,19 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	}
 
 	return conn, nil
+}
+
+// waitForLogin gets the first token before the health check, because a login with a credentials program can
+// take longer than that. After an outage it returns nil, and the health check tries again.
+func waitForLogin(ts auth.TokenSource) error {
+	if ts == nil {
+		return nil
+	}
+	_, err := ts.Token(context.Background())
+	if status.Code(err) == codes.Unavailable {
+		return nil
+	}
+	return err
 }
 
 func HealthCheck(conn *grpc.ClientConn, service string) error {

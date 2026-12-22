@@ -124,6 +124,11 @@ func TestGrpcDialHealthy_TokenErrors(t *testing.T) {
 				BytesStatHandler: mockBytesStatHandler{},
 				TokenSource: tokenSourceFunc(func(ctx context.Context) (*oauth2.Token, error) {
 					calls++
+					if calls == 1 {
+						// The first token can take longer than the health check.
+						_, limited := ctx.Deadline()
+						require.False(t, limited)
+					}
 					if calls <= len(tt.errs) {
 						return nil, tt.errs[calls-1]
 					}

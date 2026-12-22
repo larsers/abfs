@@ -24,6 +24,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,7 +204,7 @@ func TestServiceAccountFetcher_Metadata(t *testing.T) {
 
 			// The first answer is wrong, as on a machine that starts.
 			ready := false
-			f := &serviceAccountFetcher{audience: testAudience, onGoogleCloud: func(context.Context) bool { return ready }}
+			f := &serviceAccountFetcher{audience: testAudience, timeout: refreshTimeout, onGoogleCloud: func(context.Context) bool { return ready }}
 			_, err := f.fetch(t.Context())
 			requireTokenError(t, err, codes.Unauthenticated, false, credentialsEnv)
 			ready = true
@@ -221,7 +223,7 @@ func TestServiceAccountFetcher_MetadataTimeout(t *testing.T) {
 	setupHome(t)
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	f := &serviceAccountFetcher{audience: testAudience, onGoogleCloud: func(context.Context) bool { return true }}
+	f := &serviceAccountFetcher{audience: testAudience, timeout: refreshTimeout, onGoogleCloud: func(context.Context) bool { return true }}
 	_, err := f.fetch(ctx)
 	requireTokenError(t, err, codes.Unavailable, false, "metadata server")
 }
@@ -261,7 +263,7 @@ func TestServiceAccountFetcher_Key(t *testing.T) {
 				"type": "service_account", "client_email": "ci@example.iam.gserviceaccount.com", "token_uri": s.URL,
 				"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})),
 			})
-			f := &serviceAccountFetcher{audience: testAudience, onGoogleCloud: func(context.Context) bool { return true }}
+			f := &serviceAccountFetcher{audience: testAudience, timeout: refreshTimeout, onGoogleCloud: func(context.Context) bool { return true }}
 			got, err := f.fetch(t.Context())
 			require.Equal(t, testAudience, audience)
 			if tt.err != codes.OK {
@@ -276,7 +278,7 @@ func TestServiceAccountFetcher_Key(t *testing.T) {
 
 func TestServiceAccountFetcher_BadFile(t *testing.T) {
 	path := setupHome(t)
-	f := &serviceAccountFetcher{audience: testAudience, onGoogleCloud: func(context.Context) bool { return true }}
+	f := &serviceAccountFetcher{audience: testAudience, timeout: refreshTimeout, onGoogleCloud: func(context.Context) bool { return true }}
 	for _, tt := range []struct {
 		file map[string]string
 		msg  string
@@ -321,5 +323,174 @@ func TestServiceAccountError(t *testing.T) {
 			}
 			requireTokenError(t, serviceAccountError(file, tt.err), tt.code, tt.final, tt.msg)
 		})
+	}
+}
+
+// setTransport replaces the transport that the Google libraries start from.
+func setTransport(t *testing.T, transport *http.Transport) {
+	old := http.DefaultTransport
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = old })
+}
+
+func dialServer(s *httptest.Server) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, s.Listener.Addr().String())
+	}
+}
+
+// startGoogle sends all requests of the Google libraries to a local server, whatever their host is.
+func startGoogle(t *testing.T, h http.HandlerFunc) {
+	s := httptest.NewTLSServer(h)
+	t.Cleanup(s.Close)
+	transport := s.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = dialServer(s)
+	setTransport(t, transport)
+}
+
+const impersonationURL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ci@example.iam.gserviceaccount.com:generateAccessToken"
+
+func userFile() map[string]any {
+	return map[string]any{
+		"type": "authorized_user", "client_id": "id", "client_secret": "secret", "refresh_token": "secret",
+		"token_uri": "https://oauth2.googleapis.com/token",
+	}
+}
+
+func impersonatedFile(source map[string]any) map[string]any {
+	return map[string]any{"type": "impersonated_service_account", "service_account_impersonation_url": impersonationURL, "source_credentials": source}
+}
+
+func federationFile(source map[string]any) map[string]any {
+	return map[string]any{
+		"type":                              "external_account",
+		"audience":                          "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ci/providers/ci",
+		"subject_token_type":                "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":                         "https://sts.googleapis.com/v1/token",
+		"service_account_impersonation_url": impersonationURL,
+		"credential_source":                 source,
+	}
+}
+
+func fileSource(t *testing.T) map[string]any {
+	path := filepath.Join(t.TempDir(), "subject")
+	require.NoError(t, os.WriteFile(path, []byte("subject-token"), 0600))
+	return map[string]any{"file": path}
+}
+
+func programSource(t *testing.T, script string) map[string]any {
+	t.Setenv("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+	path := filepath.Join(t.TempDir(), "login.sh")
+	require.NoError(t, os.WriteFile(path, []byte(script), 0600))
+	return map[string]any{"executable": map[string]any{"command": "sh " + path}}
+}
+
+func TestServiceAccountFetcher_ImpersonationAndFederation(t *testing.T) {
+	const slowProgram = `sleep 0.2
+echo '{"version":1,"success":true,"token_type":"urn:ietf:params:oauth:token-type:jwt","id_token":"subject-token"}'
+`
+	const sourceReply = `{"access_token":"source-token","token_type":"Bearer","expires_in":3600}`
+	want := idTokenFor(time.Now(), time.Hour)
+	for _, tt := range []struct {
+		name string
+		file func(t *testing.T) map[string]any
+		// timeout is shorter than a slow program.
+		timeout time.Duration
+		// failPath is the request that gets the answer failCode and failReply.
+		failPath  string
+		failCode  int
+		failReply string
+		err       codes.Code
+		final     bool
+		msg       string
+	}{
+		{name: "impersonation", file: func(*testing.T) map[string]any { return impersonatedFile(userFile()) }},
+		{name: "federation", file: func(t *testing.T) map[string]any { return federationFile(fileSource(t)) }},
+		{name: "slow program", timeout: 50 * time.Millisecond,
+			file: func(t *testing.T) map[string]any { return federationFile(programSource(t, slowProgram)) }},
+		{name: "impersonation with a slow program", timeout: 50 * time.Millisecond,
+			file: func(t *testing.T) map[string]any {
+				source := federationFile(programSource(t, slowProgram))
+				delete(source, "service_account_impersonation_url")
+				return impersonatedFile(source)
+			}},
+		{name: "program failed", err: codes.Unauthenticated, msg: "exit code 3",
+			file: func(t *testing.T) map[string]any { return federationFile(programSource(t, "exit 3")) }},
+		{name: "login of the source ended", failPath: "/token", failCode: 400, failReply: `{"error":"invalid_grant"}`, err: codes.Unauthenticated, final: true,
+			msg:  "--impersonate-service-account=ci@example.iam.gserviceaccount.com",
+			file: func(*testing.T) map[string]any { return impersonatedFile(userFile()) }},
+		{name: "federation refused", failPath: "/v1/token", failCode: 400, failReply: `{"error":"invalid_grant"}`, err: codes.Unauthenticated, msg: "invalid_grant",
+			file: func(t *testing.T) map[string]any { return federationFile(fileSource(t)) }},
+		{name: "federation is away", failPath: "/v1/token", failCode: 503, err: codes.Unavailable, msg: "503",
+			file: func(t *testing.T) map[string]any { return federationFile(fileSource(t)) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := setupHome(t)
+			writeJSON(t, path, tt.file(t))
+			startGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == tt.failPath:
+					w.WriteHeader(tt.failCode)
+					_, _ = w.Write([]byte(tt.failReply))
+				case r.URL.Path == "/token" && r.FormValue("grant_type") == "refresh_token",
+					r.URL.Path == "/v1/token" && r.FormValue("subject_token") == "subject-token":
+					_, _ = w.Write([]byte(sourceReply))
+				case r.URL.Path == "/v1/projects/-/serviceAccounts/ci@example.iam.gserviceaccount.com:generateIdToken" && r.Header.Get("Authorization") == "Bearer source-token":
+					var req struct {
+						Audience string `json:"audience"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if req.Audience != testAudience {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"token":%q}`, want)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			timeout := refreshTimeout
+			if tt.timeout != 0 {
+				timeout = tt.timeout
+			}
+			f := &serviceAccountFetcher{audience: testAudience, timeout: timeout}
+			got, err := f.fetch(t.Context())
+			if tt.err != codes.OK {
+				requireTokenError(t, err, tt.err, tt.final, tt.msg)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+// Without a credentials program, the short limit holds.
+func TestServiceAccountFetcher_Timeout(t *testing.T) {
+	writeJSON(t, setupHome(t), federationFile(fileSource(t)))
+	startGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	})
+	f := &serviceAccountFetcher{audience: testAudience, timeout: 50 * time.Millisecond}
+	_, err := f.fetch(t.Context())
+	requireTokenError(t, err, codes.Unavailable, false, "deadline exceeded")
+}
+
+func TestCredentialSource_Timeout(t *testing.T) {
+	for _, tt := range []struct {
+		source string
+		want   time.Duration
+	}{
+		{source: `{"file":"/token"}`},
+		{source: `{"executable":{"command":"login"}}`, want: 30 * time.Second},
+		{source: `{"executable":{"command":"login","timeout_millis":120000}}`, want: 2 * time.Minute},
+	} {
+		file, err := parseCredentials("file", fmt.Appendf(nil, `{"credential_source":%s,"source_credentials":{"credential_source":%[1]s}}`, tt.source))
+		require.NoError(t, err)
+		require.Equal(t, tt.want, file.CredentialSource.timeout())
+		require.Equal(t, tt.want, file.SourceCredentials.CredentialSource.timeout())
 	}
 }

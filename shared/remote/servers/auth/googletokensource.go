@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	cloudauth "cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -45,6 +46,8 @@ import (
 const (
 	credentialsEnv = "GOOGLE_APPLICATION_CREDENTIALS"
 	loginCommand   = `Run "gcloud auth application-default login".`
+	// programTimeout is the default of the library for a credentials program.
+	programTimeout = 30 * time.Second
 )
 
 type TokenSource interface {
@@ -65,7 +68,7 @@ func GenerateTokenSource(authInfo instance.AuthInfo) (TokenSource, error) {
 		if authInfo.Audience == "" {
 			return nil, errors.New("auth-type gcpsa needs an auth-audience")
 		}
-		f := &serviceAccountFetcher{audience: authInfo.Audience, onGoogleCloud: onGoogleCloud}
+		f := &serviceAccountFetcher{audience: authInfo.Audience, onGoogleCloud: onGoogleCloud, timeout: refreshTimeout}
 		return newTokenCache(credentialsPath, f.fetch), nil
 	default:
 		return nil, fmt.Errorf("invalid auth type: %v", authInfo.Type)
@@ -89,9 +92,28 @@ func credentialsPath() string {
 type credentialsFile struct {
 	Type              credentials.CredType `json:"type"`
 	ImpersonationURL  string               `json:"service_account_impersonation_url"`
+	CredentialSource  credentialSource     `json:"credential_source"`
 	SourceCredentials struct {
-		Type credentials.CredType `json:"type"`
+		Type             credentials.CredType `json:"type"`
+		CredentialSource credentialSource     `json:"credential_source"`
 	} `json:"source_credentials"`
+}
+
+type credentialSource struct {
+	Executable *struct {
+		TimeoutMillis int `json:"timeout_millis"`
+	} `json:"executable"`
+}
+
+// timeout returns the time that a credentials program can take. It is zero if there is none.
+func (s credentialSource) timeout() time.Duration {
+	if s.Executable == nil {
+		return 0
+	}
+	if s.Executable.TimeoutMillis == 0 {
+		return programTimeout
+	}
+	return time.Duration(s.Executable.TimeoutMillis) * time.Millisecond
 }
 
 func parseCredentials(path string, b []byte) (*credentialsFile, error) {
@@ -116,6 +138,8 @@ func userLoginError(problem string) *tokenError {
 // fetchUserToken gets an ID token for the login of a person with gcloud. The library supports this only for
 // service accounts.
 func fetchUserToken(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	path := credentialsPath()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -165,6 +189,8 @@ func userTokenError(err error) *tokenError {
 type serviceAccountFetcher struct {
 	audience      string
 	onGoogleCloud func(ctx context.Context) bool
+	// timeout is for the requests. A credentials program gets its own time on top.
+	timeout time.Duration
 }
 
 func (f *serviceAccountFetcher) fetch(ctx context.Context) (string, error) {
@@ -174,6 +200,8 @@ func (f *serviceAccountFetcher) fetch(ctx context.Context) (string, error) {
 		if os.Getenv(credentialsEnv) != "" {
 			return "", &tokenError{code: codes.Unauthenticated, msg: fmt.Sprintf("failed to read the file in %s: %v", credentialsEnv, err)}
 		}
+		ctx, cancel := context.WithTimeout(ctx, f.timeout)
+		defer cancel()
 		return f.fetchFromMetadata(ctx)
 	}
 
@@ -196,6 +224,8 @@ func (f *serviceAccountFetcher) fetch(ctx context.Context) (string, error) {
 			"auth-type gcpsa can't use the credentials of type %q in %s. Use a service account key, an impersonated service account or a federation file.", file.Type, path)}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, f.timeout+file.CredentialSource.timeout()+file.SourceCredentials.CredentialSource.timeout())
+	defer cancel()
 	creds, err := idtoken.NewCredentialsFromJSON(file.Type, b, &idtoken.Options{Audience: f.audience})
 	if err != nil {
 		return "", serviceAccountError(file, err)

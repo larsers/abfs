@@ -29,6 +29,7 @@ import (
 )
 
 const (
+	// refreshTimeout is for the requests of a refresh.
 	refreshTimeout = 10 * time.Second
 	// retryPause is the wait after a failed refresh.
 	retryPause = 2 * time.Second
@@ -68,7 +69,7 @@ func statFile(path string) fileVersion {
 // tokenCache keeps the last ID token of a login. It refreshes the token in the background from half of
 // its lifetime on, and when the credentials file changed, and uses the old token until that ends.
 type tokenCache struct {
-	// fetch gets a new ID token. Its errors are of type *tokenError.
+	// fetch gets a new ID token and limits its own time. Its errors are of type *tokenError.
 	fetch func(ctx context.Context) (string, error)
 	// file returns the path of the credentials file.
 	file func() string
@@ -144,10 +145,7 @@ func (c *tokenCache) due(file fileVersion, now time.Time) bool {
 }
 
 func (c *tokenCache) refresh(r *refresh) {
-	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
-	defer cancel()
-
-	idToken, err := c.fetch(ctx)
+	idToken, err := c.fetch(context.Background())
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
