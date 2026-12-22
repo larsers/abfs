@@ -48,6 +48,7 @@ import (
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
+	"github.com/google/abfs/shared/remote/servers/auth"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 )
 
@@ -1246,6 +1247,33 @@ func TestRemoteOk_LoginEnded(t *testing.T) {
 	require.Equal(http.StatusServiceUnavailable, code)
 	require.Contains(got, "connection refused")
 	require.Equal(int32(syscall.ENOTCONN), c.HealthStatus())
+}
+
+func TestRemoteOk_SaysIfWaitingHelps(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	source, err := auth.GenerateTokenSource(instance.AuthInfo{Type: instance.AuthTypeGCPUser})
+	require.NoError(t, err)
+	_, noLogin := source.Token(t.Context())
+	require.Error(t, noLogin)
+	c := newRemoteCacheman(t, &instance.ConfigOptional{})
+	for _, tt := range []struct {
+		name  string
+		err   error
+		ended bool
+	}{
+		{name: "no login", err: noLogin, ended: true},
+		{name: "service account that is not ready", err: errors.New("no service account")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c.abfsClient = &mockLoginABFSClient{mockFailingABFSClient{err: tt.err}, tt.err}
+			w := httptest.NewRecorder()
+			c.httpHandler().ServeHTTP(w, httptest.NewRequest("GET", "/remote-ok", nil))
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			require.Equal(t, tt.ended, w.Header().Get(protocol.LoginEndedHeader) != "")
+		})
+	}
 }
 
 // slowLoginABFSClient waits for a token until the call ends.

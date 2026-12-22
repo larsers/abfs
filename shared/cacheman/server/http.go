@@ -33,6 +33,7 @@ import (
 	"github.com/google/abfs/shared/entities"
 	rbemodel "github.com/google/abfs/shared/rbe/model"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/servers/auth"
 	"github.com/google/abfs/shared/version"
 )
 
@@ -208,6 +209,9 @@ func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
 
 	if err := c.checkRemoteHealth(ctx); err != nil {
 		if c.HealthStatus() == int32(syscall.ENOKEY) {
+			if auth.IsFinal(err) {
+				w.Header().Set(protocol.LoginEndedHeader, "true")
+			}
 			c.ErrorJSON(w, r, err, http.StatusUnauthorized)
 			return
 		}

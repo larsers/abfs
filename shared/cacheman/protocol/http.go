@@ -20,6 +20,9 @@ import (
 	"github.com/google/abfs/shared/entities"
 )
 
+// LoginEndedHeader is set in an answer with the status Unauthorized if waiting does not help.
+const LoginEndedHeader = "Abfs-Login-Ended"
+
 type GetRefsReq struct {
 	Server  string
 	Project string

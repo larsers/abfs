@@ -16,12 +16,14 @@ package cacheman
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/spf13/pflag"
 
+	cachemanclient "github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/cmd"
 )
 
@@ -60,6 +62,9 @@ func (c *remoteOkCmd) remoteOk(ctx context.Context) error {
 		err := c.Cacheman.RemoteOK()
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, cachemanclient.ErrLoginEnded) {
+			return err
 		}
 		fmt.Fprintf(os.Stderr, "Remote check failed: %v, retrying...\n", err)
 

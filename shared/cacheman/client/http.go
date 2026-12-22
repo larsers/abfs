@@ -36,6 +36,9 @@ var errNoRoute = errors.New("cacheman does not have this route")
 // ErrLogin is returned if the login that cacheman uses for the server has ended, is missing or can't be used.
 var ErrLogin = errors.New("cacheman can't log in to the server")
 
+// ErrLoginEnded is the ErrLogin that only a new login can fix.
+var ErrLoginEnded = fmt.Errorf("%w", ErrLogin)
+
 // ErrWaitTimeout is returned by WaitFor if the objects are not uploaded in time. Their upload goes on.
 var ErrWaitTimeout = errors.New("408 Request Timeout")
 
@@ -155,6 +158,9 @@ func (c *HttpClient) getJSON(path string, result any) error {
 		body, _ := io.ReadAll(resp.Body)
 		var errString string
 		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
+			if resp.StatusCode == http.StatusUnauthorized && resp.Header.Get(protocol.LoginEndedHeader) != "" {
+				return fmt.Errorf("%w: %s", ErrLoginEnded, errString)
+			}
 			if resp.StatusCode == http.StatusUnauthorized {
 				return fmt.Errorf("%w: %s", ErrLogin, errString)
 			}

@@ -56,7 +56,9 @@ func (e *tokenError) GRPCStatus() *status.Status {
 	return status.New(e.code, e.msg)
 }
 
-func isFinal(err error) bool {
+// IsFinal reports whether an error of a TokenSource says that only a new login, or another credentials file,
+// can help.
+func IsFinal(err error) bool {
 	var tokenErr *tokenError
 	return errors.As(err, &tokenErr) && tokenErr.final
 }
@@ -171,7 +173,7 @@ func (c *tokenCache) Token(ctx context.Context) (*oauth2.Token, error) {
 func (r *refresh) result(old *oauth2.Token) (*oauth2.Token, error) {
 	select {
 	case <-r.done:
-		if r.err != nil && (old == nil || isFinal(r.err)) {
+		if r.err != nil && (old == nil || IsFinal(r.err)) {
 			return nil, r.err
 		}
 		if r.err == nil {
@@ -207,7 +209,7 @@ func (c *tokenCache) due(file fileVersion, now time.Time) bool {
 	if c.err == nil {
 		return !now.Before(c.refreshAt)
 	}
-	return !isFinal(c.err) && !now.Before(c.retryAt)
+	return !IsFinal(c.err) && !now.Before(c.retryAt)
 }
 
 func (c *tokenCache) start(file fileVersion) {
@@ -242,7 +244,7 @@ func (c *tokenCache) refresh(r *refresh) {
 	if err != nil {
 		c.retryAt = now.Add(retryPause)
 		r.err = err
-		if isFinal(err) {
+		if IsFinal(err) {
 			c.loginEnded(r.file, now)
 		}
 		return
