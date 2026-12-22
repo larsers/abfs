@@ -93,7 +93,7 @@ Recommended settings:
 * Keep the entries of `chunkMappingCache` for minutes. The garbage collector can remove chunks that Buildbarn still remembers after days.
 * `chunkCache` holds up to about 4 MB per entry in memory. Choose its `cacheSize`, the number of entries, to fit the worker.
 * Set `--remote_retries=20` in Bazel. By default, Bazel gives up after about 3 seconds, and a restart of the ABFS server fails the build. With 20 retries, the build survives about a minute without the server.
-* Buildbarn accepts messages of up to 4 MiB by default. If a build step has some tens of thousands of separate output files, its worker can't send the result to the scheduler and tries again without end. For such steps, set `maximumReceivedMessageSizeBytes: 64 * 1024 * 1024` in `workerGrpcServers` of the scheduler.
+* If a build step has some tens of thousands of separate output files, its result is above 4 MiB. For such steps, set `maximumMessageSizeBytes: 64 * 1024 * 1024` in the scheduler and the workers, and `maximumReceivedMessageSizeBytes: 64 * 1024 * 1024` in `workerGrpcServers` of the scheduler. Without them, the result is refused and the step runs again and again.
 * Leave `--experimental_remote_cache_chunking` off in Bazel. Bazel 9.3.3 uses older calls for it that the server doesn't have, and uploads of large files then fail.
 
 ## Access
