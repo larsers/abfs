@@ -44,10 +44,10 @@ Details in [prerequisites.md](docs/prerequisites.md); the install order in [inst
 
 ## Checks
 
-The offline checks need `helm` and `kubectl`; a schema source given as a commit also needs `git`:
+The offline checks need `helm`, `kubectl` and `jq`; a schema source given as a commit also needs `git`:
 
 ```sh
-make check        # lint, template, kustomize, ddl-check against the hash in the ddl file
+make check        # lint, template, upgrade, kustomize, examples, ddl-check against the hash in the ddl file
 make check DDL_REPO=<abfs repo> DDL_SOURCE=<commit>   # ddl-check also against the GCP server schema
 make ddl DDL_REPO=<abfs repo> DDL_SOURCE=<commit>     # regenerate the ddl list into out/ and compare it
 make images CASFS=<abfs-casfs repo> COMMIT=<commit>   # local build, no push; needs docker

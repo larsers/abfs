@@ -556,7 +556,7 @@ The release bundle holds this folder's `AGENTS.md`, `README.md`, `Makefile`, `ch
 From the bundle root, these run as in `deploy/gke`:
 
 - every `kubectl` and `helm` command of this runbook, and `scripts/load-images.sh`;
-- `make check` (lint, template, kustomize, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
+- `make check` (lint, template, upgrade, kustomize, examples, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
 
 These need a clone of the ABFS repository at the deployed commit:
 

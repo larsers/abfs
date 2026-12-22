@@ -38,7 +38,7 @@ The other pages use the literal names `example-project`, `europe-west4` and clus
 | `kubectl` with kustomize | KCC overlay, workloads | `kubectl version --client` |
 | `helm` 4 | the chart | `helm version --short` prints `v4.` |
 | `skopeo` | step 11 | `skopeo --version` |
-| `jq` | step 3, seed progress | `jq --version` |
+| `jq` | offline checks, steps 2 and 3, seed progress | `jq --version` |
 | `make` | offline checks | `make --version` |
 | `docker` | step 12, image builds from source | `docker version` |
 

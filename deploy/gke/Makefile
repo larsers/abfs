@@ -13,10 +13,10 @@
 # limitations under the License.
 
 # Checks and builds of the GKE deployment. Run from deploy/gke or the root of the
-# release bundle. lint, template, kustomize, examples and ddl-check need helm and kubectl,
-# and no network. ddl, and ddl-check with DDL_SOURCE, read the GCP server schema
-# from a source tree or a commit of DDL_REPO. images and bundle need the ABFS
-# repository and docker; bundle also needs the output of images.
+# release bundle. lint, template, upgrade, kustomize, examples and ddl-check need helm and
+# kubectl, upgrade also jq, and no network. ddl, and ddl-check with DDL_SOURCE, read the
+# GCP server schema from a source tree or a commit of DDL_REPO. images and bundle need the
+# ABFS repository and docker; bundle also needs the output of images.
 
 SHELL := /bin/bash
 .SHELLFLAGS := -euo pipefail -c
@@ -35,6 +35,10 @@ CI_FAILS := $(wildcard $(CI)/fail-*-overlay.yaml)
 EXAMPLE_VALUES := $(CHART)/values-example.yaml
 EXAMPLE_SET := --set image.allowTag=true --set gateway.vip=10.0.0.10
 
+# Earlier releases: <version>-values.yaml and <version>-fixed.json of each.
+UPGRADES := $(patsubst %-values.yaml,%,$(wildcard $(CI)/upgrade/*-values.yaml))
+FIXED_FIELDS := $(CI)/upgrade/fixed-fields.jq
+
 OVERLAYS := $(wildcard $(KCC)/overlays/*/kustomization.yaml)
 
 # The smoke test files of docs/install.md.
@@ -46,11 +50,11 @@ COMMIT ?= HEAD
 CASFS ?=
 IMAGES_TXT ?= $(OUT)/images/images.txt
 
-.PHONY: all check lint template kustomize examples ddl ddl-check images bundle clean
+.PHONY: all check lint template upgrade kustomize examples ddl ddl-check images bundle clean
 
 all: check
 
-check: lint template kustomize examples ddl-check
+check: lint template upgrade kustomize examples ddl-check
 
 lint:
 	@for v in $(CI_VALUES); do \
@@ -401,6 +405,28 @@ template:
 	if grep -qE -- 'metrics-provider|OTEL_' <<<"$$c"; then echo "FAIL: the collector exports telemetry with otel.enabled=false" >&2; exit 1; fi; \
 	if gc --set alerts.enabled=false | grep -qF 'alert: AbfsGc'; then echo "FAIL: alerts.enabled=false renders the GC rules" >&2; exit 1; fi; \
 	echo "OK: the collector runs --dry-run by default with the binary's retention, condemn adds only --min-replicas, delete passes --deadline from deadlineSeconds, both deadlines render as integers, every mode passes gcCollector.retention, otel.enabled=false drops telemetry, and no GC rules without alerts"
+
+# An install of an earlier release upgrades with its values file unchanged: the chart
+# renders with it in both pusher phases, keeps every object, and changes no field that is
+# fixed after creation.
+# fixed-fields.jq names the fields and says how to record a release. kubectl annotate
+# --local only turns the YAML into JSON; it contacts no cluster.
+upgrade:
+	@mkdir -p $(OUT)/template
+	@[[ -n "$(UPGRADES)" ]] || { echo "FAIL: no earlier release in $(CI)/upgrade" >&2; exit 1; }
+	@for u in $(UPGRADES); do for phase in seed steady; do \
+	  n=$$(basename $$u); \
+	  c=$$(jq length $$u-fixed.json); \
+	  [[ $$c -gt 0 ]] || { echo "FAIL: $$u-fixed.json holds no object" >&2; exit 1; }; \
+	  helm template abfs $(CHART) -n abfs -f $$u-values.yaml $(EXAMPLE_SET) --set pusher.phase=$$phase >$(OUT)/template/upgrade-$$n.yaml || \
+	    { echo "FAIL: the chart does not render with the values of $$n, phase $$phase" >&2; exit 1; }; \
+	  KUBECONFIG=/dev/null kubectl annotate --local -f $(OUT)/template/upgrade-$$n.yaml -o json x- | jq -S -s -f $(FIXED_FIELDS) >$(OUT)/template/upgrade-$$n.json; \
+	  d=$$(jq -r --slurpfile new $(OUT)/template/upgrade-$$n.json 'to_entries[] | .key as $$o | $$new[0][$$o] as $$now | \
+	    if $$now == null then "\($$o) is gone" else .value | to_entries[] | select(.value != $$now[.key]) | \
+	    "\($$o) \(.key) was \(.value | tojson), is \($$now[.key] | tojson)" end' $$u-fixed.json); \
+	  [[ -z $$d ]] || { echo "FAIL: an upgrade from $$n, phase $$phase, changes what Kubernetes or a running install does not allow:" >&2; echo "$$d" >&2; exit 1; }; \
+	  echo "OK: an upgrade from $$n, phase $$phase, keeps its $$c objects and their fixed fields"; \
+	done; done
 
 # The smoke test values render on the example values, replace its pool, and give the
 # clients the server and project of the manifest host; the host file builds, and its
