@@ -116,7 +116,7 @@ Garbage collection is off unless it is turned on, on the servers and on the clie
 1. Run `abfs server gcp init --gc` to add the garbage collector resources (see [Create the resources](#create-the-resources)).
 2. Restart every server with `--gc`. From then on, each new object gets its `abfsgc` row.
 3. Run `abfs server gcp gc backfill` for the objects added before (see [Fill the abfsgc table](#fill-the-abfsgc-table)). Start it after the last server was restarted with `--gc`.
-4. Turn on the client option `gc-keepalive`, for all clients at once in the central client configuration (`abfs edit config:clients/configs`, see the [System Admin doc](README.md)) with `gc-keepalive: true` under `config:`, or per client with `abfs config`. Set it in the configuration that cacheman starts from as well as in the one the mounts start from. Mounts started after the change rewrite their mount ref every 15 minutes and send the hashes of what they hold to the server every 18 hours. A configuration that still sets `gc-keepalive-ref-interval` loads, and the key is ignored.
+4. Turn on the client option `gc-keepalive`, for all clients at once in the central client configuration (`abfs edit config:clients/configs`, see the [System Admin doc](README.md)) with `gc-keepalive: true` under `config:`, or per client with `abfs config`. Set it in the configuration that cacheman starts from as well as in the one the mounts start from. Mounts started after the change rewrite their mount ref every 15 minutes and send the hashes of what they hold to the server every 18 hours.
 5. Run `abfs server gcp gc run --dry-run` on the job's schedule while seeding and builds run (see [Dry run](#dry-run)). Each report must show no `replicas.warnings`, no `consistency.missing_gc_rows`, and no `objects.outdated_rows`. Check the dangling edges and roots.
 6. When the dry runs are clean, run `abfs server gcp gc run --condemn` on the same schedule instead (see [Condemn mode](#condemn-mode)).
 7. Prepare delete mode: a Bigtable instance with one cluster, the [collector app profile](#collector-app-profile), the [collector permissions](#collector-permissions), and a bucket with versioning off, no retention policy, and no default event-based hold.
@@ -523,6 +523,8 @@ Each of these makes a missing object a recoverable case instead of a failure:
 * A cached map result whose object is missing is skipped as a miss: `maps.MapExisting` tries the next result and stores its input again when none is left, and ninjago treats a missing eval response as a cache miss.
 * The git-pusher forgets the LFS objects it pushed for a project after a push of that project fails, so the next push checks them against the server again. It also forgets a cached deep tree that the server reports missing, and computes it again.
 * Cacheman serves a `/remote-headers` request, used only by the client keep-alive.
+* Cacheman drops the upload of a map result or an eager push when an object it needs has been in no local store, and missing on the server, for 2 minutes. Before, it retried without end.
+* A GCP server uses version 1.58.0 of the Bigtable client.
 
 ## Metrics
 

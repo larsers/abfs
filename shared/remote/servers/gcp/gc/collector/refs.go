@@ -588,3 +588,11 @@ func readBlob(ctx context.Context, objs remote.RemoteProvider, h Hash) (_ []byte
 	defer entities.CloseErrCheck(raw, &retErr)
 	return objects.ReadBlob(raw)
 }
+
+type expiredRef struct {
+	class              RefClass
+	projectID          int64
+	host, project, ref string
+	updated            time.Time
+	target             string
+}

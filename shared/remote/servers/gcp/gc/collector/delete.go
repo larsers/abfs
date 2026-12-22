@@ -42,11 +42,9 @@ const (
 	// the markers.
 	DeadlineReserve = 10 * time.Minute
 	// deleteReadBatch is the most keys Bigtable recommends for one ReadRows.
-	deleteReadBatch      = 100
-	deleteReadsInFlight  = 4
-	maxLevelsReported    = 100
-	objectsDataFamily    = "data"
-	objectsContentColumn = "content"
+	deleteReadBatch     = 100
+	deleteReadsInFlight = 4
+	maxLevelsReported   = 100
 )
 
 // Delete runs one garbage collection cycle that deletes the objects whose

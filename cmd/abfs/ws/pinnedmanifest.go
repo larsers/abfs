@@ -39,7 +39,8 @@ type manifestHashesSetter interface {
 // setPinnedManifest gives the mount the hash of its pinned manifest, so the
 // mount details link it, when gc-keepalive is on and the mount uses a server.
 // A manifest file is stored first, because the mount details are pushed before
-// the file is written into the mount. A failed pin does not fail the mount.
+// the file is written into the mount. Only a manifest file that cannot be read or
+// stored fails the mount.
 func (c *mountRepoCmd) setPinnedManifest(ctx context.Context, m manifestHashesSetter) error {
 	if c.Store == nil || c.ConfigProvider == nil || c.Config == nil || !c.Config.GCKeepAlive || c.Config.LocalOnly {
 		return nil

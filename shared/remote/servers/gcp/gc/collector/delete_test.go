@@ -147,13 +147,6 @@ func (f *stepFixture) deleter(lease *Lease, change func(o *DeleteOpts)) *deleter
 	return &deleter{opts: &o, bt: f.client, bucket: f.bucket, budget: writeBudget{deadline: o.WriteDeadline, lease: lease}, rep: &DeleteReport{}}
 }
 
-// farLease is a lease that does not expire during a test.
-func farLease() *Lease {
-	l := &Lease{Epoch: 3}
-	l.expiry.Store(time.Now().Add(time.Hour).UnixNano())
-	return l
-}
-
 func (f *stepFixture) rowExists(table string, key string) bool {
 	f.t.Helper()
 	row, err := f.client.Open(table).ReadRow(context.Background(), key)
@@ -676,24 +669,4 @@ func TestDeleteStep_StopsAfterAPermanentError(t *testing.T) {
 	require.Equal(int64(1), rep.Unknown)
 	require.Equal(int64(1), rep.UnknownPresent)
 	require.Equal(int64(8), rep.NotSent)
-}
-
-// A map row whose result has no gc row still names its request: the scan
-// keeps its key, and the delete step removes it before the request.
-func TestMapScan_KeepsRawKeys(t *testing.T) {
-	require := require.New(t)
-	f := newStepFixture(t, 4)
-	h := testHashes(2)
-	req, noNode := h[0], h[1]
-	f.object(req, "blob", nil)
-	f.mapRow(req, noNode, f.now.Add(-1000*time.Hour))
-	res := f.mark(nil)
-	require.Equal(int64(1), res.plan.report.MapRows)
-
-	d := f.deleter(farLease(), nil)
-	_, err := d.deleteStep(context.Background(), farLease(), res)
-	require.NoError(err)
-	require.Equal(int64(1), d.rep.Step.MapRowsDeleted)
-	require.Equal(int64(1), d.rep.Step.Deleted)
-	require.False(f.rowExists(gc.MapsTableName, req.String()+"#"+noNode.String()))
 }

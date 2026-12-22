@@ -19,7 +19,7 @@ import (
 )
 
 // DefaultTTLHours is how long a map result stays in the local copy. The GC of the
-// GCP server allows for it (clientMapReuse in shared/remote/servers/gcp/gc).
+// GCP server allows for it (clientMapReuse in its collector).
 const DefaultTTLHours = 8
 
 type MapsStore interface {

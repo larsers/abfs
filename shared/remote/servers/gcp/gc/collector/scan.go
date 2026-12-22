@@ -522,3 +522,11 @@ func (g *graph) key(id uint32) Hash {
 	s := &g.shards[i]
 	return s.keys[id-s.lo]
 }
+
+// sizedNode.marker is 0 for none, else a marker number from 1. It fills the
+// padding, so a node stays 16 bytes.
+type sizedNode struct {
+	id     uint32
+	marker uint32
+	size   int64
+}

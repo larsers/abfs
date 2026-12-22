@@ -43,8 +43,10 @@ const (
 	DefaultChunkRate = 500
 	// chunkRecordWorkers bounds the records; DeleteWorkers bounds the calls.
 	chunkRecordWorkers = 16
-	chunksDoneMetadata = "chunks-done"
 	gcRowsDoneMetadata = "gc-rows-done"
+	// undoMetadata raises the metageneration of a bucket chunk, so that a
+	// chunk step that read the object before cannot delete it.
+	undoMetadata = "abfs-undo"
 	// gcRowPassDelay is how long after its record the step repeats the gc
 	// row deletes that a stopped delete step left.
 	gcRowPassDelay  = 15 * time.Minute

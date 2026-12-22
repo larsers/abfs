@@ -36,8 +36,6 @@ func TestConfigFromFlags_GCKeepAlive(t *testing.T) {
 	require.True(*overrides.GCKeepAlive)
 	require.NotNil(overrides.GCKeepAliveTouchInterval)
 	require.Zero(*overrides.GCKeepAliveTouchInterval)
-	// The ref interval is fixed.
-	require.Nil(fl.Lookup("gc-keepalive-ref-interval"))
 	// The touch interval is for tests and trials and not in the help.
 	require.True(fl.Lookup("gc-keepalive-touch-interval").Hidden)
 }

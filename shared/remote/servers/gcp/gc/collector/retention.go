@@ -54,14 +54,6 @@ func refRecordName(state string, cycle int64) string {
 	return refRecordPrefixOf(state) + strconv.FormatInt(cycle, 10)
 }
 
-type expiredRef struct {
-	class              RefClass
-	projectID          int64
-	host, project, ref string
-	updated            time.Time
-	target             string
-}
-
 type refRecord struct {
 	Cycle    int64            `json:"cycle"`
 	Snapshot time.Time        `json:"snapshot"`

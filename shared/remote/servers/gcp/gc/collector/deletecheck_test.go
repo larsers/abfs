@@ -64,13 +64,6 @@ func newDeleteCase() *deleteCase {
 	}
 }
 
-func liveServer(id string, now time.Time) gc.Server {
-	return gc.Server{
-		ID: id, Version: gc.ExtractorVersion, GC: true, TouchInterval: 36 * time.Hour, CacheTTL: 6 * time.Hour,
-		HeartbeatInterval: 5 * time.Minute, LinkValidation: true, LastSeen: now.Add(-time.Minute),
-	}
-}
-
 // stoppedServer is a server that stopped cleanly at stopped.
 func stoppedServer(id string, stopped time.Time) gc.Server {
 	s := liveServer(id, stopped)
@@ -261,116 +254,6 @@ func TestDeleteBlockers(t *testing.T) {
 	}
 }
 
-// The replica range of an autoscaled fleet counts the hosts of both tables,
-// and its maximum is optional.
-func TestReplicaCounts(t *testing.T) {
-	now := time.Now()
-	live := func(n int, prefix string) []gc.Server {
-		var rows []gc.Server
-		for i := range n {
-			rows = append(rows, gc.Server{ID: prefix + string(rune('a'+i)) + "-x", GC: true, Version: gc.ExtractorVersion, TouchInterval: 36 * time.Hour, CacheTTL: 6 * time.Hour, LastSeen: now})
-		}
-		return rows
-	}
-	tests := []struct {
-		name               string
-		hosts              int
-		expected, min, max int
-		want               string
-	}{
-		{"exact", 3, 3, 0, 0, ""},
-		{"exact, one more", 4, 3, 0, 0, "4 server hosts write a GC heartbeat, but 3 are expected"},
-		{"below the minimum", 1, 0, 2, 0, "1 server hosts write a GC heartbeat, but at least 2 are expected"},
-		{"at the minimum", 2, 0, 2, 0, ""},
-		{"13 hosts and no maximum", 13, 0, 2, 0, ""},
-		{"above the maximum", 12, 0, 2, 11, "12 server hosts write a GC heartbeat, but at most 11 are expected"},
-		{"at the maximum", 11, 0, 2, 11, ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			o := DefaultCondemnOpts()
-			o.ExpectedReplicas, o.MinReplicas, o.MaxReplicas = tt.expected, tt.min, tt.max
-			rep := checkReplicas(live(tt.hosts, "srv-"), now, &o.DryRunOpts)
-			got := replicaCountProblems(&rep, &o)
-			if tt.want == "" {
-				require.Empty(t, got)
-				return
-			}
-			require.Equal(t, []string{tt.want}, got)
-		})
-	}
-}
-
-// The live hosts are those whose rows may still serve: a row that did not
-// record a stop counts within two heartbeat intervals, the write timeout and
-// the clock skew margin of its last heartbeat, so a crashed pod replaced
-// under a new name stops counting after about 11 minutes. Its settings are
-// then no longer checked here; the window checks of a delete still read it.
-func TestLiveBlockers_ServeLimit(t *testing.T) {
-	require := require.New(t)
-	now := time.Now()
-	o := DefaultCondemnOpts()
-	o.ExpectedReplicas = 3
-	e := &serverEvidence{readTime: now}
-	for _, id := range []string{"srv-0-aa", "srv-1-bb", "srv-2-cc"} {
-		e.servers = append(e.servers, liveServer(id, now))
-	}
-	require.Empty(liveBlockers(e, &o))
-
-	crashed := liveServer("srv-3-old", now)
-	crashed.CacheTTL = 0
-	limit := 2*crashed.HeartbeatInterval + gc.HeartbeatTimeout + clockSkewMargin
-	require.Equal(11*time.Minute+30*time.Second, limit)
-	crashed.LastSeen = now.Add(-limit)
-	e.servers = append(e.servers, crashed)
-	got := liveBlockers(e, &o)
-	require.Len(got, 2)
-	require.Contains(got[0], "replica srv-3-old: keeps cache entries without a TTL")
-	require.Equal("4 server hosts write a GC heartbeat, but 3 are expected", got[1])
-
-	e.servers[3].LastSeen = now.Add(-limit - time.Second)
-	require.Empty(liveBlockers(e, &o))
-
-	// Two live rows of one host count once, and refuse nothing.
-	e.servers[3] = liveServer("srv-1-cafe", now)
-	rep := checkReplicas(func() []gc.Server { r, _ := serverReplicas(e.servers); return r }(), now, &o.DryRunOpts)
-	require.Equal(int64(3), rep.Hosts)
-	require.Equal(int64(2), rep.RowsPerHost["srv-1"])
-	require.Empty(liveBlockers(e, &o))
-}
-
-// The types to delete must be known, there is at least one delete in
-// flight per key range, so that the calls in flight do not exceed the
-// workers, and the chunks of a deleted object outlive the signed URLs of its
-// chunks that a server handed out before the delete.
-func TestDeleteOpts_Validate(t *testing.T) {
-	tests := []struct {
-		change  func(o *DeleteOpts)
-		wantErr string
-	}{
-		{func(o *DeleteOpts) {}, ""},
-		{func(o *DeleteOpts) { o.Types = []string{"commit", "blob"} }, ""},
-		{func(o *DeleteOpts) { o.Types = []string{"commits"} }, `invalid object type "commits"`},
-		{func(o *DeleteOpts) { o.DeleteWorkers = 0 }, "invalid number of delete workers 0"},
-		{func(o *DeleteOpts) { o.DeleteWorkers = DefaultScanShards - 1 }, "fewer than the 16 key ranges"},
-		{func(o *DeleteOpts) { o.DeleteWorkers = DefaultScanShards }, ""},
-		{func(o *DeleteOpts) { o.DeleteRate = -1 }, "invalid delete rate"},
-		{func(o *DeleteOpts) { o.StartDelay = -time.Second }, "invalid delete start delay"},
-		{func(o *DeleteOpts) { o.MinReplicas = 0 }, "invalid expected replicas 0"},
-	}
-	for _, tt := range tests {
-		o := DefaultDeleteOpts()
-		o.MinReplicas = 2
-		tt.change(&o)
-		err := o.Validate()
-		if tt.wantErr == "" {
-			require.NoError(t, err)
-			continue
-		}
-		require.ErrorContains(t, err, tt.wantErr)
-	}
-}
-
 // The second server read refuses when the evidence of the first read broke
 // since, and when the live mounts touch too seldom for the servers that run
 // now. It does not wait for heartbeats, and losses refuse nothing.
@@ -439,81 +322,6 @@ func TestCheckServersAgain(t *testing.T) {
 	})))
 	c.o.Types = []string{"commit"}
 	require.Empty(t, check(evidence(settings(36*time.Hour, time.Hour))))
-}
-
-// A map row loss since the window start, less the time clients reuse map
-// results and the time a keep-alive pass may take, is reported and changes
-// no limit and no check.
-func TestServerEvidence_MapRowLoss(t *testing.T) {
-	require := require.New(t)
-	c := newDeleteCase()
-	e, snapshot, grace := c.ev.servers, c.ev.snapshot, c.o.Grace
-	limit := grace - 36*time.Hour - 6*time.Hour - clockSkewMargin
-	require.Equal(limit, e.keepAliveTouchLimit(snapshot, grace))
-	_, lost := e.mapRowLoss(snapshot, grace)
-	require.False(lost)
-
-	e.servers[1].MapRowLossTime = snapshot.Add(-time.Hour)
-	e.servers[2].MapRowLossTime = snapshot.Add(-2 * time.Hour)
-	require.Equal(limit, e.keepAliveTouchLimit(snapshot, grace))
-	at, lost := e.mapRowLoss(snapshot, grace)
-	require.True(lost)
-	require.Equal(snapshot.Add(-time.Hour), at)
-	require.Empty(windowBlockers(e, snapshot, &c.o.DryRunOpts))
-
-	// A loss of a process that stopped before map row losses are reported is
-	// not reported, and a crashed row is not a loss.
-	before := windowStart(snapshot, grace).Add(-clientMapReuse - keepAlivePassAllowance - time.Minute)
-	e.servers[1] = stoppedServer("srv-1-bb", before)
-	e.servers[1].MapRowLossTime = before
-	e.servers[2] = liveServer("srv-2-cc", snapshot)
-	e.servers[2].LastSeen = windowStart(snapshot, grace).Add(-time.Hour)
-	_, lost = e.mapRowLoss(snapshot, grace)
-	require.False(lost)
-}
-
-// The cache TTL a list records is the largest of every row whose process may
-// have run in the window: rows that stopped in it and crashed rows whose last
-// heartbeat is within the age of a live row before it count, older ones do
-// not. A window without a row, or with a row that does not bound its
-// answers, completes no list.
-func TestServerEvidence_ListCacheTTL(t *testing.T) {
-	require := require.New(t)
-	snapshot := time.Now()
-	grace := DefaultGrace
-	start := windowStart(snapshot, grace)
-	server := func(id string, ttl time.Duration, lastSeen, stopped time.Time) gc.Server {
-		s := liveServer(id, snapshot)
-		s.CacheTTL, s.LastSeen, s.StoppedAt = ttl, lastSeen, stopped
-		return s
-	}
-	e := &serverEvidence{servers: []gc.Server{
-		server("live-0-aa", 2*time.Hour, snapshot.Add(-time.Minute), time.Time{}),
-		server("stopped-0-aa", 7*time.Hour, start.Add(-time.Hour), start.Add(time.Minute)),
-		server("crashed-0-aa", 9*time.Hour, start.Add(-liveReplicaAge+time.Minute), time.Time{}),
-		server("stopped-1-bb", 20*time.Hour, start.Add(-2*time.Hour), start.Add(-time.Minute)),
-		server("crashed-1-bb", 30*time.Hour, start.Add(-liveReplicaAge-time.Minute), time.Time{}),
-	}}
-	ttl, reasons := e.listCacheTTL(snapshot, grace)
-	require.Empty(reasons)
-	require.Equal(9*time.Hour, ttl)
-
-	e.servers = e.servers[3:]
-	_, reasons = e.listCacheTTL(snapshot, grace)
-	require.Equal([]string{"no server that may have run within the grace wrote a GC heartbeat, so the largest cache TTL is not known"}, reasons)
-
-	noTTL := server("nottl-0-aa", 0, snapshot.Add(-time.Minute), time.Time{})
-	noHooks := server("nohooks-0-aa", time.Hour, snapshot.Add(-time.Minute), time.Time{})
-	noHooks.GC = false
-	older := server("older-0-aa", time.Hour, snapshot.Add(-time.Minute), time.Time{})
-	older.Version = gc.ExtractorVersion - 1
-	e.servers = []gc.Server{older, noTTL, noHooks}
-	_, reasons = e.listCacheTTL(snapshot, grace)
-	require.Equal([]string{
-		"server nohooks-0-aa runs without the garbage collector hooks",
-		"server nottl-0-aa keeps cache entries without a TTL",
-		fmt.Sprintf("server older-0-aa follows the GC rules of version %d, older than version %d of this collector", gc.ExtractorVersion-1, gc.ExtractorVersion),
-	}, reasons)
 }
 
 // The objects written during the consistency scan are read again: one that
@@ -617,54 +425,6 @@ func TestTooNewCheck_ReadFailsAfterWriterFound(t *testing.T) {
 	c.ev.tooNew, c.ev.tooNewErr = rep, err
 	reasons, _ := deleteBlockers(c.r, c.ev, c.o)
 	require.Equal([]string{"1 objects without a gc row were written during the consistency scan, for example " + without + ": a server without --gc is running"}, reasons)
-}
-
-type fakeInstance struct {
-	clusters []string
-	probeErr error
-	probes   int
-}
-
-func (f *fakeInstance) Clusters(context.Context) ([]string, error) { return f.clusters, nil }
-
-func (f *fakeInstance) ProbeConditionalWrite(context.Context) error {
-	f.probes++
-	return f.probeErr
-}
-
-// The checks of the instance are read for every delete.
-func TestReadInstanceEvidence(t *testing.T) {
-	require := require.New(t)
-	ctx := context.Background()
-	f := &fakeInstance{clusters: []string{"c1"}, probeErr: status.Error(codes.FailedPrecondition, "no transactions")}
-	e := readInstanceEvidence(ctx, f, writeBudget{})
-	require.Equal([]string{"c1"}, e.clusters)
-	require.Equal(codes.FailedPrecondition, status.Code(e.probeErr))
-	require.Len(instanceBlockers(&e), 1)
-
-	// The probe is a write of the collector: it is retried on transient
-	// errors and not sent once the lease could expire.
-	f.probes, f.probeErr = 0, status.Error(codes.Unavailable, "busy")
-	e = readInstanceEvidence(ctx, f, writeBudget{deadline: time.Second})
-	require.Equal(gc.WriteAttempts, f.probes)
-	f.probes, f.probeErr = 0, nil
-	expiring := &Lease{}
-	expiring.expiry.Store(time.Now().Add(time.Minute).UnixNano())
-	e = readInstanceEvidence(ctx, f, writeBudget{deadline: DefaultWriteDeadline, lease: expiring})
-	require.Zero(f.probes)
-	require.ErrorIs(e.probeErr, errLeaseExpiring)
-}
-
-// The probe of the collector's own app profile is a conditional write that
-// changes nothing.
-func TestInstanceChecks_ProbeConditionalWrite(t *testing.T) {
-	require := require.New(t)
-	ctx := context.Background()
-	client := newHooksTestBigtable(t)
-	require.NoError(NewInstanceChecks("p", "i", client).ProbeConditionalWrite(ctx))
-	row, err := client.Open(gc.ObjectsTable).ReadRow(ctx, "abfs-setup-check")
-	require.NoError(err)
-	require.Empty(row)
 }
 
 // The consistency scan of a delete cycle checks every object written during

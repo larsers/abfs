@@ -51,6 +51,10 @@ const (
 	undoWindow = 7 * 24 * time.Hour
 	// recordRetention keeps the records an undo needs.
 	recordRetention = undoWindow
+
+	chunksDoneMetadata   = "chunks-done"
+	objectsDataFamily    = "data"
+	objectsContentColumn = "content"
 )
 
 // maxRecordBytes is the most bytes of entries in one delete record. Tests change it.
