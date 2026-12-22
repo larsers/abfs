@@ -117,6 +117,11 @@ func (c *initCmd) init(ctx context.Context) error {
 		}
 	}
 	fmt.Printf("Initialization for instance '%s' complete.\n", inst.Name)
+	if config.AuthType == instance.AuthTypeOIDC {
+		if _, err := os.Stat(config.LoginFile); errors.Is(err, fs.ErrNotExist) {
+			fmt.Printf("Run %q to log in.\n", inst.CommandLine("login"))
+		}
+	}
 	return nil
 }
 

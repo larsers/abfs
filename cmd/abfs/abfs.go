@@ -56,6 +56,7 @@ import (
 	"github.com/google/abfs/cmd/abfs/license"
 	listbuilds "github.com/google/abfs/cmd/abfs/list-builds"
 	"github.com/google/abfs/cmd/abfs/locate"
+	"github.com/google/abfs/cmd/abfs/login"
 	"github.com/google/abfs/cmd/abfs/ls"
 	"github.com/google/abfs/cmd/abfs/mount"
 	mountclient "github.com/google/abfs/cmd/abfs/mount-client"
@@ -110,6 +111,8 @@ func populateRootABFSCommands() *root.RootCmd {
 
 	r.Commands = []cmd.ABFSCmd{
 		initcmd.NewCmd(r),
+		login.NewCmd(r),
+		login.NewLogoutCmd(r),
 		build.NewCmd(r),
 		mount.NewCmd(r),
 		mountclient.NewCmd(r),

@@ -79,6 +79,14 @@ func NewInstance(name, dir, baseDir, binaryName string, flagsConfig *ConfigOptio
 	return i
 }
 
+// CommandLine returns how a user runs an abfs command for this instance, for messages.
+func (i *Instance) CommandLine(command string) string {
+	if i.Name == DefaultInstanceName {
+		return "abfs " + command
+	}
+	return fmt.Sprintf("abfs --instance %s %s", i.Name, command)
+}
+
 func (i *Instance) WriteConfig() error {
 	return WriteConfig(i.ConfigFile, i.LocalConfig, false)
 }
