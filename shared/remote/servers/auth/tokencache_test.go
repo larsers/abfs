@@ -183,14 +183,13 @@ func TestTokenCache_EndedLoginWaitsForNewFile(t *testing.T) {
 	require.Equal(first, got)
 
 	require.NoError(os.WriteFile(c.path, []byte("22"), 0600))
-	got, err = c.get()
+	second := idToken(fmt.Sprintf(`{"exp":%d,"sub":"kim"}`, c.clock.Add(time.Hour).Unix()))
+	c.results <- fetchResult{token: second}
+	token, err := c.Token(t.Context())
 	require.NoError(err)
-	require.Equal(first, got)
-	second := idToken(fmt.Sprintf(`{"exp":%d,"email":"kim@example.com"}`, c.clock.Add(time.Hour).Unix()))
-	c.finish(fetchResult{token: second})
-	got, err = c.get()
-	require.NoError(err)
-	require.Equal(second, got)
+	require.Equal(second, token.AccessToken)
+	require.Equal("kim", Subject(token))
+	require.Equal(3, c.fetches)
 }
 
 // newCacheTestWithToken returns a cache that has a token for an hour from the file at c.path.
@@ -203,6 +202,87 @@ func newCacheTestWithToken(t *testing.T) (*cacheTest, string) {
 	require.NoError(t, err)
 	require.Equal(t, token, got)
 	return c, token
+}
+
+func TestTokenCache_NewFileFails(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  *tokenError
+	}{
+		{name: "outage", err: &tokenError{code: codes.Unavailable, msg: "no network"}},
+		{name: "half written", err: &tokenError{code: codes.Unauthenticated, msg: "not valid"}},
+		{name: "ended", err: &tokenError{code: codes.Unauthenticated, msg: "ended", final: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			c, first := newCacheTestWithToken(t)
+			require.NoError(os.WriteFile(c.path, []byte("22"), 0600))
+			c.results <- fetchResult{err: tt.err}
+			for range 2 {
+				got, err := c.get()
+				if tt.err.final {
+					require.ErrorIs(err, tt.err)
+					continue
+				}
+				require.NoError(err)
+				require.Equal(first, got)
+			}
+			require.Equal(2, c.fetches)
+			if tt.err.final {
+				return
+			}
+
+			// Only the first try is worth a wait.
+			c.clock = c.clock.Add(retryPause)
+			got, err := c.get()
+			require.NoError(err)
+			require.Equal(first, got)
+			second := idTokenFor(c.clock, time.Hour)
+			c.finish(fetchResult{token: second})
+			got, err = c.get()
+			require.NoError(err)
+			require.Equal(second, got)
+		})
+	}
+}
+
+func TestTokenCache_NewFileDuringRefresh(t *testing.T) {
+	require := require.New(t)
+	c, _ := newCacheTestWithToken(t)
+	c.clock = c.clock.Add(30 * time.Minute)
+	_, err := c.get()
+	require.NoError(err)
+
+	require.NoError(os.WriteFile(c.path, []byte("22"), 0600))
+	oldLogin, newLogin := idTokenFor(c.clock, time.Hour), idTokenFor(c.clock, 2*time.Hour)
+	go func() {
+		c.results <- fetchResult{token: oldLogin}
+		c.results <- fetchResult{token: newLogin}
+	}()
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(newLogin, got)
+	require.Equal(3, c.fetches)
+}
+
+func TestTokenCache_NewFileSlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		c, first := newCacheTestWithToken(t)
+		require.NoError(os.WriteFile(c.path, []byte("22"), 0600))
+		start := time.Now()
+		for range 2 {
+			got, err := c.get()
+			require.NoError(err)
+			require.Equal(first, got)
+			require.Equal(refreshTimeout, time.Since(start))
+		}
+		second := idTokenFor(c.clock, 2*time.Hour)
+		c.finish(fetchResult{token: second})
+		got, err := c.get()
+		require.NoError(err)
+		require.Equal(second, got)
+	})
 }
 
 func TestTokenCache_ClockSetBack(t *testing.T) {
@@ -300,17 +380,19 @@ func TestTokenCache_OneRefreshForAllCallers(t *testing.T) {
 	require.Equal(t, 1, c.fetches)
 }
 
-func TestTokenLifetime(t *testing.T) {
+func TestReadIDToken(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	for _, tt := range []struct {
 		name  string
 		token string
 		want  time.Duration
+		sub   string
 		err   bool
 	}{
 		{name: "new", token: idTokenFor(now, time.Hour), want: time.Hour},
 		{name: "from a cache", token: idTokenFor(now.Add(-50*time.Minute), time.Hour), want: 10 * time.Minute},
 		{name: "no issue time", token: idToken(fmt.Sprintf(`{"exp":%d}`, now.Unix()+60)), want: time.Minute},
+		{name: "subject", token: idToken(fmt.Sprintf(`{"exp":%d,"sub":"kim"}`, now.Unix()+60)), want: time.Minute, sub: "kim"},
 		{name: "slow local clock", token: idTokenFor(now.Add(3*time.Hour), time.Hour), want: time.Hour},
 		{name: "fast local clock", token: idTokenFor(now.Add(-3*time.Hour), time.Hour), want: retryPause},
 		{name: "no expiry", token: idToken(`{}`), err: true},
@@ -318,8 +400,9 @@ func TestTokenLifetime(t *testing.T) {
 		{name: "bad payload", token: "secret.secret.secret", err: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tokenLifetime(tt.token, now)
+			got, subject, err := readIDToken(tt.token, now)
 			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.sub, subject)
 			if tt.err {
 				var tokenErr *tokenError
 				require.ErrorAs(t, err, &tokenErr)

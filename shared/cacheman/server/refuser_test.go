@@ -111,6 +111,37 @@ func TestRefUser_Cache(t *testing.T) {
 	requireRefUser(t, c, "", "kim=example.com")
 }
 
+type mockLoginSubjectClient struct {
+	mockWhoAmIClient
+	subject string
+}
+
+func (m *mockLoginSubjectClient) LoginSubject(context.Context) string {
+	return m.subject
+}
+
+func TestRefUser_OtherLogin(t *testing.T) {
+	for _, query := range []string{"", "?offline-ok=true"} {
+		client := &mockLoginSubjectClient{mockWhoAmIClient{reply: "{}"}, "guest"}
+		c := newRefUserCacheman(client)
+		requireRefUser(t, c, query, "")
+
+		client.reply, client.subject = kimReply, "kim"
+		requireRefUser(t, c, query, "kim=example.com")
+		requireRefUser(t, c, query, "kim=example.com")
+		require.Equal(t, 2, client.calls)
+
+		// Without a token, nothing says that the user is another one.
+		client.subject = ""
+		requireRefUser(t, c, query, "kim=example.com")
+		require.Equal(t, 2, client.calls)
+
+		// The name of another user is no answer, also if the server is away.
+		client.subject, client.err = "robin", errors.New("server is down")
+		requireRefUser(t, c, "?offline-ok=true", "")
+	}
+}
+
 func TestRefUser_Error(t *testing.T) {
 	client := &mockWhoAmIClient{err: errors.New("server is down")}
 	c := newRefUserCacheman(client)

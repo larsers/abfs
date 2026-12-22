@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -30,10 +31,12 @@ import (
 )
 
 const (
-	// refreshTimeout is for the requests of a refresh.
+	// refreshTimeout is for the requests of a refresh, and for callers that can go on with the old token.
 	refreshTimeout = 10 * time.Second
 	// retryPause is the wait after a failed refresh.
 	retryPause = 2 * time.Second
+
+	subjectClaim = "sub"
 )
 
 // tokenError says why there is no token. gRPC gives its code to the caller of an RPC.
@@ -52,6 +55,11 @@ func (e *tokenError) GRPCStatus() *status.Status {
 	return status.New(e.code, e.msg)
 }
 
+func isFinal(err error) bool {
+	var tokenErr *tokenError
+	return errors.As(err, &tokenErr) && tokenErr.final
+}
+
 // fileVersion tells one version of a credentials file from the next. It is zero if there is no file.
 type fileVersion struct {
 	path    string
@@ -68,7 +76,8 @@ func statFile(path string) fileVersion {
 }
 
 // tokenCache keeps the last ID token of a login. It refreshes the token in the background from half of
-// its lifetime on, and when the credentials file changed, and uses the old token until that ends.
+// its lifetime on, and uses the old token until that ends. When the credentials file changed, callers wait
+// for the new token, because it can be for another user.
 type tokenCache struct {
 	// fetch gets a new ID token and limits its own time. Its errors are of type *tokenError.
 	fetch func(ctx context.Context) (string, error)
@@ -76,8 +85,10 @@ type tokenCache struct {
 	file func() string
 	now  func() time.Time
 
-	mu        sync.Mutex
-	token     *oauth2.Token
+	mu    sync.Mutex
+	token *oauth2.Token
+	// tokenFile is the version of the credentials file that gave the token.
+	tokenFile fileVersion
 	refreshAt time.Time
 	// err is the error of the last refresh.
 	err     error
@@ -91,6 +102,12 @@ type tokenCache struct {
 }
 
 type refresh struct {
+	file fileVersion
+	// newFile is set if the credentials file changed since the refresh before this one.
+	newFile bool
+	// patience ends with the refresh, or earlier if the refresh is slow.
+	patience context.Context
+	cancel   context.CancelFunc
 	// done is closed when token and err are set.
 	done  chan struct{}
 	token *oauth2.Token
@@ -108,31 +125,60 @@ func newTokenCache(file func() string, fetch func(ctx context.Context) (string, 
 
 // Token implements TokenSource.
 func (c *tokenCache) Token(ctx context.Context) (*oauth2.Token, error) {
-	file := statFile(c.file())
+	for second := false; ; second = true {
+		file := statFile(c.file())
 
-	c.mu.Lock()
-	now := c.now()
-	c.checkClock(now)
-	if c.running == nil && c.due(file, now) {
-		c.fetched = file
-		c.running = &refresh{done: make(chan struct{})}
-		go c.refresh(c.running)
-	}
-	token, err, running := c.token, c.err, c.running
-	c.mu.Unlock()
+		c.mu.Lock()
+		now := c.now()
+		c.checkClock(now)
+		if c.running == nil && c.due(file, now) {
+			c.start(file)
+		}
+		token, err, running := c.token, c.err, c.running
+		c.mu.Unlock()
 
-	if token != nil && now.Before(token.Expiry) {
-		return token, nil
+		if token != nil && !now.Before(token.Expiry) {
+			token = nil
+		}
+		if running == nil {
+			if token != nil {
+				return token, nil
+			}
+			return nil, err
+		}
+		if token != nil && !running.newFile && running.file == file {
+			return token, nil
+		}
+
+		var finished <-chan struct{} = running.done
+		if token != nil {
+			finished = running.patience.Done()
+		}
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			return nil, c.waitError(ctx)
+		}
+		// A refresh that was running before this call can have read an older file. The second one has not.
+		if running.file == file || second {
+			return running.result(token)
+		}
 	}
-	if running == nil {
-		return nil, err
-	}
+}
+
+// result returns the new token, or old if there is none and a new try can help.
+func (r *refresh) result(old *oauth2.Token) (*oauth2.Token, error) {
 	select {
-	case <-running.done:
-		return running.token, running.err
-	case <-ctx.Done():
-		return nil, c.waitError(ctx)
+	case <-r.done:
+		if r.err != nil && (old == nil || isFinal(r.err)) {
+			return nil, r.err
+		}
+		if r.err == nil {
+			return r.token, nil
+		}
+	default:
 	}
+	return old, nil
 }
 
 // waitError returns the error for a caller whose ctx ended before there was a token.
@@ -160,13 +206,23 @@ func (c *tokenCache) due(file fileVersion, now time.Time) bool {
 	if c.err == nil {
 		return !now.Before(c.refreshAt)
 	}
-	if tokenErr, ok := c.err.(*tokenError); ok && tokenErr.final {
-		return false
+	return !isFinal(c.err) && !now.Before(c.retryAt)
+}
+
+func (c *tokenCache) start(file fileVersion) {
+	r := &refresh{file: file, newFile: file != c.fetched, done: make(chan struct{})}
+	r.patience, r.cancel = context.WithTimeout(context.Background(), refreshTimeout)
+	if r.newFile {
+		// It is about the old file.
+		c.err = nil
 	}
-	return !now.Before(c.retryAt)
+	c.fetched = file
+	c.running = r
+	go c.refresh(r)
 }
 
 func (c *tokenCache) refresh(r *refresh) {
+	defer r.cancel()
 	idToken, err := c.fetch(context.Background())
 
 	c.mu.Lock()
@@ -177,47 +233,68 @@ func (c *tokenCache) refresh(r *refresh) {
 	c.checkClock(now)
 	c.refreshed = now
 	var lifetime time.Duration
+	var subject string
 	if err == nil {
-		lifetime, err = tokenLifetime(idToken, now)
+		lifetime, subject, err = readIDToken(idToken, now)
 	}
 	c.err = err
 	if err != nil {
 		c.retryAt = now.Add(retryPause)
 		r.err = err
+		if isFinal(err) {
+			c.loginEnded(r.file)
+		}
 		return
 	}
-	c.token = &oauth2.Token{AccessToken: idToken, TokenType: "Bearer", Expiry: now.Add(lifetime)}
+	token := &oauth2.Token{AccessToken: idToken, TokenType: "Bearer", Expiry: now.Add(lifetime)}
+	c.token = token.WithExtra(map[string]any{subjectClaim: subject})
+	c.tokenFile = r.file
 	c.refreshAt = now.Add(lifetime / 2)
 	r.token = c.token
 }
 
-// tokenLifetime returns for how long a new ID token can be used. The access token that can come with it
-// has a lifetime of its own.
-func tokenLifetime(idToken string, now time.Time) (time.Duration, error) {
+// loginEnded is called once for each login that has ended, because only a new file starts another refresh.
+func (c *tokenCache) loginEnded(file fileVersion) {
+	if c.tokenFile != file {
+		// The token is from a login that was replaced or removed.
+		c.token = nil
+	}
+}
+
+// Subject returns the sub claim of a token from a TokenSource, which tells one user from another.
+func Subject(token *oauth2.Token) string {
+	subject, _ := token.Extra(subjectClaim).(string)
+	return subject
+}
+
+// readIDToken returns for how long a new ID token can be used, and its subject. The access token that can
+// come with it has a lifetime of its own.
+func readIDToken(idToken string, now time.Time) (lifetime time.Duration, subject string, err error) {
 	var claims struct {
+		Subject  string  `json:"sub"`
 		IssuedAt float64 `json:"iat"`
 		Expiry   float64 `json:"exp"`
 	}
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 {
-		return 0, &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
+		return 0, "", &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err == nil {
 		err = json.Unmarshal(payload, &claims)
 	}
 	if err != nil || claims.Expiry == 0 {
-		return 0, &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
+		return 0, "", &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
 	}
 	// If the local clock is slow, the token would seem to live longer than it does.
 	start := time.Unix(int64(claims.IssuedAt), 0)
 	if start.Before(now) {
 		start = now
 	}
-	lifetime := time.Unix(int64(claims.Expiry), 0).Sub(start)
+	lifetime = time.Unix(int64(claims.Expiry), 0).Sub(start)
 	if lifetime <= 0 {
 		// The local clock is fast. The server has its own clock and can still accept the token.
-		return retryPause, nil
+		return retryPause, claims.Subject, nil
 	}
-	return lifetime, nil
+	return lifetime, claims.Subject, nil
 }

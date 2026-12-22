@@ -99,6 +99,18 @@ func (c *ABFSClient) CheckLogin(ctx context.Context) error {
 	return err
 }
 
+// LoginSubject returns the subject of the login, or an empty string if there is no login or no token now.
+func (c *ABFSClient) LoginSubject(ctx context.Context) string {
+	if c.cm.tokenSource == nil {
+		return ""
+	}
+	token, err := c.cm.tokenSource.Token(ctx)
+	if err != nil {
+		return ""
+	}
+	return auth.Subject(token)
+}
+
 // Headers implements remote.RemoteProvider.
 func (c *ABFSClient) Headers(ctx context.Context, keys []remote.Hash) ([]entities.ObjectHeader, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)

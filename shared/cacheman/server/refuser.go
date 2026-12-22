@@ -41,7 +41,22 @@ type refUserAnswer struct {
 	name    string
 	servers []string
 	client  ABFSClient
+	// subject is the login that asked, or empty if it is not known.
+	subject string
 	time    time.Time
+}
+
+// isFor reports whether the answer is for this client and login. Another client has other servers or login
+// settings, and another subject is another user.
+func (a *refUserAnswer) isFor(client ABFSClient, subject string) bool {
+	return a != nil && a.client == client && (subject == "" || a.subject == subject)
+}
+
+func loginSubject(ctx context.Context, client ABFSClient) string {
+	if c, ok := client.(interface{ LoginSubject(context.Context) string }); ok {
+		return c.LoginSubject(ctx)
+	}
+	return ""
 }
 
 // refUser returns the name for the personal refs of this user, or an empty string if the server has
@@ -58,14 +73,14 @@ func (c *CacheMan) refUser(ctx context.Context, offlineOK bool) (string, error) 
 		return name.(string), nil
 	}
 	client := c.remoteClient()
-	// Another client has other servers or login settings.
-	if last := c.lastRefUser.Load(); last != nil && last.client == client && time.Since(last.time) < refUserTTL {
+	subject := loginSubject(ctx, client)
+	if last := c.lastRefUser.Load(); last.isFor(client, subject) && time.Since(last.time) < refUserTTL {
 		return last.name, nil
 	}
-	return c.askRefUser(ctx, client, servers)
+	return c.askRefUser(ctx, client, subject, servers)
 }
 
-func (c *CacheMan) askRefUser(ctx context.Context, client ABFSClient, servers []string) (string, error) {
+func (c *CacheMan) askRefUser(ctx context.Context, client ABFSClient, subject string, servers []string) (string, error) {
 	if _, ok := client.(*localOnlyClient); ok {
 		return "", errors.New("cacheman has not connected to the server yet")
 	}
@@ -73,31 +88,36 @@ func (c *CacheMan) askRefUser(ctx context.Context, client ABFSClient, servers []
 	if err != nil {
 		return "", err
 	}
-	c.lastRefUser.Store(&refUserAnswer{name: name, servers: servers, client: client, time: time.Now()})
+	c.lastRefUser.Store(&refUserAnswer{name: name, servers: servers, client: client, subject: subject, time: time.Now()})
 	return name, nil
 }
 
 // refUserOffline is called by one caller at a time.
 func (c *CacheMan) refUserOffline(servers []string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), refUserTimeout)
+	defer cancel()
 	client := c.remoteClient()
+	var subject string
+	if c.serverReachable.Load() {
+		// This can wait for a new login.
+		subject = loginSubject(ctx, client)
+	}
 	last := c.lastRefUser.Load()
-	current := last != nil && last.client == client
+	current := last.isFor(client, subject)
 	if current && time.Since(last.time) < refUserTTL {
 		return last.name
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), refUserTimeout)
-	defer cancel()
 	var name string
 	err := errors.New("the server failed the last health check")
 	if c.serverReachable.Load() {
-		name, err = c.askRefUser(ctx, client, servers)
+		name, err = c.askRefUser(ctx, client, subject, servers)
 	} else if !current && c.refUserAsked != client {
 		// Cacheman may have started just now, so that no health check has passed yet. A mount keeps its
 		// name for good, so this asks once anyway. If the server is away, later mounts don't wait again.
 		client = c.connectedClient(ctx)
 		c.refUserAsked = client
-		name, err = c.askRefUser(ctx, client, servers)
+		name, err = c.askRefUser(ctx, client, loginSubject(ctx, client), servers)
 	}
 	switch {
 	case err == nil:
