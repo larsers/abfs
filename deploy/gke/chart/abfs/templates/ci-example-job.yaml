@@ -71,6 +71,10 @@ spec:
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     spec:
       restartPolicy: Never
+      {{- if .Values.googleLogin.enabled }}
+      # abfs ready asks the server itself, not through cacheman, so the pod needs a login.
+      serviceAccountName: abfs-build
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
       nodeSelector:

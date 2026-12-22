@@ -56,6 +56,9 @@ spec:
         {{- include "abfs.labels" . | nindent 8 }}
         {{- include "abfs.selectorLabels" "cacheman" | nindent 8 }}
     spec:
+      {{- if .Values.googleLogin.enabled }}
+      serviceAccountName: abfs-cacheman
+      {{- end }}
       automountServiceAccountToken: false
       # Preempts build pods on its node, which cannot run a build without it.
       priorityClassName: {{ include "abfs.ciPriorityClass" . }}
@@ -150,6 +153,16 @@ spec:
                     if [ "$left" -gt 0 ]; then
                       timeout -k 2 "$left" abfs -i ci cacheman wait -t "$left" || true
                     fi
+          {{- if .Values.googleLogin.enabled }}
+          # Shows a node without TLS or a login as 0/1; it does not check the role. Nothing
+          # waits for it. remote-ok asks once here, for 11 s at most.
+          readinessProbe:
+            exec:
+              command: ["{{ $bin }}/abfs", "-i", "ci", "cacheman", "remote-ok", "-t", "1s"]
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 2
+          {{- end }}
           env:
             - name: ABFS_BASE_DIR
               value: {{ $base }}

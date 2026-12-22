@@ -50,6 +50,9 @@ spec:
         # Consolidation must not restart a pusher mid-fetch.
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     spec:
+      {{- if .Values.googleLogin.enabled }}
+      serviceAccountName: abfs-pusher
+      {{- end }}
       automountServiceAccountToken: false
       nodeSelector:
         cloud.google.com/compute-class: {{ ternary "abfs-pusher-seed" "abfs-pusher-steady" (eq $p.phase "seed") }}
@@ -66,8 +69,13 @@ spec:
             - /bin/sh
             - -c
             - |
+              {{- if .Values.googleLogin.enabled }}
+              until out=$(abfs --no-local-cache {{ include "abfs.gatewayClientFlags" . }} cat config:git-pusher/default 2>&1 >/dev/null); do
+                echo "waiting for config:git-pusher/default on {{ $vip }}: $(printf '%s\n' "$out" | tail -n 2)"
+              {{- else }}
               until abfs --no-local-cache {{ include "abfs.gatewayClientFlags" . }} cat config:git-pusher/default >/dev/null 2>&1; do
                 echo "waiting for config:git-pusher/default on {{ $vip }}"
+              {{- end }}
                 sleep 10
               done
               echo "pool config present"

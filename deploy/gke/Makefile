@@ -309,6 +309,32 @@ template:
 	  echo "FAIL: c4d-standard-16-lssd, outside the Local SSD table, does not fail as such: $$(cat $(OUT)/template/fail.err)" >&2; exit 1; \
 	fi; \
 	echo "OK: every C4D -lssd rule of the table has a 200 GiB boot disk and the shape's localSSDCount, and a C4D -lssd type outside it fails"
+	@login() { helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml "$$@"; } ; \
+	diff <(login) <(login --set googleLogin.hostname=abfs.example.com --set googleLogin.audit=true \
+	  --set 'googleLogin.roles.writer={domain:example.com}') >/dev/null || \
+	  { echo "FAIL: googleLogin changes the render without googleLogin.enabled" >&2; exit 1; }; \
+	if login | grep -qE 'gcpsa|tls-server-name|--auth-enabled|--roles-file|port: 443|serviceAccountName: abfs-(cacheman|build|pusher|bootstrap)'; then \
+	  echo "FAIL: the default render has a part of the Google login" >&2; exit 1; \
+	fi; \
+	r=$$(login -f $(CI)/google-login-overlay.yaml); \
+	if grep -qE -- '--auth-enabled|--roles-file|name: abfs-roles' <<<"$$r"; then \
+	  echo "FAIL: googleLogin.enabled alone changes the server" >&2; exit 1; \
+	fi; \
+	ports() { login -f $(CI)/$$1 --show-only templates/gateway.yaml | sed -n '/^  listeners:/,/^---/s/^      port: //p' | tr '\n' ' '; } ; \
+	[[ $$(ports google-login-overlay.yaml) == '50051 443 ' && $$(ports google-login-required-overlay.yaml) == '443 ' ]] || \
+	  { echo "FAIL: the Gateway does not listen on 50051 and 443 with googleLogin.enabled, and on 443 alone with required" >&2; exit 1; }; \
+	r=$$(login -f $(CI)/google-login-required-overlay.yaml); \
+	if grep -qF '10.0.0.10:50051' <<<"$$r"; then \
+	  echo "FAIL: with googleLogin.required a client still uses the plaintext port" >&2; exit 1; \
+	fi; \
+	for r in "$$(login)" "$$(login -f $(CI)/google-login-overlay.yaml)" "$$r"; do \
+	  if grep -F -- '10.0.0.10:' <<<"$$r" | grep -F -- '--disable-tls ' | grep -qF 'gcpsa'; then \
+	    echo "FAIL: a client sends a login to the Gateway without TLS" >&2; exit 1; \
+	  fi; \
+	done; \
+	login -f $(CI)/google-login-required-overlay.yaml --set googleLogin.audit=true | grep -qxF '    audit: true' || \
+	  { echo "FAIL: googleLogin.audit does not reach the roles file" >&2; exit 1; }; \
+	echo "OK: googleLogin changes nothing without enabled, enabled leaves the server alone, required leaves no plaintext port on the Gateway, and no client sends a login to the Gateway without TLS"
 	@for o in $(CI_FAILS); do \
 	  if helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $$o >/dev/null 2>$(OUT)/template/fail.err; then \
 	    echo "FAIL: seed-values + $$o rendered, but must fail" >&2; exit 1; \
@@ -484,7 +510,21 @@ kustomize:
 	    grep -qxF -- "$$want" <<<"$$m" || { echo "FAIL: links-content with $$mode lacks '$$want'" >&2; exit 1; }; \
 	  done; \
 	done; \
-	echo "OK: links-content grants the server roles/iam.serviceAccountTokenCreator on itself, with either backend mode"
+	echo "OK: links-content grants the server roles/iam.serviceAccountTokenCreator on itself, with either backend mode"; \
+	for mode in backend-new backend-existing; do \
+	  printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - %s/base\n  - settings.yaml\ncomponents:\n  - %s/components/%s\n  - %s/components/google-login\n  - %s/components/settings\n' "$$k" "$$k" "$$mode" "$$k" "$$k" >"$$t/kustomization.yaml"; \
+	  kubectl kustomize "$$t" >"$$t/login.yaml"; \
+	  for a in abfs-ci/abfs-cacheman abfs-ci/abfs-build abfs/abfs-pusher abfs/abfs-bootstrap; do \
+	    n=$${a#*/}; \
+	    awk -v n="$$n" 'BEGIN { RS = "\n---\n" } /\nkind: IAMServiceAccount\n/ && index($$0 "\n", "\n  name: " n "\n")' "$$t/login.yaml" | grep -q . || \
+	      { echo "FAIL: google-login with $$mode lacks the account $$n" >&2; exit 1; }; \
+	    m=$$(awk -v n="$$n-workload-identity" 'BEGIN { RS = "\n---\n" } index($$0, "\n  name: " n "\n")' "$$t/login.yaml"); \
+	    for want in "  member: serviceAccount:example-project.svc.id.goog[$$a]" '  role: roles/iam.workloadIdentityUser' "    name: $$n"; do \
+	      grep -qxF -- "$$want" <<<"$$m" || { echo "FAIL: google-login with $$mode lacks '$$want'" >&2; exit 1; }; \
+	    done; \
+	  done; \
+	done; \
+	echo "OK: google-login has the four accounts of the clients and their Workload Identity bindings, with either backend mode"
 
 # The schema source of ddl and ddl-check: an ABFS source tree, or a commit of
 # DDL_REPO that has the GCP server, for example

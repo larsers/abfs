@@ -16,7 +16,11 @@
 {{- $g := .Values.gateway }}
 # Internal Application Load Balancer in front of the servers. Every client except the
 # bootstrap Job uses its address: a ClusterIP connection would pin one gRPC client to one
+{{- if .Values.googleLogin.required }}
+# replica. The address is internal, and the servers refuse calls without a login and a role.
+{{- else }}
 # replica. The address is internal; anything that reaches it can read and write the store.
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -29,12 +33,28 @@ spec:
     - type: NamedAddress
       value: {{ $g.addressName }}
   listeners:
+    {{- if not .Values.googleLogin.required }}
     - name: grpc
       protocol: HTTP
       port: {{ include "abfs.server.port" . }}
       allowedRoutes:
         namespaces:
           from: Same
+    {{- end }}
+    {{- if .Values.googleLogin.enabled }}
+    # TLS ends here; the Gateway reaches the servers in plaintext inside the VPC. The
+    # certificate is a regional one of Certificate Manager, in the region of the Gateway.
+    - name: grpc-tls
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        options:
+          networking.gke.io/cert-manager-certs: {{ .Values.googleLogin.certificate }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
