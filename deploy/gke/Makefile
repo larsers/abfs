@@ -128,7 +128,7 @@ template:
 	grep -qF 'alert: AbfsCachemanRestarted' <<<"$$ar" && \
 	  grep -qF 'namespace_name="abfs-ci", container_name="cacheman"' <<<"$$ar" || \
 	  { echo "FAIL: AbfsCachemanRestarted does not match the cacheman container in abfs-ci" >&2; exit 1; }; \
-	if show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set ci.enabled=false | grep -qF 'AbfsCachemanRestarted'; then \
+	if grep -qF 'AbfsCachemanRestarted' <<<"$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set ci.enabled=false)"; then \
 	  echo "FAIL: ci.enabled=false still renders AbfsCachemanRestarted" >&2; exit 1; \
 	fi; \
 	echo "OK: AbfsCachemanRestarted matches cacheman in abfs-ci and only renders with ci.enabled"; \
@@ -140,12 +140,12 @@ template:
 	if grep -qE 'abfs_pusher_projects|abfs_pusher_pool_projects|abfs_build_progress_stall_seconds' <<<"$$ao"; then \
 	  echo "FAIL: the alert rules still name a metric by its old name" >&2; exit 1; \
 	fi; \
-	if show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set otel.enabled=false | grep -qxF '  name: abfs-pusher'; then \
+	if grep -qxF '  name: abfs-pusher' <<<"$$(show alert-rules.yaml --set alerts.enabled=true --set alerts.clusterName=x --set otel.enabled=false)"; then \
 	  echo "FAIL: otel.enabled=false still renders the abfs-pusher Rules" >&2; exit 1; \
 	fi; \
 	g="--set alerts.enabled=true --set alerts.clusterName=x --set gcCollector.enabled=true --set server.gc.enabled=true"; \
-	show alert-rules.yaml $$g --set otel.enabled=true | grep -qxF '  name: abfs-gc-collector' || { echo "FAIL: the abfs-gc-collector Rules do not render" >&2; exit 1; }; \
-	if show alert-rules.yaml $$g --set otel.enabled=false | grep -qxF '  name: abfs-gc-collector'; then \
+	grep -qxF '  name: abfs-gc-collector' <<<"$$(show alert-rules.yaml $$g --set otel.enabled=true)" || { echo "FAIL: the abfs-gc-collector Rules do not render" >&2; exit 1; }; \
+	if grep -qxF '  name: abfs-gc-collector' <<<"$$(show alert-rules.yaml $$g --set otel.enabled=false)"; then \
 	  echo "FAIL: otel.enabled=false still renders the abfs-gc-collector Rules" >&2; exit 1; \
 	fi; \
 	echo "OK: the pusher and build alerts select the OpenTelemetry names with __name__, name no old metric, and the pusher and GC Rules only render with otel.enabled"; \
@@ -173,11 +173,11 @@ template:
 	echo "OK: the client config and cacheman's local config carry gc-keepalive of server.gc.enabled, true or false"; \
 	co() { show "$$1" --set server.enabled=false --set bootstrap.computeClass= --set tests.computeClass= "$${@:2}"; } ; \
 	for v in true false; do \
-	  if co cacheman-daemonset.yaml --set server.gc.enabled=$$v | grep -qF -- '--kv "gc-keepalive='; then \
+	  if grep -qF -- '--kv "gc-keepalive=' <<<"$$(co cacheman-daemonset.yaml --set server.gc.enabled=$$v)"; then \
 	    echo "FAIL: a release without server.enabled writes gc-keepalive into cacheman's local config" >&2; exit 1; \
 	  fi; \
 	done; \
-	if co bootstrap-configmap.yaml | grep -q '^  clients-configs:' || co bootstrap-job.yaml | grep -qF 'config:clients/configs='; then \
+	if grep -q '^  clients-configs:' <<<"$$(co bootstrap-configmap.yaml)" || grep -qF 'config:clients/configs=' <<<"$$(co bootstrap-job.yaml)"; then \
 	  echo "FAIL: a release without server.enabled writes config:clients/configs" >&2; exit 1; \
 	fi; \
 	want "$$(co bootstrap-job.yaml)" '              set -- "config:git-pusher/default=/config/git-pusher-default"' "the bootstrap Job without server.enabled"; \
@@ -192,7 +192,7 @@ template:
 	for w in '    kind: DaemonSet' '    updateMode: "Off"' '        controlledResources: ["memory"]'; do \
 	  want "$$v" "$$w" "the cacheman VerticalPodAutoscaler"; \
 	done; \
-	if show cacheman-vpa.yaml --set ci.enabled=false | grep -q '^kind:'; then \
+	if grep -q '^kind:' <<<"$$(show cacheman-vpa.yaml --set ci.enabled=false)"; then \
 	  echo "FAIL: ci.enabled=false still renders the cacheman VerticalPodAutoscaler" >&2; exit 1; \
 	fi; \
 	echo "OK: the cacheman VerticalPodAutoscaler is Off, memory only, and only with ci.enabled"; \
@@ -204,7 +204,7 @@ template:
 	for t in cacheman-daemonset.yaml casfs-loader-daemonset.yaml; do \
 	  want "$$(show $$t)" '      priorityClassName: abfs-ci-node' "templates/$$t"; \
 	done; \
-	if show ci-priorityclass.yaml --set ci.enabled=false | grep -q '^kind:'; then \
+	if grep -q '^kind:' <<<"$$(show ci-priorityclass.yaml --set ci.enabled=false)"; then \
 	  echo "FAIL: ci.enabled=false still renders the CI PriorityClass" >&2; exit 1; \
 	fi; \
 	echo "OK: cacheman and the casfs loader run at the PriorityClass abfs-ci-node, which preempts build pods"; \
@@ -253,12 +253,12 @@ template:
 	t=$$(mc <<<"$$(show computeclasses.yaml -f $(CI)/local-ssd-overlay.yaml --set computeClasses.ci.minimumCapacity.targetNodeCount=2)"); \
 	[[ $$t == 'c4d-standard-96-lssd false ["europe-west4-b"] 2;' ]] || \
 	  { echo "FAIL: with Local SSD the warm floor is not on the first -lssd rule of the primary zone alone: $$t" >&2; exit 1; }; \
-	if show computeclasses.yaml -f $(CI)/capacity-buffer-overlay.yaml | grep -qF 'minimumCapacity:'; then \
+	if grep -qF 'minimumCapacity:' <<<"$$(show computeclasses.yaml -f $(CI)/capacity-buffer-overlay.yaml)"; then \
 	  echo "FAIL: a CI class rule carries minimumCapacity with targetNodeCount 0" >&2; exit 1; \
 	fi; \
 	echo "OK: the warm floor goes on the first on-demand machine type of the primary zone only, Local SSD types included, and targetNodeCount 0 renders none"; \
 	for t in cacheman-daemonset.yaml casfs-loader-daemonset.yaml; do \
-	  if show $$t | grep -qF 'buffer.gke.io/standby-capacity-node-suspended'; then \
+	  if grep -qF 'buffer.gke.io/standby-capacity-node-suspended' <<<"$$(show $$t)"; then \
 	    echo "FAIL: templates/$$t tolerates suspended standby nodes without ci.capacityBuffer" >&2; exit 1; \
 	  fi; \
 	  [[ $$(show $$t -f $(CI)/capacity-buffer-overlay.yaml | grep -A1 -xF '        - key: buffer.gke.io/standby-capacity-node-suspended' | tail -n 1) == '          operator: Exists' ]] || \
@@ -329,7 +329,7 @@ template:
 	diff <(login) <(login --set googleLogin.hostname=abfs.example.com --set googleLogin.audit=true \
 	  --set 'googleLogin.roles.writer={domain:example.com}') >/dev/null || \
 	  { echo "FAIL: googleLogin changes the render without googleLogin.enabled" >&2; exit 1; }; \
-	if login | grep -qE 'gcpsa|tls-server-name|--auth-enabled|--roles-file|port: 443|serviceAccountName: abfs-(cacheman|build|pusher|bootstrap)'; then \
+	if grep -qE 'gcpsa|tls-server-name|--auth-enabled|--roles-file|port: 443|serviceAccountName: abfs-(cacheman|build|pusher|bootstrap)' <<<"$$(login)"; then \
 	  echo "FAIL: the default render has a part of the Google login" >&2; exit 1; \
 	fi; \
 	r=$$(login -f $(CI)/google-login-overlay.yaml); \
@@ -344,11 +344,11 @@ template:
 	  echo "FAIL: with googleLogin.required a client still uses the plaintext port" >&2; exit 1; \
 	fi; \
 	for r in "$$(login)" "$$(login -f $(CI)/google-login-overlay.yaml)" "$$r"; do \
-	  if grep -F -- '10.0.0.10:' <<<"$$r" | grep -F -- '--disable-tls ' | grep -qF 'gcpsa'; then \
+	  if grep -qF 'gcpsa' <<<"$$(grep -F -- '10.0.0.10:' <<<"$$r" | grep -F -- '--disable-tls ')"; then \
 	    echo "FAIL: a client sends a login to the Gateway without TLS" >&2; exit 1; \
 	  fi; \
 	done; \
-	login -f $(CI)/google-login-required-overlay.yaml --set googleLogin.audit=true | grep -qxF '    audit: true' || \
+	grep -qxF '    audit: true' <<<"$$(login -f $(CI)/google-login-required-overlay.yaml --set googleLogin.audit=true)" || \
 	  { echo "FAIL: googleLogin.audit does not reach the roles file" >&2; exit 1; }; \
 	echo "OK: googleLogin changes nothing without enabled, enabled leaves the server alone, required leaves no plaintext port on the Gateway, and no client sends a login to the Gateway without TLS"
 	@for o in $(CI_FAILS); do \
@@ -403,7 +403,7 @@ template:
 	echo "OK: the schema refuses a retention of 7 digits or 0, a deadlineSeconds below 3600, gcCollector.bigtableAppProfile and an unknown delete type; --gc in server.extraArgs fails; the documented delete types render"; \
 	c=$$(gc --show-only templates/gc-collector-cronjob.yaml --set otel.enabled=false --set alerts.enabled=false); \
 	if grep -qE -- 'metrics-provider|OTEL_' <<<"$$c"; then echo "FAIL: the collector exports telemetry with otel.enabled=false" >&2; exit 1; fi; \
-	if gc --set alerts.enabled=false | grep -qF 'alert: AbfsGc'; then echo "FAIL: alerts.enabled=false renders the GC rules" >&2; exit 1; fi; \
+	if grep -qF 'alert: AbfsGc' <<<"$$(gc --set alerts.enabled=false)"; then echo "FAIL: alerts.enabled=false renders the GC rules" >&2; exit 1; fi; \
 	echo "OK: the collector runs --dry-run by default with the binary's retention, condemn adds only --min-replicas, delete passes --deadline from deadlineSeconds, both deadlines render as integers, every mode passes gcCollector.retention, otel.enabled=false drops telemetry, and no GC rules without alerts"
 
 # An install of an earlier release upgrades with its values file unchanged: the chart
@@ -554,7 +554,7 @@ kustomize:
 	  kubectl kustomize "$$t" >"$$t/login.yaml"; \
 	  for a in abfs-ci/abfs-cacheman abfs-ci/abfs-build abfs/abfs-pusher abfs/abfs-bootstrap; do \
 	    n=$${a#*/}; \
-	    awk -v n="$$n" 'BEGIN { RS = "\n---\n" } /\nkind: IAMServiceAccount\n/ && index($$0 "\n", "\n  name: " n "\n")' "$$t/login.yaml" | grep -q . || \
+	    [[ -n "$$(awk -v n="$$n" 'BEGIN { RS = "\n---\n" } /\nkind: IAMServiceAccount\n/ && index($$0 "\n", "\n  name: " n "\n")' "$$t/login.yaml")" ]] || \
 	      { echo "FAIL: google-login with $$mode lacks the account $$n" >&2; exit 1; }; \
 	    m=$$(awk -v n="$$n-workload-identity" 'BEGIN { RS = "\n---\n" } index($$0, "\n  name: " n "\n")' "$$t/login.yaml"); \
 	    for want in "  member: serviceAccount:example-project.svc.id.goog[$$a]" '  role: roles/iam.workloadIdentityUser' "    name: $$n"; do \
