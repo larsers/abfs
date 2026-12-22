@@ -654,7 +654,7 @@ func (c *setupCmd) installTap() error {
 }
 
 func (c *setupCmd) installRbetap() error {
-	return c.installBinary("rbetap", []string{"./cmd/rbetap/main.go"})
+	return c.installBinary("rbetap", []string{"./cmd/rbetap"})
 }
 
 func (c *setupCmd) installABFSBazelDaemon() error {

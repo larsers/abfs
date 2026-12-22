@@ -480,3 +480,9 @@ func TestConfig_EffectiveServerWaitTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigValidate_MountREAPI(t *testing.T) {
+	require.NoError(t, (&Config{MountREAPI: true}).Validate())
+	require.NoError(t, (&Config{RBERemote: "rbe-rem"}).Validate())
+	require.ErrorContains(t, (&Config{MountREAPI: true, RBERemote: "rbe-rem"}).Validate(), "cannot be combined")
+}

@@ -145,7 +145,7 @@ SOONG_NINJA=ninjago
 ninja: Starting ABFS build with ninjago to build out/soong/build.aosp_cf_x86_64_only_phone.ninja... 
 ```
 
-`ninjago` is required to use the remote cache of ABFS so you need to debug if it isn’t being used. You can manually set `SOONG_NINJA=ninjago` if the automated setup isn't working.
+With `m`, `ninjago` is required to use the remote cache of ABFS so you need to debug if it isn’t being used. To use Siso in place of it, see [Build with Siso](#build-with-siso). You can manually set `SOONG_NINJA=ninjago` if the automated setup isn't working.
 
 If your target has been built before, you should have some cache hits and see a line like this printed at the end of both ninja phases:
 
@@ -191,6 +191,78 @@ ninjago that step misses the cache whenever any variable differs.
 `ignore-soong-env-avail: true` in the client config keeps that step cached. Soong then does not
 notice when a variable that it reads changes, so leave the setting off when your builds change
 such variables between runs.
+
+### Build with Siso
+
+[Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/) can use ABFS as its cache in place of `ninjago`. The mount serves it, and the results go to the same ABFS server. You need a Siso version that has the experiment `expand-phony-trigger-inputs`, and `rbetap` on your `PATH`. `make install-client` installs only a version of it without cgo, `rbetap-no-cgo`. Run `make rbetap` to install `rbetap` next to it. Update in this order: first the ABFS servers (ask your ABFS System Admin), then `abfs` and `cacheman` on the client, and only then turn the setting on in mounts. An older server or `cacheman` cannot store the results. Restart `cacheman` after an update: a mount with the setting does not start if its `cacheman` is older than `abfs`.
+
+Mount with `--mount-reapi`, which is a global flag and comes before `mount`, or set `mount-reapi: true` in the config file. It cannot be combined with `rbe-remote`. The mount then has a second socket, `.abfs-reapi.sock`.
+
+```sh
+abfs --mount-reapi mount --ws dev --branch android-latest-release $MOUNT
+```
+
+Start Siso in the root of the mount with these settings:
+
+```sh
+cd $MOUNT
+export ABFS_MOUNTDIR=$PWD
+export SISO_EXPERIMENTS=two-phase-caching,expand-phony-trigger-inputs
+export SISO_TAP_COMMAND=rbetap
+siso ninja \
+  -abfs_endpoint=unix://$PWD/.abfs.sock \
+  -reapi_address=unix://$PWD/.abfs-reapi.sock \
+  -reapi_insecure \
+  -re_exec_enable=false \
+  -re_cache_enable_write \
+  ...
+```
+
+* Leave out `-re_cache_enable_write` if the build should only use results and not store any.
+* Don't set `-local_cache_enable`. Results from that cache are not checked against the mount.
+* Siso must run as the same user as the mount, and the mount must see its process ID. Containers have to share the process namespace. Otherwise nothing is cached, and the log of the mount says so.
+* Only steps that a Siso process connected to `.abfs-reapi.sock` started, also through other processes, are cached. Steps of other tools on the mount, or of a Siso that uses another cache, get all their reads from `rbetap`, as without the setting, and the mount keeps nothing of them.
+* Steps that have a remote platform in the Siso configuration are not cached. Remove the platforms if the build has no remote execution.
+
+Builds share results only if their Siso processes have the same environment, because it is part of each cache key. Start Siso with only the variables that it and your build need, such as `OUT_DIR`:
+
+```sh
+env -i HOME="$HOME" PATH="$PATH" \
+  ABFS_MOUNTDIR="$ABFS_MOUNTDIR" \
+  SISO_EXPERIMENTS="$SISO_EXPERIMENTS" \
+  SISO_TAP_COMMAND="$SISO_TAP_COMMAND" \
+  siso ninja ...
+```
+
+`HOME`, `USER`, `HOSTNAME`, `TOP` and `CIPD_PROXY_URL` may differ, and so may the path of the mount. All other variables count, also `PATH` and those of a login session, such as `SSH_CONNECTION` and `SHLVL`. If one build gets no hits from another, compare the environments. The log of the mount shows the hash for each Siso process.
+
+If a step runs again and you don't know why, mount with `abfs --mount-reapi mount --debug ...`. The log of the mount then has a line for each stored result that the mount rejected, with the reason and the first path that differs. There is no line for a result that only Siso rejected. For example, the mount does not know the SHA-256 of a source file that was just edited. It then returns the result, and Siso compares the file itself. The log also tells, without `--debug`, why the result of a step was not stored.
+
+In builds that set an OpenTelemetry meter provider, the mount counts these events:
+
+| Metric | Labels | Value |
+| --- | --- | --- |
+| `abfs.mount.reapi.results_stored` | | Results of steps that were stored |
+| `abfs.mount.reapi.results_refused` | `reason` | Results of steps that were not stored, such as `no_tap_record` if `rbetap` did not run, or `input_changed` |
+| `abfs.mount.reapi.results_dropped` | `reason` | Stored results that a lookup did not return, such as `source` for a source file that differs, or `extra_read` for a listing or a file that Siso does not know of |
+| `abfs.mount.reapi.refreshes` | | Lookups that asked the server because no result on the node matched |
+| `abfs.mount.reapi.scratch_size` | | Bytes of uploads that the mount keeps on disk for the running Siso processes |
+| `abfs.mount.reapi.tap_records_dropped` | | Records of what a step read and wrote that were dropped because there were too many. Their results are not stored |
+
+Some steps run more often than with `ninjago`:
+
+* Steps that read a file that changes while they run are not cached. A change that is undone before the step ends is not noticed.
+* Steps that run in the sandbox of Siso are not cached, because the mount does not see what they read.
+* Steps that read and write more than 262,144 paths, not counting the paths that the mount ignores, are not cached.
+* Steps that read `out/build_date.txt` or `out/soong/build_date.txt` run again when the date changes.
+* Steps that leave a file in the mount that Siso does not take for an output are not cached. Siso ignores files in `TMPDIR`, so set it to `out/soong/.temp`, as Soong does, or to a directory outside of the mount.
+* If you mount again and keep the output directory, Siso downloads the outputs that it has to compare.
+* If the mount stops during a build, start Siso again as well.
+* Outputs from the cache are loaded when something reads them first. If the server collects garbage, set `gc-keepalive: true` for a mount that stays up for days, or use a workspace. Otherwise the server can delete outputs that the mount has not loaded yet, and reading them fails.
+
+A file that a step deletes is not deleted when the result comes from the cache.
+
+A step whose output depends on whether a source directory is a link (`test -L`, `cp -a`, `tar`) can get a result that was made when it was not, after the directory was replaced by a link to a directory with the same files. Siso has the same limit with any remote cache, and the mount is not told when a step looks at a directory.
 
 ### Sync
 

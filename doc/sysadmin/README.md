@@ -143,6 +143,9 @@ abfs server --port 50051 --shutdown-timeout 60s file-based --local-dir "$SERVER_
 #### Server metrics
 
 The server's request, health and latency metrics are listed under Server in [Observability](OBSERVABILITY.md#server).
+
+The CAS server can also be a remote cache for Bazel, see [REAPI.md](REAPI.md).
+
 #### Require authentication
 
 With `--auth-enabled`, the server refuses gRPC calls that don't carry a valid Google ID token with a verified email address. It can also accept [agents](#accept-google-cloud-agents) and the users of a [company login service](#accept-a-company-login-service). Only health checks need no token. A user with a valid token can read and write everything, unless you also [give roles to users](#give-roles-to-users).
@@ -296,7 +299,7 @@ writer:
 | --- | --- |
 | `reader` | Read files, build results, git refs and build records, but not the workspaces and snapshots of others |
 | `writer` | The same as `reader`, and mount, build, and save own workspaces and snapshots |
-| `ci` | The same as `writer`, and store build results for everyone, record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
+| `ci` | The same as `writer`, and store build results for everyone, also those of [Bazel and Buildbarn](REAPI.md#access), record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
 | `pusher` | The same as `reader`, and store sources and git refs. This is the role for git-pushers |
 | `admin` | Everything, including the central configuration and removing build records |
 

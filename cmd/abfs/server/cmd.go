@@ -38,6 +38,7 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
@@ -71,6 +72,7 @@ type serverCmd struct {
 	aclEnabled       bool
 	aclFile          string
 	authEnabled      bool
+	reapiEnabled     bool
 	logSampleRate    float64
 
 	authFlagsChecked bool
@@ -85,7 +87,7 @@ func NewCmd(rootCmd *root.RootCmd) *serverCmd {
 func (c *serverCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:        "server",
-		Usage:       "[-p <port>] [--http-port <port>] [--no-link-validation] [--no-hash-validation] [--ares-enabled] [--max-connection-age <duration>] [--drain-delay <duration>] [--shutdown-timeout <duration>] [--health-probe-interval <duration>] [--health-probe-timeout <duration>] [--health-probe-failures <n>] [--tls-cert-file <path>] [--tls-key-file <path>]",
+		Usage:       "[-p <port>] [--http-port <port>] [--no-link-validation] [--no-hash-validation] [--ares-enabled] [--reapi-enabled] [--max-connection-age <duration>] [--drain-delay <duration>] [--shutdown-timeout <duration>] [--health-probe-interval <duration>] [--health-probe-timeout <duration>] [--health-probe-failures <n>] [--tls-cert-file <path>] [--tls-key-file <path>]",
 		Aliases:     []string{},
 		Desc:        `Start ABFS server for blobs, objects and map results.`,
 		Subcommands: c.subcommands(),
@@ -107,6 +109,7 @@ func (c *serverCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.IntVar(&c.probeFailures, "health-probe-failures", 3, "Report NOT_SERVING when this many of the last 2N-1 backend health probes failed, and SERVING again after this many passed in a row.")
 	// TODO: override hashpath or some other solution for local testing?
 	fl.BoolVar(&c.aresEnabled, "ares-enabled", false, fmt.Sprintf("Polls the hashpath %q for the list of ARES servers to proxy to", aresgrpc.ConfigARESServersHashPath))
+	fl.BoolVar(&c.reapiEnabled, "reapi-enabled", false, "Serve the cache services of the Remote Execution API on the same port, for clients such as Bazel")
 	fl.StringVar(&c.tlsCertFile, "tls-cert-file", "", "Path to the TLS certificate file")
 	fl.StringVar(&c.tlsKeyFile, "tls-key-file", "", "Path to the TLS key file")
 	fl.StringSliceVar(&c.authAudiences, "auth-audience", nil, "The comma-separated audiences of the ID tokens to accept with --auth-enabled: the auth-audience of clients with auth-type gcpsa, and the OAuth client ID of the application default credentials of clients with auth-type gcpuser. '*' accepts a token made for any service")
@@ -209,6 +212,11 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	}
 	hs := health.NewServer()
 	var extraOpts []grpc.ServerOption
+	var methodRoles map[string]authz.Roles
+	if c.reapiEnabled {
+		methodRoles = reapi.MethodRoles
+		extraOpts = append(extraOpts, grpc.MaxRecvMsgSize(reapi.MaxRequestSize))
+	}
 	if c.TelemetryProvider != nil && c.ServerHandler != nil {
 		extraOpts = append(extraOpts, grpc.StatsHandler(c.ServerHandler))
 	}
@@ -218,6 +226,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 		AuthAgentTrustDomain:     c.agentTrustDomain,
 		AuthLoginServices:        c.loginServices,
 		Roles:                    c.roles,
+		MethodRoles:              methodRoles,
 		ProxyPrefixToConnManager: proxyMap,
 		MaxConnectionAge:         c.maxConnectionAge,
 		CertFile:                 c.tlsCertFile,
@@ -229,6 +238,14 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if err != nil {
 		return fmt.Errorf("failed to create grpc server: %w", err)
 	}
+	if c.reapiEnabled {
+		// The composed server applies the same ACLs and logging as for ABFS clients.
+		index, _ := abfsServer.(reapi.SHA256Index)
+		chunks, _ := abfsServer.(reapi.ChunkIndex)
+		reapi.New(composedServer, index, chunks).Register(s)
+		log.Printf("Serving the Remote Execution API cache")
+	}
+
 	if c.probeInterval > 0 {
 		var probes map[string]func(context.Context) error
 		if p, ok := abfsServer.(interface {

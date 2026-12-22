@@ -96,3 +96,11 @@ func TestMountRepoCmd_BranchFileFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestCasfsMountArgs(t *testing.T) {
+	c := &mountRepoCmd{MountRepoOpts: MountRepoOpts{MountPoint: "/mnt/ws"}}
+	require.Equal(t, []string{"/mnt/ws"}, c.casfsMountArgs())
+
+	c.Force, c.RefPrefix, c.Debug = true, "user/a", true
+	require.Equal(t, []string{"--check-mount=force", "--ref-prefix", "user/a", "--debug", "/mnt/ws"}, c.casfsMountArgs())
+}

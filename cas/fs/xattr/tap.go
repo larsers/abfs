@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -92,6 +93,12 @@ func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), 
 		}
 	}()
 
+	var startTime time.Time
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &ts); err == nil {
+		startTime = time.Unix(ts.Unix())
+	}
+
 	var exitErr *exec.ExitError
 	if err := cmd.Start(); err != nil {
 		return nil, err
@@ -108,6 +115,7 @@ func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), 
 		ExitCode:  cmd.ProcessState.ExitCode(),
 		Rusage:    cmd.ProcessState.SysUsage().(*syscall.Rusage),
 		Timestamp: execStart,
+		StartTime: startTime,
 		Stdout:    stdout.String(),
 		Stderr:    stderr.String(),
 	}
@@ -141,10 +149,139 @@ func RunTapCmd(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int
 	return tapResult, nil
 }
 
-func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
-	out := fs.NewTapCmdResolvedResult()
+// tapReads collects what a command read before it wrote the path itself.
+type tapReads struct {
+	reads  map[string]*fs.TapRead
+	writes map[string]struct{}
+}
+
+func (r *tapReads) process(t *fs.TapFSEntry) {
+	switch t.Type {
+	case fs.TapFSOpenRead, fs.TapFSSymlinkRead:
+		r.add(t.Path, t, fs.TapReadContent)
+	case fs.TapFSReadDir:
+		r.add(t.Path, t, fs.TapReadListing)
+	case fs.TapFSStat:
+		r.add(t.Path, t, fs.TapReadAttributes)
+	case fs.TapFSLink:
+		r.add(t.AuxPath, t, fs.TapReadContent)
+		r.writes[t.Path] = struct{}{}
+	case fs.TapFSRename:
+		r.rename(t)
+	case fs.TapFSAttrChange:
+		if t.Mode.IsDir() {
+			r.add(t.Path, t, fs.TapReadAttributes)
+			return
+		}
+		r.add(t.Path, t, fs.TapReadContent)
+		r.writes[t.Path] = struct{}{}
+	case fs.TapFSMkdir, fs.TapFSSymlink, fs.TapFSOpenWrite, fs.TapFSUnlink:
+		r.writes[t.Path] = struct{}{}
+	}
+}
+
+func (r *tapReads) add(path string, t *fs.TapFSEntry, kind fs.TapReadKind) {
+	if _, ok := r.writes[path]; ok {
+		return
+	}
+	read, ok := r.reads[path]
+	if ok && !read.Dirty && t.Dirty {
+		read.LaterDirty = true
+	}
+	if ok && kind == fs.TapReadAttributes {
+		switch read.Kind {
+		case fs.TapReadAttributes:
+			read.Changed = read.Changed || attributesDiffer(read, t)
+		case fs.TapReadContent:
+			read.Changed = read.Changed || contentDiffers(read, t)
+		case fs.TapReadListing:
+			read.Changed = read.Changed || !t.Mode.IsDir()
+		}
+		return
+	}
+	if !ok || read.Kind == fs.TapReadAttributes {
+		content := &fs.TapRead{
+			BackendStat: fs.BackendStat{IsARI: t.IsARI, ARI: t.ARI, Hash: t.Hash, Mode: t.Mode, Size: t.Size},
+			Kind:        kind,
+			Dirty:       t.Dirty,
+			ModeUnknown: !ok && t.Type == fs.TapFSAttrChange && kind == fs.TapReadContent,
+		}
+		if ok && kind == fs.TapReadListing {
+			content.Changed = read.Changed || !read.Mode.IsDir()
+		}
+		if ok && kind == fs.TapReadContent {
+			content.Changed = read.Changed || contentDiffers(read, t)
+			content.Mode = read.Mode
+			// The mount checks that a dirty file did not change since the command started, so also not between the two.
+			content.Dirty = read.Dirty || t.Dirty
+		}
+		// The mark stays, unless the new read has local changes itself, which the mount checks in another way.
+		content.LaterDirty = ok && read.LaterDirty && !content.Dirty
+		r.reads[path] = content
+		return
+	}
+	if contentDiffers(read, t) {
+		read.Changed = true
+	}
+}
+
+// contentDiffers reports whether t shows another state than read. It compares the mode only if one of them is dirty,
+// because the content is not in the event then. A snapshot by anyone gives a dirty file its hash, and reading a file
+// through a shared mapping makes it dirty, so neither shows a change.
+func contentDiffers(read *fs.TapRead, t *fs.TapFSEntry) bool {
+	// The event of a change has the new mode. Changes of the mode of a directory do not count as writes of the command.
+	if t.Type != fs.TapFSAttrChange && t.Mode != read.Mode && !(t.Mode.IsDir() && read.Mode.IsDir()) {
+		return true
+	}
+	if read.Dirty || t.Dirty {
+		return false
+	}
+	return t.IsARI != read.IsARI || t.ARI != read.ARI || !read.Hash.Equals(t.Hash) || t.Mode.IsRegular() && t.Size != read.Size
+}
+
+// attributesDiffer compares the target of a symlink in place of its size, which is only known for sure once it is loaded.
+// The size of a dirty file is not in the event.
+func attributesDiffer(read *fs.TapRead, t *fs.TapFSEntry) bool {
+	switch {
+	case t.Mode != read.Mode:
+		return true
+	case read.Dirty || t.Dirty:
+		return false
+	case t.Mode&iofs.ModeSymlink != 0:
+		return !read.Hash.Equals(t.Hash)
+	}
+	return t.Mode.IsRegular() && t.Size != read.Size
+}
+
+// rename counts as a read of the source, because its content ends up in the result.
+func (r *tapReads) rename(t *fs.TapFSEntry) {
+	source := *t
+	if t.Mode.IsDir() {
+		// The event does not tell what is in the directory.
+		source.Dirty = true
+	}
+	r.add(t.AuxPath, &source, fs.TapReadContent)
+	r.writes[t.Path] = struct{}{}
+
+	if !t.Mode.IsDir() {
+		return
+	}
+	var moved []string
+	for path := range r.writes {
+		if below, ok := strings.CutPrefix(path, t.AuxPath+"/"); ok {
+			moved = append(moved, t.Path+"/"+below)
+		}
+	}
+	for _, path := range moved {
+		r.writes[path] = struct{}{}
+	}
+}
+
+// resolveHandler returns an event handler that adds reads and deletes to out
+// and tracks the written paths in tracker.
+func resolveHandler(out *fs.TapCmdResolvedResult, tracker *fs.TapTrack) func(t *fs.TapFSEntry) {
 	filterMap := make(map[string]struct{})
-	tracker := fs.NewTapTrack()
+	reads := &tapReads{reads: out.TapReads, writes: make(map[string]struct{})}
 
 	updateRead := func(t *fs.TapFSEntry) {
 		// Check if path already exists as a write
@@ -173,7 +310,8 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 		out.Deletes[path] = struct{}{}
 	}
 
-	eventHandler := func(t *fs.TapFSEntry) {
+	return func(t *fs.TapFSEntry) {
+		reads.process(t)
 		switch t.Type {
 		// Read events
 		case fs.TapFSOpenRead, fs.TapFSStat, fs.TapFSSymlinkRead, fs.TapFSReadDir:
@@ -191,6 +329,12 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 			filterMap[t.AuxPath] = struct{}{}
 			filterMap[t.Path] = struct{}{}
 			out.Deletes[t.AuxPath] = struct{}{}
+		case fs.TapFSLink:
+			// The hash and mode are those of the source, AuxPath
+			source := *t
+			source.Path = t.AuxPath
+			updateRead(&source)
+			updateWrite(t)
 
 		case fs.TapFSAttrChange:
 			// Add a read record and a write record
@@ -198,8 +342,13 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 			updateWrite(t)
 		}
 	}
+}
 
-	info, err := RunTap(cmd, hasher, tapPath, pidInfo, eventHandler)
+func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
+	out := fs.NewTapCmdResolvedResult()
+	tracker := fs.NewTapTrack()
+
+	info, err := RunTap(cmd, hasher, tapPath, pidInfo, resolveHandler(out, tracker))
 	if err != nil {
 		return nil, err
 	}

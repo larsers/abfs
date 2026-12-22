@@ -63,6 +63,7 @@ type MountRepoOpts struct {
 	ManifestServerPassword string
 	IsSnapshot             bool
 	FallbackToGit          bool
+	Debug                  bool
 }
 
 type mountRepoCmd struct {
@@ -404,16 +405,7 @@ func (c *mountRepoCmd) mount(ctx context.Context) error {
 			return nil
 		})
 	}
-	var args []string
-	if c.Force {
-		args = append(args, "--check-mount=force")
-	}
-	if c.RefPrefix != "" {
-		args = append(args, "--ref-prefix", c.RefPrefix)
-	}
-
-	args = append(args, c.MountPoint)
-	if err := fl.Parse(args); err != nil {
+	if err := fl.Parse(c.casfsMountArgs()); err != nil {
 		return fmt.Errorf("failed to parse mount flags: %w", err)
 	}
 
@@ -428,6 +420,20 @@ func (c *mountRepoCmd) mount(ctx context.Context) error {
 	case <-serving:
 		return nil
 	}
+}
+
+func (c *mountRepoCmd) casfsMountArgs() []string {
+	var args []string
+	if c.Force {
+		args = append(args, "--check-mount=force")
+	}
+	if c.RefPrefix != "" {
+		args = append(args, "--ref-prefix", c.RefPrefix)
+	}
+	if c.Debug {
+		args = append(args, "--debug")
+	}
+	return append(args, c.MountPoint)
 }
 
 func (c *mountRepoCmd) repoInitArgs() []string {

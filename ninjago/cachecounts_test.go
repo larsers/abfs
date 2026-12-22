@@ -254,7 +254,7 @@ func runCountBuild(t *testing.T, g *graph.Graph, cacheOff, dryRun bool) (string,
 	c.config = &Configuration{EvalNoCache: cacheOff}
 	c.dryRun = dryRun
 	c.graph = g
-	c.matchFiles = newMatchFiles("out")
+	c.matchFiles = newMatchFiles("out", false)
 	c.startHashFetchers()
 	require.NoError(t, c.collectInitialHashes())
 	c.logFile = ninjalog.New(".ninja_log")

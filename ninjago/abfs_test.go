@@ -66,7 +66,7 @@ func newTestBackend(t *testing.T, g *graph.Graph, config *Configuration, srcs ..
 	c := NewABFSBackend()
 	c.config = config
 	c.graph = g
-	c.matchFiles = newMatchFiles("out")
+	c.matchFiles = newMatchFiles("out", false)
 	c.startHashFetchers()
 	t.Cleanup(func() {
 		close(c.hashFetchC)

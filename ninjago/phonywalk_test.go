@@ -64,7 +64,7 @@ func phonyWalkRequest(t *testing.T, builds []*ninja.Build, srcs ...string) *bind
 	c := NewABFSBackend()
 	c.config = &Configuration{}
 	c.graph = g
-	c.matchFiles = newMatchFiles("out")
+	c.matchFiles = newMatchFiles("out", false)
 	c.startHashFetchers()
 	t.Cleanup(func() {
 		close(c.hashFetchC)

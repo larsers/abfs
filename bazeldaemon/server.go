@@ -1121,6 +1121,20 @@ func (s *Server) SpliceBlob(context.Context, *re.SpliceBlobRequest) (*re.SpliceB
 	return nil, status.Errorf(codes.Unimplemented, "method SpliceBlob not implemented")
 }
 
+// GetChunkMapping implements re.ContentAddressableStorageServer.
+func (s *Server) GetChunkMapping(*re.GetChunkMappingRequest, re.ContentAddressableStorage_GetChunkMappingServer) error {
+	defer NewSpan("GetChunkMapping()").End()
+
+	return status.Errorf(codes.Unimplemented, "method GetChunkMapping not implemented")
+}
+
+// RegisterChunkMapping implements re.ContentAddressableStorageServer.
+func (s *Server) RegisterChunkMapping(re.ContentAddressableStorage_RegisterChunkMappingServer) error {
+	defer NewSpan("RegisterChunkMapping()").End()
+
+	return status.Errorf(codes.Unimplemented, "method RegisterChunkMapping not implemented")
+}
+
 // Methods for ByteStream service.
 func (s *Server) Read(req *bytestream.ReadRequest, resp bytestream.ByteStream_ReadServer) (retErr error) {
 	defer NewSpan("Read(Resource=%s, Offset=%d, Limit=%d)", req.ResourceName, req.ReadOffset, req.ReadLimit).End()

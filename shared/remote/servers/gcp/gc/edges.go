@@ -36,7 +36,7 @@ type Hash = entities.Hash
 // refuses to delete while an older server may have run. Bump it when Edges or a
 // server rule the delete depends on changes, and raise RequiredVersion for the
 // types whose edges changed.
-const ExtractorVersion = 5
+const ExtractorVersion = 6
 
 // RequiredVersion returns the oldest version of the GC rules whose edges of a
 // typ object are still right.
@@ -84,6 +84,8 @@ func Edges(typ string, obj objects.Object) (edges []Hash, malformed int, err err
 		*binding.MountDetails, *binding.UnmountDetails,
 		*binding.LFSRequest, *binding.LFSResult,
 		*binding.PackFiles, *binding.ProjectStatus,
+		*binding.REAPIActionKey, *binding.REAPIActionResult,
+		*binding.REAPILookupKey, *binding.REAPILookupResult,
 		*binding.WSSnapshot, *binding.IndexSnapObject:
 		edges = slices.Clone(obj.Links())
 	default:

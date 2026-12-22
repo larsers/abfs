@@ -14,7 +14,12 @@
 
 package protocol
 
-// FeatureGCLocalWriteCheck is listed by a cacheman that keeps locally written content in
-// its cache until the server has confirmed that it holds the object. Cacheman lists it only
-// while its own config has gc-keepalive on.
-const FeatureGCLocalWriteCheck = "gc-local-write-check"
+const (
+	// FeatureGCLocalWriteCheck is listed by a cacheman that keeps locally written content in
+	// its cache until the server has confirmed that it holds the object. Cacheman lists it only
+	// while its own config has gc-keepalive on.
+	FeatureGCLocalWriteCheck = "gc-local-write-check"
+	// FeatureREAPILookupObjects is listed by a cacheman that knows the object types of REAPI
+	// lookup results, so that it can push them and find their links.
+	FeatureREAPILookupObjects = "reapi-lookup-objects"
+)

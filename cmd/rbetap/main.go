@@ -75,36 +75,44 @@ func formatSisoTapData(readsMap map[string]bindcas.CASBackendStat, writesMap map
 	return m
 }
 
-func sendRBETapDigest(client *http.Client, url string, input filesystem.RBETapDigestInput) (*filesystem.RBETapDigestResponse, error) {
+func postJSON(client *http.Client, url string, input, output any) error {
 	data, err := json.Marshal(input)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal digest request: %w", err)
+		return fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create http request: %w", err)
+		return fmt.Errorf("failed to create http request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http request to mount failed: %w", err)
+		return fmt.Errorf("http request to mount failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		buf := new(bytes.Buffer)
 		_, _ = buf.ReadFrom(resp.Body)
-		return nil, fmt.Errorf("mount endpoint returned status %d: %s", resp.StatusCode, buf.String())
+		return fmt.Errorf("mount endpoint returned status %d: %s", resp.StatusCode, buf.String())
 	}
 
-	var digestResp filesystem.RBETapDigestResponse
-	if err := json.NewDecoder(resp.Body).Decode(&digestResp); err != nil {
-		return nil, fmt.Errorf("failed to decode digest response: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
 	}
+	return nil
+}
 
-	return &digestResp, nil
+func newMountClient(socketPath string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return net.Dial("unix", socketPath)
+			},
+		},
+	}
 }
 
 func main() {
@@ -191,7 +199,14 @@ func main() {
 			os.Stderr.WriteString(resolvedTapResult.Stderr)
 		}
 
-		tapData := formatSisoTapData(resolvedTapResult.Reads, resolvedTapResult.Writes, resolvedTapResult.Deletes, absDir)
+		reads := resolvedTapResult.Reads
+		if hasREAPISocket(absMountPoint) {
+			client := newMountClient(socketPath)
+			client.Timeout = tapRecordTimeout
+			reads = sisoReads(client, stepID(tapOutput), outDirInMount(entities.OutDir, absDir, absMountPoint), resolvedTapResult)
+		}
+
+		tapData := formatSisoTapData(reads, resolvedTapResult.Writes, resolvedTapResult.Deletes, absDir)
 		var buf []byte
 		var berr error
 		if pretty {
@@ -214,13 +229,7 @@ func main() {
 
 	// Original RBE digest resolution mode (when --tap_output is not specified)
 	// 4. Create HTTP client configured for Unix domain socket
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return net.Dial("unix", socketPath)
-			},
-		},
-	}
+	client := newMountClient(socketPath)
 
 	digestInput := filesystem.RBETapDigestInput{
 		Reads:  resolvedTapResult.Reads,
@@ -230,8 +239,8 @@ func main() {
 	endpointURL := "http://unix/mnt/get-rbe-tap-digest"
 
 	// 5. Post to HTTP mount endpoint to convert Reads/Writes to SHA-256
-	digestResp, err := sendRBETapDigest(client, endpointURL, digestInput)
-	if err != nil {
+	var digestResp filesystem.RBETapDigestResponse
+	if err := postJSON(client, endpointURL, digestInput, &digestResp); err != nil {
 		log.Fatalf("Failed to resolve RBE tap digest via mount: %v\n", err)
 	}
 

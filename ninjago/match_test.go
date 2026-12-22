@@ -58,7 +58,7 @@ func TestIgnoreMatch_BuildMetadata(t *testing.T) {
 
 	c := NewABFSBackend()
 	c.config = &Configuration{OrderOnlyAsRegularInput: true}
-	c.matchFiles = newMatchFiles("out")
+	c.matchFiles = newMatchFiles("out", false)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestCleanMatch_BuildDateChanged(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewABFSBackend()
 			c.config = &Configuration{OrderOnlyAsRegularInput: true}
-			c.matchFiles = newMatchFiles("out")
+			c.matchFiles = newMatchFiles("out", false)
 			c.hashes.Put(tt.path, &HashStat{Hash: hashB, Mode: entities.FileModeRegular})
 
 			// The read was recorded with hash A; the file now has hash B.

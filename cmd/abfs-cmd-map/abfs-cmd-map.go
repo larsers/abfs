@@ -29,9 +29,9 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/maps"
-	"github.com/google/abfs/ninjago"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/envvars"
 	"github.com/google/abfs/shared/version"
 	"github.com/google/abfs/store"
 )
@@ -270,7 +270,7 @@ func (c *cmd) process(casStore entities.CASStore, input entities.Patch) (int, er
 		allowedSet[k] = struct{}{}
 	}
 	cwd, _ := os.Getwd()
-	normalEnv := ninjago.NormalizeEnvVars(os.Environ(), cwd, func(key string) bool {
+	normalEnv := envvars.NormalizeEnvVars(os.Environ(), cwd, func(key string) bool {
 		_, ok := allowedSet[key]
 		return ok
 	})

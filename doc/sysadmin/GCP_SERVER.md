@@ -9,14 +9,16 @@ The GCP server is a CAS server that keeps its data in Google Cloud instead of a 
 | Projects and refs | Spanner database (default name `cas`) |
 | Object headers and objects up to 32 KiB | Bigtable table `objects` |
 | Map results | Bigtable table `maps` |
-| The first 1 MiB of larger objects | Bigtable table `chunks` |
+| The first 1 MiB of larger objects, except files of about 2 MB or more from Remote Execution API clients, which go to Cloud Storage as a whole | Bigtable table `chunks` |
+| With `--reapi-enabled`: the Git hash and size of blobs that clients uploaded by SHA-256 | Bigtable table `sha256` |
+| With `--reapi-enabled`: the list of chunks of large files | Bigtable table `chunkmappings` |
 | The rest of larger objects | Cloud Storage bucket, in objects of 10 MiB and then 1000 MiB |
 | With garbage collection: its tables and records | see [Where the data goes](GCP_GC.md#where-the-data-goes) in the garbage collection doc |
 
 ## Limits
 
-* The server deletes nothing. Only the garbage collector in delete mode deletes objects, map rows, chunks and refs (see [Garbage collection](#garbage-collection)); without it, plan storage for growth.
-* Some content is stored but never referenced. When an upload fails after the server tried to write the object row, the server cannot tell whether the row was written, so it keeps the content. Concurrent uploads of the same object keep the content of every upload, though only one is referenced. This content is left for a later orphan sweep, which ABFS does not have yet.
+* The server deletes nothing. Only the garbage collector in delete mode deletes objects, map rows, chunks and refs (see [Garbage collection](#garbage-collection)); without it, plan storage for growth. Rows of the tables `sha256` and `chunkmappings` are never deleted. They are small and keep no object alive.
+* Some content is stored but never referenced. When an upload fails after the server tried to write the object row, the server cannot tell whether the row was written, so it keeps the content. Concurrent uploads of the same object keep the content of every upload, though only one is referenced. The same happens to some chunks when two servers cut the same large file at the same time for [remote execution](REAPI.md#remote-execution-with-buildbarn). This content is left for a later orphan sweep, which ABFS does not have yet.
 * Bigtable must be read and written through single-cluster routing: an instance with one cluster, or an app profile with single-cluster routing (`--bt-app-profile`). With multi-cluster routing a server can report objects another server has just written as missing: uploads that link them fail until the client retries, objects can be stored again, and map results can be missed. Refs are in Spanner and are not affected.
 * Map results come back oldest first by the time each server added them, so with several servers the order of results added close together follows the servers' clock skew.
 * `SHA256` and the `/mark` endpoint are not implemented.
@@ -55,7 +57,7 @@ abfs server gcp init --project <project> --instance <spanner-instance> --bucket 
 
 With `--gc`, init also creates the garbage collector resources (see [Create the resources](GCP_GC.md#create-the-resources)). Without it, init creates only the server's own resources.
 
-The server checks the same resources at startup and stops with an error that names the missing one; with `--gc` it also checks the garbage collector resources and that its app profile allows single-row transactions (see [Create the resources](GCP_GC.md#create-the-resources)).
+The server checks the same resources at startup and stops with an error that names the missing one. It checks the tables `sha256` and `chunkmappings` only with `--reapi-enabled`; with `--gc` it also checks the garbage collector resources and that its app profile allows single-row transactions (see [Create the resources](GCP_GC.md#create-the-resources)).
 
 ## Run the server
 
@@ -89,7 +91,7 @@ abfs-server --port 50051 --project <project> --instance <spanner-instance> --buc
 | `--no-link-validation`, `--no-hash-validation` | off | As for the file-based server. `--no-hash-validation` can't be combined with `--roles-file` |
 | `--http-host` | `localhost` | Address of the HTTP server (`--http-port`). Its endpoints, such as `/debug` and `/server/status`, have no authentication, and [roles](#limit-who-can-use-the-server) do not cover them. |
 
-The other flags (`--port`, TLS, `--auth-enabled`, `--auth-audience`, `--auth-agent-trust-domain`, `--auth-oidc`, `--roles-file`, `--acl-enabled`, logging) are the same as for the file-based server.
+`--reapi-enabled` makes the server a remote cache for Bazel and Buildbarn, see [REAPI.md](REAPI.md). The other flags (`--port`, TLS, `--auth-enabled`, `--auth-audience`, `--auth-agent-trust-domain`, `--auth-oidc`, `--roles-file`, `--acl-enabled`, logging) are the same as for the file-based server.
 
 In builds that export metrics with OpenTelemetry, `OTEL_METRICS_EXPORTER` chooses where the server's metrics go, as described in [OBSERVABILITY.md](OBSERVABILITY.md). Builds without that doc serve Prometheus metrics on `/metrics` of the HTTP server.
 

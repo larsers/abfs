@@ -84,7 +84,7 @@ func TestGCHooks_Heartbeat(t *testing.T) {
 	r := readServer(t, s)
 	require.Equal(s.gcHooks.server.ID, r.ID)
 	require.Equal(int64(gc.ExtractorVersion), r.Version)
-	require.Equal(int64(5), r.Version, "the version of the GC rules that rescue the request of map results")
+	require.Equal(int64(6), r.Version, "the version of the GC rules that know the REAPI types")
 	require.True(r.GC)
 	require.True(r.LinkValidation)
 	require.Equal(36*time.Hour, r.TouchInterval)

@@ -52,6 +52,7 @@ func TestConfigFromFlags(t *testing.T) {
 		"--no-object-compression",
 		"--rbe-instance", "rbe-inst",
 		"--rbe-remote", "rbe-rem",
+		"--mount-reapi",
 		"--disable-tls",
 		"--tls-server-name", "abfs.example",
 		"--eager-push",
@@ -116,6 +117,9 @@ func TestConfigFromFlags(t *testing.T) {
 
 	require.NotNil(overrides.RBERemote)
 	require.Equal("rbe-rem", *overrides.RBERemote)
+
+	require.NotNil(overrides.MountREAPI)
+	require.True(*overrides.MountREAPI)
 
 	require.NotNil(overrides.DisableTLS)
 	require.True(*overrides.DisableTLS)

@@ -46,6 +46,10 @@ type RemoteProvider interface {
 	GetObject(ctx context.Context, key Hash) (ContentReadCloser, error)
 	PutObject(ctx context.Context, key Hash, reader ContentReadCloser) error
 
+	// MapResults returns the results added for from. A server that records the
+	// use of map rows for its garbage collector records one of every row it
+	// returns, or with a context from WithMapUse only of those that the caller
+	// names.
 	MapResults(ctx context.Context, from Hash) ([]Hash, error)
 	AddMapResult(ctx context.Context, from, to Hash) error
 
@@ -72,6 +76,53 @@ func WithNoTouch(ctx context.Context) context.Context {
 func NoTouch(ctx context.Context) bool {
 	noTouch, _ := ctx.Value(noTouchKey{}).(bool)
 	return noTouch
+}
+
+type mapUseKey struct{}
+
+// MapUse records which results of a MapResults call its caller uses.
+type MapUse struct {
+	record func(to Hash)
+}
+
+// WithMapUse returns a context for one MapResults call, which then records no use of the map rows it returns, and the
+// MapUse that does. A caller that reads all results to choose one would otherwise keep the others from expiring. The
+// call still records the use of the objects, so the garbage collector keeps them while the caller reads them.
+func WithMapUse(ctx context.Context) (context.Context, *MapUse) {
+	use := &MapUse{}
+	return context.WithValue(ctx, mapUseKey{}, use), use
+}
+
+// Record records a use of the map row of the result to. It does nothing if the server records no use of map rows or has
+// recorded it already.
+func (u *MapUse) Record(to Hash) {
+	if u.record != nil {
+		u.record(to)
+	}
+}
+
+// DeferMapUse hands record to the MapUse of ctx. It returns false if ctx has none, and the server then records the use
+// of every row itself.
+func DeferMapUse(ctx context.Context, record func(to Hash)) bool {
+	use, ok := ctx.Value(mapUseKey{}).(*MapUse)
+	if ok {
+		use.record = record
+	}
+	return ok
+}
+
+type bulkContentKey struct{}
+
+// WithBulkContent returns a context whose PutObject calls store content that is too large to keep next to the metadata
+// in bulk storage from its first byte. A server without such a distinction ignores it.
+func WithBulkContent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bulkContentKey{}, true)
+}
+
+// BulkContent reports whether ctx comes from WithBulkContent.
+func BulkContent(ctx context.Context) bool {
+	bulk, _ := ctx.Value(bulkContentKey{}).(bool)
+	return bulk
 }
 
 type RemoteCloser interface {

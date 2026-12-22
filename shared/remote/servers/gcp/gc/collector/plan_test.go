@@ -105,14 +105,14 @@ func TestPlanDeletes(t *testing.T) {
 
 // A map row goes only when the cycle may delete the types of both its ends,
 // where an end without an object has no type and allows it, and one that
-// names a candidate and stays keeps that candidate. An eval row
+// names a candidate and stays keeps that candidate. An eval or REAPI row
 // past the map retention whose ends are live goes only when the cycle may
-// delete eval requests and responses. So does one whose request is live and
+// delete the types of both. So does one whose request is live and
 // whose response has no gc row.
 func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	require := require.New(t)
 	f := newStepFixture(t, 4)
-	h := testHashes(10)
+	h := testHashes(12)
 	old := f.now.Add(-1000 * time.Hour)
 	// Both ends are candidates.
 	req, resp := h[0], h[1]
@@ -137,9 +137,14 @@ func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	danglingReq, danglingResp := h[8], h[9]
 	f.object(danglingReq, "eval-request", nil)
 	f.mapRow(danglingReq, danglingResp, old)
+	// Both ends live, of a result that another one replaced.
+	actionKey, actionResult := h[10], h[11]
+	f.object(actionKey, "reapi-action-key", nil)
+	f.object(actionResult, "reapi-action-result", nil)
+	f.mapRow(actionKey, actionResult, old)
 
 	res := f.mark(nil)
-	for _, k := range []Hash{liveReq, liveResp, danglingReq} {
+	for _, k := range []Hash{liveReq, liveResp, danglingReq, actionKey, actionResult} {
 		res.live.set(res.graph.find(k))
 	}
 	eligible, lists := f.eligible(res)
@@ -156,9 +161,9 @@ func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	row := func(from, to Hash) string { return from.String() + "#" + to.String() }
 
 	p := plan(func(string) bool { return true })
-	require.ElementsMatch([]string{row(req, resp), row(outReq, outResp), row(liveReq, liveResp), row(absReq, absResp), row(danglingReq, danglingResp)}, rows(p))
+	require.ElementsMatch([]string{row(req, resp), row(outReq, outResp), row(liveReq, liveResp), row(absReq, absResp), row(danglingReq, danglingResp), row(actionKey, actionResult)}, rows(p))
 	require.Equal(int64(3), p.report.MapRows)
-	require.Equal(int64(2), p.report.ExpiredEvalMapRows)
+	require.Equal(int64(3), p.report.ExpiredMapRows)
 	require.Zero(p.report.MapRowsKeptForTypes)
 	require.Equal(int64(4), p.report.WouldDelete)
 
@@ -166,7 +171,7 @@ func TestPlanDeletes_MapRowTypes(t *testing.T) {
 	p = plan(func(t string) bool { return t == "eval-request" })
 	require.ElementsMatch([]string{row(absReq, absResp), row(danglingReq, danglingResp)}, rows(p))
 	require.Equal(int64(2), p.report.MapRowsKeptForTypes)
-	require.Equal(int64(1), p.report.ExpiredEvalMapRows)
+	require.Equal(int64(1), p.report.ExpiredMapRows)
 	outcome := func(k Hash) keyOutcome { return p.outcome[p.index(res.graph.find(k))] }
 	require.Equal(outcomeBlocked, outcome(req))
 	require.Equal(outcomeTypeNotAllowed, outcome(resp))

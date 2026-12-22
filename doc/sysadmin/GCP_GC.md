@@ -172,10 +172,19 @@ The report counts refs and roots per class, objects and edges per type with samp
 | Unmount records | `refs/abfs/unmount/...` of `abfs-meta`: the unmount details and the mount details they link | `--retention` since the ref was written |
 | Builds | `refs/abfs/build/...` and `refs/abfs/build-start/...` of `abfs-meta` | `--retention` (default `720h`) since the ref was written |
 | Eval map rows | the request and the result | `--retention` since the row was written or used |
+| REAPI map rows | the action key and every blob of an action result, or the lookup key and every output of a lookup result, with the result itself | `--retention` since the result was stored or returned. A lookup returns all results of its key, so it counts as a use of each |
 | Deep tree and digest map rows | the request and the result | while the tree of the request is reachable |
 | LFS map rows | the request and the result | always |
 | Recent objects | objects whose `abfsgc` row was written or touched within `--grace` before the snapshot | `--grace` |
 | Empty objects | the empty file and the empty directory, which every server writes at start | always |
+
+With `--reapi-enabled`, the server also holds results and blobs of [Remote Execution API clients](REAPI.md):
+
+* A result that a newer one replaced is no longer returned, so it expires.
+* Blobs that no result names, such as actions and their inputs, are kept only for `--grace` after their last use.
+* The chunks of a large file are blobs of their own and live by their own last use. The file doesn't keep them, and they don't keep the file. If a chunk is gone, the server cuts the file again when a client asks for its chunks.
+* A client can rely on an answer that a blob is present for about 82 hours at the defaults: the hold of 88 hours minus the cache TTL of the servers. Bazel relies on it for 3 hours. If you set its `--experimental_remote_cache_ttl`, keep it at a few hours, far below the hold.
+* `gc undo` restores every result that its delete records hold. A result that a newer one had replaced can then be the only one of its action and is returned again; build the action once without the cache to replace it.
 
 Map rows with request types not listed are kept. A ref past its retention is not a root, and delete mode removes it (see [Ref removal](#ref-removal)).
 
@@ -216,9 +225,9 @@ A crashed or stopped delete cycle needs no cleanup: the next cycle plans again f
 | --- | --- | --- |
 | `--expected-replicas`, `--min-replicas`, `--max-replicas` | | As in condemn mode; one of the first two is required |
 | `--delete-types` | every type | Object types, separated by commas, that the cycle may delete. Others are kept, with every object they link |
-| `--accept-mounts-without-keepalive` | off | Delete blobs, trees, and eval objects while live mounts run without `gc-keepalive`; the check then only warns |
+| `--accept-mounts-without-keepalive` | off | Delete blobs, trees, eval objects, and REAPI lookup objects while live mounts run without `gc-keepalive`; the check then only warns |
 | `--deadline` | no limit | The time from the start of the command by which the run must end, such as the `activeDeadlineSeconds` of its Kubernetes Job; longer than 10 minutes |
-| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start, and unmount refs and the eval map rows past it |
+| `--retention` | `720h` | As in the dry run; delete mode removes the build, build-start, and unmount refs and the eval and REAPI map rows past it |
 | `--gcp-client-metrics` | off | Export the client library metrics to Cloud Monitoring |
 
 Only `--delete` takes `--delete-types`, `--accept-mounts-without-keepalive`, and `--deadline`. The other modes reject them.
@@ -232,10 +241,10 @@ A cycle that runs as a Job with a deadline must write its list before the Job is
 Widen `--delete-types` from the top of the graph down, so that each stage deletes what the stage before set free. Each stage keeps the types of the stage before and adds new ones. Move to the next stage after clean cycles:
 
 1. `commit`, `tag`, `symref`, `project-status`, `pack-files`, `build-info`, `build-request`, `build-result`, `build-start`, `mount-details`, `unmount-details`, `ws-snapshot`, `index-snap-object`, `lfs-request`, `lfs-result`, `deeptree-request`, `digestmap-request`, `digestmap`;
-2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`;
+2. then also `tree`, `deeptree`, `eval-response`, `eval-request`, `env-vars`, `patch`, `reapi-action-result`, `reapi-action-key`, `reapi-lookup-result`, `reapi-lookup-key`;
 3. then also `blob`, which is every type, as without the flag.
 
-`blob`, `tree`, `eval-request`, and `eval-response` need every live mount on `gc-keepalive` with a cacheman that checks local writes (see [Client cache checks](#client-cache-checks)). A map row is deleted only when its request and its result are of allowed types, or have no `abfsgc` row.
+`blob`, `tree`, `eval-request`, `eval-response`, `reapi-lookup-key`, and `reapi-lookup-result` need every live mount on `gc-keepalive` with a cacheman that checks local writes (see [Client cache checks](#client-cache-checks)). A map row is deleted only when its request and its result are of allowed types, or have no `abfsgc` row.
 
 ### Ref removal
 
@@ -347,7 +356,7 @@ A crash, an out-of-memory kill, a preemption, a pause, or a lost touch of a serv
 
 ### Client cache checks
 
-A client cache can hold the only copy of content a client wrote, such as build outputs equal to an old, unreachable blob. A cacheman with `gc-keepalive` keeps such content out of eviction until a server confirms it holds the object, and pushes it when the server lacks it. When `--delete-types` allows blobs, trees, eval requests, or eval responses, a delete cycle refuses its deletes while:
+A client cache can hold the only copy of content a client wrote, such as build outputs equal to an old, unreachable blob. A cacheman with `gc-keepalive` keeps such content out of eviction until a server confirms it holds the object, and pushes it when the server lacks it. When `--delete-types` allows blobs, trees, eval requests, eval responses, or REAPI lookup keys or results, a delete cycle refuses its deletes while:
 
 * a live mount runs without `gc-keepalive`, or with one of its intervals `0` (`live_mounts.without_keepalive`). Turn `gc-keepalive` on as step 4 of [Enable garbage collection](#enable-garbage-collection) says. `--accept-mounts-without-keepalive` turns this check into a warning, and content that such mounts wrote and their cache evicted is then lost once deleted;
 * a live mount with `gc-keepalive` runs with a cacheman that does not check local writes (`live_mounts.without_local_write_check`): an older cacheman, or one started with `gc-keepalive` off. Upgrade cacheman or restart it with `gc-keepalive` on, then restart the mount;
@@ -425,6 +434,7 @@ Bigtable backups play no part in this. They are disaster recovery for the loss o
 
 * Run `init --gc` of the new release before you start its servers.
 * Use the same or a newer release for the collector than for the servers. An `abfsgc` row with an object type the collector does not know, or with newer edge rules, stops the condemn.
+* Upgrade all servers and the collector before clients store objects of a type the old release does not know, such as `reapi-lookup-key` and `reapi-lookup-result`. A GCP server refuses an object of an unknown type, also without `--gc`.
 * Each server records the version of the GC rules it follows in its heartbeat row. A collector refuses to delete while a server of a lower version may have run within the grace, and does not complete its list while such a server may have run within the grace before its snapshot. So after an upgrade that raises the version, deletes start once no server of an older version ran within the grace and a list completed after that has passed its hold.
 * When a release raises the edge rules of an object type, the dry run counts the old rows in `objects.outdated_rows` and warns about each server that still writes them. Run `gc backfill` again once the last server is upgraded. It rewrites only the rows of the types whose rules changed.
 * Raise `--grace` only with care. Run condemn cycles instead of delete cycles until the increase has passed since the last cycle with the old grace, since a delete cycle with a larger grace needs heartbeat rows that earlier cycles may have removed. Lowering it needs no wait.

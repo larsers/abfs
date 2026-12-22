@@ -80,7 +80,7 @@ func newFreshOutBackend() *ABFSBackend {
 	c := NewABFSBackend()
 	c.config = &Configuration{}
 	c.outDir = "out"
-	c.matchFiles = newMatchFiles(c.outDir)
+	c.matchFiles = newMatchFiles(c.outDir, false)
 	c.graph = &graph.Graph{Targets: xxmap.NewStringMap[*graph.Node]()}
 	return c
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/reapi"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
@@ -85,8 +86,9 @@ func (s *keyServer) RoundTrip(*http.Request) (*http.Response, error) {
 // roleClient calls a GCP server with a roles file over gRPC.
 type roleClient struct {
 	*abfsgrpc.PBClient
-	t   *testing.T
-	key *rsa.PrivateKey
+	conn *grpc.ClientConn
+	t    *testing.T
+	key  *rsa.PrivateKey
 }
 
 func newRoleClient(t *testing.T, s *GCPServer) *roleClient {
@@ -108,9 +110,11 @@ func newRoleClient(t *testing.T, s *GCPServer) *roleClient {
 		AuthEnabled:   true,
 		AuthAudiences: []string{"a"},
 		Roles:         roles,
+		MethodRoles:   reapi.MethodRoles,
 	})
 	http.DefaultTransport = oldTransport
 	require.NoError(err)
+	reapi.New(s, s, s).Register(srv)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(err)
 	go func() { _ = srv.Serve(lis) }()
@@ -118,7 +122,7 @@ func newRoleClient(t *testing.T, s *GCPServer) *roleClient {
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return &roleClient{PBClient: abfsgrpc.NewPBClient(pb.NewABFSClient(conn)), t: t, key: key}
+	return &roleClient{PBClient: abfsgrpc.NewPBClient(pb.NewABFSClient(conn)), conn: conn, t: t, key: key}
 }
 
 // as returns the context for a call of the user.

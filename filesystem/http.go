@@ -74,6 +74,7 @@ func (a *HTTP) CreateRouter(prefix string) *mux.Router {
 	r.HandleFunc(prefix+"/get-rbe-tap-digest", a.handleGetRBETapDigest).Methods("POST")
 	r.HandleFunc(prefix+"/load-tree-digest-map", a.handleLoadTreeDigestMap).Methods("POST")
 	r.HandleFunc(prefix+"/add-digest-map-entries", a.handleAddDigestMapEntries).Methods("POST")
+	r.HandleFunc(prefix+"/tap-record", a.handleTapRecord).Methods("POST")
 
 	return r
 }
@@ -433,11 +434,11 @@ func (a *HTTP) handleSetRBEDigests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Errors of single files are reported by path with status 200, so that the
+	// client can still use the other files of the batch.
 	errs := a.mnt.SetRBEDigests(r.Context(), goCount, input.Digests)
 	if len(errs) > 0 {
-		w.WriteHeader(http.StatusInternalServerError)
 		WriteJson(w, errs)
-		return
 	}
 }
 
@@ -652,4 +653,46 @@ func (a *HTTP) handleAddDigestMapEntries(w http.ResponseWriter, r *http.Request)
 
 	a.mnt.AddDigestMapEntries(input.Entries)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (a *HTTP) handleTapRecord(w http.ResponseWriter, r *http.Request) {
+	if a.mnt.TapRecords() == nil {
+		http.NotFound(w, r)
+		return
+	}
+	// The step belongs to a build that does not use the mount as its cache, so its own cache needs every read.
+	if !a.mnt.TapRecords().HasClient(peerPID(r.Context())) {
+		WriteJson(w, &TapRecordResponse{All: true})
+		return
+	}
+
+	goCount := a.getGoRoutineCount()
+	defer a.reqCount.Add(-1)
+	if err := a.sema.Acquire(r.Context(), goCount); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprintf(w, "Failed to lock resources")
+		return
+	}
+	defer a.sema.Release(goCount)
+
+	var input TapRecordInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, "expected json request body for AddTapRecord: %s\n", err)
+		return
+	}
+
+	resp, err := a.mnt.AddTapRecord(r.Context(), &input)
+	if err != nil {
+		log.Printf("Failed to add the tap record of step %q: %v", input.ID, err)
+		code := http.StatusInternalServerError
+		if errors.Is(err, errInvalidTapRecord) {
+			code = http.StatusBadRequest
+		}
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, "error adding tap record: %s\n", err)
+		return
+	}
+
+	WriteJson(w, resp)
 }

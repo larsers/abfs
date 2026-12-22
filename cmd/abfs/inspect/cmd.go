@@ -223,7 +223,8 @@ func (c *inspectCmd) inspectObject(ctx context.Context, h entities.Hash) error {
 		binding.ObjectTypeDeepTreeRequest, binding.ObjectTypeBuildRequest, binding.ObjectTypeBuildResult,
 		binding.ObjectTypePackFiles, binding.ObjectTypeLFSRequest, binding.ObjectTypeLFSResult,
 		binding.ObjectTypeProjectStatus, binding.ObjectTypeWSSnapshot,
-		binding.ObjectTypeDigestMap, binding.ObjectTypeDigestMapRequest:
+		binding.ObjectTypeDigestMap, binding.ObjectTypeDigestMapRequest,
+		binding.ObjectTypeREAPILookupKey, binding.ObjectTypeREAPILookupResult:
 
 		if err := c.prettyPrintJSON(rest, h, t); err != nil {
 			return err

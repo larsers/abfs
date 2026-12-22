@@ -308,6 +308,14 @@ func (a *ABFS) Serve(ctx context.Context) (err error) {
 		w.WriteHeader(http.StatusOK)
 	}).Methods("PUT")
 
+	if a.MountREAPI {
+		stop, err := daemon.StartREAPI(ctx, a.MountInfo, a.MountPoint, a.mnt, a.store)
+		if err != nil {
+			return err
+		}
+		a.addCleanup(stop)
+	}
+
 	socketPath := path.Join(a.MountPoint, entities.ABFSSocketFileName)
 	go func() {
 		err := a.listenUnixSocket(socketPath)
@@ -611,7 +619,8 @@ func (a *ABFS) listenUnixSocket(p string) error {
 	}
 	server := daemon.SelfStoppingServer{
 		Server: http.Server{
-			Handler: http.DefaultServeMux,
+			Handler:     http.DefaultServeMux,
+			ConnContext: filesystem.ConnContext,
 		},
 		Done:       make(chan struct{}),
 		SocketPath: p,

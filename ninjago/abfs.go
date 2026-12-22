@@ -46,6 +46,7 @@ import (
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/envvars"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/store"
 )
@@ -186,7 +187,7 @@ func (c *ABFSBackend) Init(params *ninjaruntime.RunParameters, cmd *string, args
 	c.abfs = abfs
 	c.store = abfs.Store()
 
-	envVars := NormalizedEnvVars()
+	envVars := envvars.NormalizedEnvVars()
 	envVarsHash, err := abfs.StoreEnvVars(envVars)
 	if err != nil {
 		return fmt.Errorf("failed to store env-vars: %w", err)
@@ -264,7 +265,7 @@ var ninjaBuildRegex = regexp.MustCompile(`/soong/build[^/]*\.ninja$`)
 // GraphLoaded implements backends.Backend.
 func (c *ABFSBackend) GraphLoaded(g *graph.Graph) error {
 	c.outDir = g.BuildDir
-	c.matchFiles = newMatchFiles(c.outDir)
+	c.matchFiles = newMatchFiles(c.outDir, c.config.IgnoreSoongEnvAvail)
 
 	for s := range skipTargets {
 		delete(skipTargets, s)

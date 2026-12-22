@@ -84,6 +84,9 @@ func (c *Config) Validate() error {
 			return errors.New("RBE remote address must be provided if RBE is enabled as CAS. Use the --rbe-remote flag or the 'rbe-remote' field in the config file")
 		}
 	}
+	if c.MountREAPI && c.RBERemote != "" {
+		return errors.New("mount-reapi cannot be combined with rbe-remote")
+	}
 
 	return nil
 }

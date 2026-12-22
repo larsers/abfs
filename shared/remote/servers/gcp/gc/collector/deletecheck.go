@@ -41,7 +41,12 @@ const (
 )
 
 // clientWrittenTypes are the types of which a client cache may hold the only copy.
-var clientWrittenTypes = []string{string(entities.ObjectTypeBlob), string(gitobjects.ObjectTypeDir), string(binding.ObjectTypeEvalRequest), string(binding.ObjectTypeEvalResponse)}
+// Only servers create the key and the result of a REAPI action.
+var clientWrittenTypes = []string{
+	string(entities.ObjectTypeBlob), string(gitobjects.ObjectTypeDir),
+	string(binding.ObjectTypeEvalRequest), string(binding.ObjectTypeEvalResponse),
+	string(binding.ObjectTypeREAPILookupKey), string(binding.ObjectTypeREAPILookupResult),
+}
 
 // DeleteReport reports the delete step of a cycle.
 type DeleteReport struct {
@@ -99,7 +104,7 @@ func deleteBlockers(r *Report, ev *deleteEvidence, o *DeleteOpts) (reasons, warn
 	if o.allowsClientWrittenTypes() {
 		m := &r.LiveMounts
 		if m.WithoutKeepAlive > 0 {
-			msg := fmt.Sprintf("%d live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree or eval object they wrote%s", m.WithoutKeepAlive, mountSamples(m, "without_keepalive"))
+			msg := fmt.Sprintf("%d live mounts run without the GC keep-alive, so their caches may hold the only copy of a blob, tree, eval or REAPI lookup object they wrote%s", m.WithoutKeepAlive, mountSamples(m, "without_keepalive"))
 			if o.AcceptMountsWithoutKeepAlive {
 				warnings = append(warnings, msg)
 			} else {

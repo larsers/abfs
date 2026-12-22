@@ -16,6 +16,8 @@ package main
 
 import (
 	"log"
+	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	"github.com/google/abfs/cmd/abfs/cat"
 	"github.com/google/abfs/cmd/abfs/completion"
 	"github.com/google/abfs/cmd/abfs/config"
+	credentialhelper "github.com/google/abfs/cmd/abfs/credential-helper"
 	"github.com/google/abfs/cmd/abfs/deeptree"
 	"github.com/google/abfs/cmd/abfs/diags"
 	"github.com/google/abfs/cmd/abfs/diff"
@@ -188,6 +191,10 @@ func main() {
 
 	if expired() {
 		log.Fatal("The binary time allotment has elapsed")
+	}
+
+	if filepath.Base(os.Args[0]) == credentialhelper.Name {
+		os.Exit(credentialhelper.Main())
 	}
 
 	r := populateRootABFSCommands()

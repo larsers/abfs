@@ -81,3 +81,21 @@ func TestMarker_MapsAndDanglingTargets(t *testing.T) {
 	require.Equal(&MapCounts{Rows: 1, Expired: 1}, counts[MapEval])
 	require.Zero(m.live.count())
 }
+
+// Of two results of one action or lookup, the row that was not used since the
+// map retention keeps neither its result nor its blob.
+func TestMarker_REAPIRowsExpire(t *testing.T) {
+	for _, types := range [][2]string{{"reapi-action-key", "reapi-action-result"}, {"reapi-lookup-key", "reapi-lookup-result"}} {
+		t.Run(types[0], func(t *testing.T) {
+			require := require.New(t)
+			g := testGraph([]string{types[0], types[1], "blob", types[1], "blob"},
+				map[uint32][]uint32{1: {0, 2}, 3: {0, 4}})
+			m := newMarker(g, 5)
+			counts := m.markMaps(g, [][]mapRow{{{from: 0, to: 1, time: 100}, {from: 0, to: 3, time: 300}}}, 200)
+			require.Equal(map[MapClass]*MapCounts{MapREAPI: {Rows: 2, Live: 1, Expired: 1}}, counts)
+			for id, want := range []bool{true, false, false, true, true} {
+				require.Equal(want, m.live.has(uint32(id)), id)
+			}
+		})
+	}
+}
