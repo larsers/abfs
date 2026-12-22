@@ -37,30 +37,63 @@ type issuer struct {
 	audiences []string
 	acceptAny bool
 	keys      *keySet
+	// readAgain reads the metadata again before it is an hour old. It is nil if the metadata is fixed.
+	readAgain func(context.Context) (providerMetadata, error)
 	// user returns the user of a token whose signature, issuer, time and audience are right.
 	user func(token *oidc.IDToken, claims map[string]any) (remote.User, error)
 }
 
 // verify returns a valid token. The error is a *keyFetchError if the signature can't be checked now.
 func (i *issuer) verify(ctx context.Context, token string) (*oidc.IDToken, error) {
-	algs := goOIDCAlgs
+	var idToken *oidc.IDToken
 	metadata, err := i.keys.metadata(ctx)
-	if err == nil {
-		algs = metadata.algs
-		keys := &callKeySet{keys: i.keys, url: metadata.keysURL}
-		idToken, verifyErr := i.verifyClaims(ctx, token, keys, newConfig(algs))
-		if keys.fetchErr == nil {
-			return idToken, verifyErr
-		}
-		err = keys.fetchErr
+	hasMetadata := err == nil
+	if hasMetadata {
+		idToken, err = i.verifyWith(ctx, token, metadata)
 	}
-	// The token can't be accepted now, but it can still be invalid for another reason.
-	unsigned := newConfig(algs)
+	if err == nil {
+		return idToken, nil
+	}
+
+	var fetchErr *keyFetchError
+	isFetchErr := errors.As(err, &fetchErr)
+	if !isFetchErr && i.readAgain == nil {
+		return nil, err
+	}
+	unsigned := newConfig(goOIDCAlgs)
 	unsigned.InsecureSkipSignatureCheck = true
 	if _, claimsErr := i.verifyClaims(ctx, token, nil, unsigned); claimsErr != nil {
-		return nil, claimsErr
+		if isFetchErr {
+			// The token can't be accepted now, but it is invalid for another reason.
+			return nil, claimsErr
+		}
+		return nil, err
 	}
-	return nil, err
+	if !hasMetadata || i.readAgain == nil {
+		return nil, err
+	}
+
+	// Only the signature or its algorithm is wrong. The provider can have changed its metadata.
+	changed, readErr := i.readAgain(ctx)
+	if readErr != nil {
+		if isFetchErr {
+			return nil, err
+		}
+		return nil, readErr
+	}
+	if changed.equal(metadata) {
+		return nil, err
+	}
+	return i.verifyWith(ctx, token, changed)
+}
+
+func (i *issuer) verifyWith(ctx context.Context, token string, metadata providerMetadata) (*oidc.IDToken, error) {
+	keys := &callKeySet{keys: i.keys, metadata: metadata}
+	idToken, err := i.verifyClaims(ctx, token, keys, newConfig(metadata.algs))
+	if keys.fetchErr != nil {
+		return nil, keys.fetchErr
+	}
+	return idToken, err
 }
 
 func newConfig(algs []string) *oidc.Config {

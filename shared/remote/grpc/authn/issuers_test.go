@@ -404,6 +404,133 @@ func TestLoginServiceMovesKeys(t *testing.T) {
 	})
 }
 
+// The users get tokens with the new key as soon as the service has changed.
+func TestLoginServiceChangesBeforeNextRead(t *testing.T) {
+	const moved = "https://keys.example.com/v2"
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	es256 := []string{"ES256"}
+	for _, tc := range []struct {
+		name    string
+		changes claims
+		keysURL string
+		ec      bool
+		oldGone bool
+		wait    time.Duration
+	}{
+		{name: "key address", changes: claims{"jwks_uri": moved}, keysURL: moved, wait: fetchInterval},
+		{name: "key address, nothing at the old one", changes: claims{"jwks_uri": moved}, keysURL: moved, oldGone: true, wait: fetchInterval},
+		{name: "algorithm", changes: claims{"id_token_signing_alg_values_supported": es256}, keysURL: testLoginKeys, ec: true, wait: fetchInterval},
+		{name: "both", changes: claims{"jwks_uri": moved, "id_token_signing_alg_values_supported": es256}, keysURL: moved, ec: true, wait: fetchInterval},
+		// The keys are 10 seconds old then, and the document 30.
+		{name: "key address, soon after a fetch of the keys", changes: claims{"jwks_uri": moved}, keysURL: moved, wait: 10 * time.Second},
+		{name: "algorithm, soon after a fetch of the keys", changes: claims{"id_token_signing_alg_values_supported": es256}, keysURL: testLoginKeys, ec: true, wait: 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				captureLog(t)
+				a, web := newMultiIssuer(t, testAudience)
+				goodKeys := web.answers[testLoginKeys]
+				web.answers[testLoginKeys] = outage
+				requireRefused(t, a, newToken(t, loginKey, loginClaims(nil)), codes.Unavailable, "identity provider unavailable")
+				web.answers[testLoginKeys] = goodKeys
+				time.Sleep(fetchInterval - 10*time.Second)
+				_, err := a.authenticate(withToken(newToken(t, loginKey, loginClaims(nil))))
+				require.NoError(t, err)
+				require.Equal(t, 1, web.fetches[testDiscovery])
+
+				time.Sleep(tc.wait)
+				if tc.oldGone {
+					web.answers[testLoginKeys] = outage
+				}
+				web.answers[testDiscovery] = answerWith(http.StatusOK, discoveryDocument(t, tc.changes))
+				web.answers[tc.keysURL] = answerWithKey(key2.priv.Public(), key2.id, "RS256")
+				token := newToken(t, key2, loginClaims(nil))
+				if tc.ec {
+					web.answers[tc.keysURL] = answerWithKey(ec.Public(), "ec", "ES256")
+					token = signedBy(t, ec, "ec", "ES256", token)
+				}
+				// The second result is from the cache.
+				for range 2 {
+					_, err = a.authenticate(withToken(token))
+					require.NoError(t, err)
+				}
+				require.Equal(t, 2, web.fetches[testDiscovery])
+			})
+		})
+	}
+}
+
+func TestLoginServiceBadTokens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		captureLog(t)
+		a, web := newMultiIssuer(t, testAudience)
+		ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		requireGood := func() {
+			t.Helper()
+			_, err := a.authenticate(withToken(newToken(t, loginKey, loginClaims(nil))))
+			require.NoError(t, err)
+		}
+		for want := 1; want <= 3; want++ {
+			for range 10 {
+				requireRefused(t, a, newToken(t, key2, loginClaims(nil)), codes.Unauthenticated, "failed to verify")
+				requireRefused(t, a, signedBy(t, ec, "ec", "ES256", newToken(t, key2, loginClaims(nil))), codes.Unauthenticated, "unexpected signature algorithm")
+			}
+			requireGood()
+			require.Equal(t, want, web.fetches[testDiscovery])
+			require.Equal(t, want, web.fetches[testLoginKeys])
+			time.Sleep(fetchInterval)
+		}
+
+		// A new document can't help these.
+		requireRefused(t, a, signedBy(t, ec, "ec", "ES256", newToken(t, key2, loginClaims(claims{"exp": 1}))), codes.Unauthenticated, "unexpected signature algorithm")
+		require.Equal(t, 3, web.fetches[testDiscovery])
+
+		// The token can be from a changed service, and the server can't find out now.
+		good := web.answers[testDiscovery]
+		web.answers[testDiscovery] = outage
+		token := newToken(t, key2, loginClaims(nil))
+		for range 10 {
+			requireRefused(t, a, token, codes.Unavailable, "identity provider unavailable")
+		}
+		require.Nil(t, a.cache.Get(cacheKey(token)))
+		require.Equal(t, 4, web.fetches[testDiscovery])
+		requireGood()
+		web.answers[testDiscovery] = good
+		time.Sleep(fetchInterval)
+		requireRefused(t, a, token, codes.Unauthenticated, "failed to verify")
+		requireGood()
+
+		requireRefused(t, a, newToken(t, key2, agentClaims(nil)), codes.Unauthenticated, "failed to verify")
+		require.Equal(t, 1, web.fetches[testAgentIssuer+"/openid/jwks"])
+	})
+}
+
+func TestLoginServiceMovesToBrokenAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		captureLog(t)
+		a, web := newMultiIssuer(t, testAudience)
+		_, err := a.authenticate(withToken(newToken(t, loginKey, loginClaims(nil))))
+		require.NoError(t, err)
+
+		const moved = "https://keys.example.com/v2"
+		time.Sleep(fetchInterval)
+		web.answers[testDiscovery] = answerWith(http.StatusOK, discoveryDocument(t, claims{"jwks_uri": moved}))
+		web.answers[moved] = outage
+		token := newToken(t, key2, loginClaims(nil))
+		requireRefused(t, a, token, codes.Unavailable, "identity provider unavailable")
+		_, err = a.authenticate(withToken(newToken(t, loginKey, loginClaims(nil))))
+		require.NoError(t, err, "with the previous keys")
+		require.Equal(t, 1, web.fetches[moved])
+
+		web.answers[moved] = answerWithKey(key2.priv.Public(), key2.id, "RS256")
+		time.Sleep(fetchInterval)
+		_, err = a.authenticate(withToken(token))
+		require.NoError(t, err)
+	})
+}
+
 func TestIssuerURLWithSlash(t *testing.T) {
 	captureLog(t)
 	a, web := newMultiIssuer(t, testAudience)

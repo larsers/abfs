@@ -53,8 +53,8 @@ const (
 	// clockSkew is the difference to allow between the clocks of an identity provider and the server.
 	clockSkew = time.Minute
 
-	// checkTimeout leaves time for two fetches that run into their own timeout.
-	checkTimeout = 2*fetchTimeout + 5*time.Second
+	// checkTimeout leaves time for three fetches that run into their own timeout.
+	checkTimeout = 3*fetchTimeout + 5*time.Second
 
 	// maxTokenSize is several times the size of a usual ID token. gRPC accepts headers of 16 MiB,
 	// and the error for an invalid token, which is cached, can contain parts of it.

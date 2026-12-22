@@ -118,11 +118,13 @@ func checkIssuerURL(issuer string) error {
 
 // addLoginService accepts the people who log in at a company login service.
 func (a *authenticator) addLoginService(service LoginService, transport http.RoundTripper) {
+	d := newDiscovery(service.Issuer, transport)
 	a.issuers[service.Issuer] = &issuer{
 		url: service.Issuer,
 		// Never acceptAny: another application of the company has tokens of the same users.
 		audiences: []string{service.ClientID},
-		keys:      newKeySet(service.Issuer, newDiscovery(service.Issuer, transport).get, transport, goOIDCAlgs...),
+		keys:      newKeySet(service.Issuer, d.get, transport, goOIDCAlgs...),
+		readAgain: d.readAgain,
 		user:      service.user,
 	}
 	for _, domain := range service.Domains {

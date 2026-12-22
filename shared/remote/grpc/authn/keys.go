@@ -75,6 +75,12 @@ func (e *keyFetchError) Unwrap() error {
 type providerMetadata struct {
 	keysURL string
 	algs    []string
+	// read is when the metadata was read. It is zero if the metadata is fixed.
+	read time.Time
+}
+
+func (m providerMetadata) equal(other providerMetadata) bool {
+	return m.keysURL == other.keysURL && slices.Equal(m.algs, other.algs)
 }
 
 // fixedMetadata is for a provider whose metadata is known without a request.
@@ -88,12 +94,13 @@ func fixedMetadata(keysURL string, algs ...string) func(context.Context) (provid
 // meets one that it does not know, so it is replaced regularly to forget the keys that were withdrawn.
 type keySet struct {
 	// metadata returns a *keyFetchError if it can't get the metadata now.
-	metadata  func(context.Context) (providerMetadata, error)
-	transport *keyTransport
+	metadata func(context.Context) (providerMetadata, error)
 
-	mu      sync.Mutex
-	remote  *oidc.RemoteKeySet
-	url     string
+	mu        sync.Mutex
+	transport *keyTransport
+	remote    *oidc.RemoteKeySet
+	// used is the metadata that remote was made for.
+	used    providerMetadata
 	created time.Time
 }
 
@@ -105,23 +112,31 @@ func newKeySet(issuer string, metadata func(context.Context) (providerMetadata, 
 	}}
 }
 
-func (k *keySet) current(url string) *oidc.RemoteKeySet {
+// current returns the keys to use, and the transport that fetches them. A call that still has older
+// metadata than another one gets the keys of the newer metadata.
+func (k *keySet) current(metadata providerMetadata) (*oidc.RemoteKeySet, *keyTransport) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.remote == nil || k.url != url || time.Since(k.created) >= keySetLifetime {
+	changed := k.remote != nil && !metadata.equal(k.used) && metadata.read.After(k.used.read)
+	if changed {
+		k.transport = k.transport.next()
+	}
+	if k.remote == nil || changed {
+		k.used = metadata
+	}
+	if k.remote == nil || changed || time.Since(k.created) >= keySetLifetime {
 		ctx := oidc.ClientContext(context.Background(), &http.Client{Transport: k.transport})
-		k.remote = oidc.NewRemoteKeySet(ctx, url)
-		k.url = url
+		k.remote = oidc.NewRemoteKeySet(ctx, k.used.keysURL)
 		k.created = time.Now()
 	}
-	return k.remote
+	return k.remote, k.transport
 }
 
 // callKeySet is the key set of a single oidc.IDTokenVerifier.Verify call. Verify does not wrap
 // the error of the key set, so the caller finds it here.
 type callKeySet struct {
-	keys *keySet
-	url  string
+	keys     *keySet
+	metadata providerMetadata
 	// fetchErr is set if the signature could not be verified, and the reason may be that the
 	// keys are missing or old.
 	fetchErr *keyFetchError
@@ -131,15 +146,16 @@ var _ oidc.KeySet = (*callKeySet)(nil)
 
 // VerifySignature implements oidc.KeySet.
 func (c *callKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
-	payload, err := c.keys.current(c.url).VerifySignature(ctx, jwt)
+	keys, transport := c.keys.current(c.metadata)
+	payload, err := keys.VerifySignature(ctx, jwt)
 	if err == nil {
 		return payload, nil
 	}
-	c.fetchErr = c.keys.transport.lastError()
+	c.fetchErr = transport.lastError()
 	// RemoteKeySet wraps the errors of getting the keys, such as a key that it can't decode. The
 	// error for a wrong signature has nothing to unwrap.
 	if c.fetchErr == nil && errors.Unwrap(err) != nil {
-		c.fetchErr = &keyFetchError{c.keys.transport.what, err}
+		c.fetchErr = &keyFetchError{transport.what, err}
 	}
 	return nil, err
 }
@@ -159,6 +175,14 @@ type keyTransport struct {
 	err       *keyFetchError
 	body      []byte
 	fetched   time.Time
+}
+
+// next returns a transport for changed metadata. It can fetch at once, and until that succeeds, it has
+// the last good response of t.
+func (t *keyTransport) next() *keyTransport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return &keyTransport{base: t.base, what: t.what, check: t.check, body: t.body, fetched: t.fetched}
 }
 
 // RoundTrip implements http.RoundTripper.

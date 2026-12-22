@@ -76,6 +76,23 @@ func (d *discovery) get(ctx context.Context) (providerMetadata, error) {
 	if recent {
 		return metadata, nil
 	}
+	return d.read(ctx)
+}
+
+// readAgain is for a token that does not fit the current document. The limit on fetches holds here too.
+func (d *discovery) readAgain(ctx context.Context) (providerMetadata, error) {
+	metadata, err := d.read(ctx)
+	if err != nil {
+		return providerMetadata{}, err
+	}
+	if err := d.transport.lastError(); err != nil {
+		// This is the previous document, which stays in use for other tokens.
+		return providerMetadata{}, err
+	}
+	return metadata, nil
+}
+
+func (d *discovery) read(ctx context.Context) (providerMetadata, error) {
 	done := d.flights.DoChan("", func() (any, error) { return d.fetch() })
 	select {
 	case <-ctx.Done():
@@ -103,8 +120,9 @@ func (d *discovery) fetch() (providerMetadata, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.metadata = metadata
 	d.created = time.Now()
+	metadata.read = d.created
+	d.metadata = metadata
 	return metadata, nil
 }
 
