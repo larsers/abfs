@@ -37,6 +37,9 @@ import (
 // maxTreeSize limits the messages that describe an output directory, which the server reads into memory.
 const maxTreeSize = 64 << 20
 
+// defaultMaxReceive is the size of the messages that a gRPC client accepts by default.
+const defaultMaxReceive = 4 << 20
+
 // actionKey returns the key of an action and its digest function, which the digests in its result share.
 func (s *Server) actionKey(instance string, function re.DigestFunction_Value, action *re.Digest) (*binding.REAPIActionKey, re.DigestFunction_Value, error) {
 	d, err := s.parseDigest(function, action)
@@ -186,6 +189,11 @@ func (s *Server) UpdateActionResult(ctx context.Context, req *re.UpdateActionRes
 	}
 	if err := s.storeResult(ctx, key, req.ActionResult, content, blobs); err != nil {
 		return nil, toStatus(err)
+	}
+	// The worker of Buildbarn can't receive more than this. It would take the refused answer for a failed upload and run
+	// the action again. It ignores the content, as Bazel does.
+	if len(content) > defaultMaxReceive {
+		return &re.ActionResult{}, nil
 	}
 	return req.ActionResult, nil
 }

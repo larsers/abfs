@@ -170,7 +170,7 @@ func TestServe_REAPILargeResult(t *testing.T) {
 	_, port, err := net.SplitHostPort(addr)
 	require.NoError(err)
 	serve(t, inmemory.New(), "--reapi-enabled", "--port", port)
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(err)
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -184,9 +184,10 @@ func TestServe_REAPILargeResult(t *testing.T) {
 	require.Greater(proto.Size(result), 4<<20)
 	cache := re.NewActionCacheClient(conn)
 	action := gitSHA1Digest("action")
+	// This client accepts answers of up to 4 MiB, as the worker of Buildbarn.
 	_, err = cache.UpdateActionResult(ctx, &re.UpdateActionResultRequest{ActionDigest: action, ActionResult: result, DigestFunction: re.DigestFunction_GITSHA1}, grpc.WaitForReady(true))
 	require.NoError(err)
-	stored, err := cache.GetActionResult(ctx, &re.GetActionResultRequest{ActionDigest: action, DigestFunction: re.DigestFunction_GITSHA1})
+	stored, err := cache.GetActionResult(ctx, &re.GetActionResultRequest{ActionDigest: action, DigestFunction: re.DigestFunction_GITSHA1}, grpc.MaxCallRecvMsgSize(64<<20))
 	require.NoError(err)
 	require.Len(stored.OutputFiles, len(result.OutputFiles))
 }
