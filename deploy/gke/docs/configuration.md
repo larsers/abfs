@@ -18,6 +18,7 @@ Set each pair together; the chart cannot read the KCC objects.
 | `settings.yaml` `proxySubnetRange`, or the network's existing proxy-only subnet | `172.16.0.0/23` | `networkPolicy.proxyOnlySubnetCidr` |
 | `settings.yaml` `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`, `spannerProcessingUnits` | `1`, `3`, `60`, `100` | none; `make check` refuses maxNodes above 10 x minNodes, cpuTarget outside 10 to 80 and invalid processing units ([sizing](sizing.md#backend)) |
 | component `links-content` (`roles/iam.serviceAccountTokenCreator` of `abfs-server` on itself) | | `server.linksContent.enabled` |
+| component `google-login` (IAMServiceAccounts `abfs-cacheman`, `abfs-build`, `abfs-pusher`, `abfs-bootstrap`) | | `googleLogin.enabled`; the names are fixed, the project is `backend.project`, and the first two are bound to the namespace `abfs-ci` |
 | IAMServiceAccount `abfs-server` (base) | `abfs-server@example-project.iam.gserviceaccount.com` | `server.gcpServiceAccount`; empty means this name |
 | IAMServiceAccount `abfs-nodes` (base) | `abfs-nodes@example-project.iam.gserviceaccount.com` | `computeClasses.nodeServiceAccount` |
 | ComputeAddress `abfs-gateway` (base) | `abfs-gateway` | `gateway.addressName` |
@@ -114,7 +115,7 @@ The server listens on 50051 (gRPC, plaintext h2c) and serves HTTP debug endpoint
 | --- | --- | --- |
 | `gateway.className` | `gke-l7-rilb` | Regional internal Application Load Balancer |
 | `gateway.addressName` | `abfs-gateway` | Name of the KCC ComputeAddress, the one of the KCC base |
-| `gateway.vip` | `""` (required) | IP of that address. Pushers, cacheman and build pods use `<vip>:50051`. |
+| `gateway.vip` | `""` (required) | IP of that address. Pushers, cacheman and build pods use `<vip>:50051`, or `<vip>:443` with [`googleLogin`](#googlelogin). |
 | `gateway.connections` | `4` | cacheman and the pushers list `<vip>:50051` this many times in `--remote-servers` (with as many tunnel ports of 0) and spread object keys over the connections; refs and a few calls stay on the first. One Gateway proxy serves each connection, about 1,400 requests/s and 18 MB/s. N = max(ceil(node peak req/s / 1,400), ceil(node peak bytes/s / 18 MB/s)) plus a margin; a cold node needs 2 ([sizing](sizing.md#gateway)). The bootstrap Job and the Helm test use one connection. |
 | `gateway.timeoutSec` | `600` | Backend timeout, for the longest single `GetObject` or `PutObject` stream |
 | `gateway.drainingTimeoutSec` | `60` | Connection draining |
@@ -122,6 +123,20 @@ The server listens on 50051 (gRPC, plaintext h2c) and serves HTTP debug endpoint
 | `gateway.allowGlobalAccess` | `false` | Clients from other regions |
 
 The health check is gRPC on port 50051 every 5 s, timeout 5 s, 2 checks to change state.
+
+## googleLogin
+
+TLS and a login with Google accounts, off by default. Turn it on in the order of [Google login](google-login.md).
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `googleLogin.enabled` | `false` | The Gateway also listens on 443 with TLS. cacheman, the build pods, the pushers and the bootstrap Job get accounts of their own and send a login; the first three use port 443. The server still accepts everyone, also on 50051. |
+| `googleLogin.required` | `false` | The server refuses calls without a login and a role, and the Gateway closes 50051. The render fails without `enabled`. |
+| `googleLogin.hostname` | `""` | DNS name in the certificate, without scheme and port; required with `enabled`. `https://<hostname>` is the audience of the pods' logins. |
+| `googleLogin.certificate` | `abfs` | Name of the regional certificate in Certificate Manager, in the project and region of the cluster |
+| `googleLogin.gcloudClientId` | the client ID of `gcloud` | OAuth client ID of `gcloud auth application-default login`. Change it if people log in with `--client-id-file`; empty accepts service accounts only. |
+| `googleLogin.audit` | `false` | With `required`: the roles only log what they would refuse (`Would refuse` in the server log). Any Google account that reaches the address then has full access, so use it only for a short trial. |
+| `googleLogin.roles` | `{}` | Lists of `user:`, `domain:` and `agent:` entries under `reader`, `writer`, `ci`, `pusher` and `admin`. The render fails on another role or entry. `agent:` entries also need `--auth-agent-trust-domain=<trust domain>` in `server.extraArgs`. The chart adds its accounts: `abfs-build` (`reader`), `abfs-cacheman` (`ci`), `abfs-pusher` (`pusher`), `abfs-bootstrap` (`admin`). |
 
 ## pusher
 
@@ -171,7 +186,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `bootstrap.enabled` | `true` | Post-install, post-upgrade and post-rollback hook Job that writes `config:git-pusher/default` (with `pusher.enabled`) and `config:clients/configs` (with `server.enabled`) and reads them back. It replaces each file whole, and only the server release knows `server.gc.enabled`, so a release without the server writes no client config. |
 | `bootstrap.deadlineSeconds` | `1500` | `activeDeadlineSeconds`; keep it below the Helm `--timeout` |
 | `bootstrap.backoffLimit` | `3` | |
-| `bootstrap.clientConfig` | `sync.auto-setup: true`, `force-workspaces: true`, `git-prefetching: false`, `ignore-soong-env-avail: true` | Central client config, written by a release with `server.enabled`. Never put `disable-tls`, `root-ca-file` or `partial-clone` here. The chart adds `manifest-server`, `manifest-scheme` and `manifest-project-name` from `pusher.pool.manifest`; the same keys set here win. It also adds `gc-keepalive` from [`server.gc.enabled`](#server); the render fails when `gc-keepalive` is set here to a value other than `null`. |
+| `bootstrap.clientConfig` | `sync.auto-setup: true`, `force-workspaces: true`, `git-prefetching: false`, `ignore-soong-env-avail: true` | Central client config, written by a release with `server.enabled`. Never put `disable-tls`, `root-ca-file` or `partial-clone` here; the render fails with any of them. With `googleLogin.enabled` it also refuses `auth-type`, `auth-audience` and `tls-server-name`, which a client needs before it can read this config. The chart adds `manifest-server`, `manifest-scheme` and `manifest-project-name` from `pusher.pool.manifest`; the same keys set here win. It also adds `gc-keepalive` from [`server.gc.enabled`](#server); the render fails when `gc-keepalive` is set here to a value other than `null`. |
 | `bootstrap.repoSetup.enabled` | `true` | Seed the patched `repo` tool (`refs/heads/stable-abfs` of `gerrit.googlesource.com/git-repo`) when the store has none. Needs egress to `gerrit.googlesource.com` ([install](install.md#check-the-patched-repo-tool)). |
 | `bootstrap.computeClass` | `abfs-server` | ComputeClass of the Job's node. Needs `server.enabled`. Empty: placement only from the two values below, on a node that can pull the images. |
 | `bootstrap.nodeSelector`, `.tolerations` | `{}`, `[]` | Further placement of the Job |

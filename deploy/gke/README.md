@@ -3,7 +3,7 @@
 This folder deploys the open-source ABFS GCP server, the git-pushers and the CI build node setup on GKE Standard. Google Cloud resources come from Config Connector (KCC), workloads from a Helm chart. Coding agents start at [AGENTS.md](AGENTS.md).
 
 > [!WARNING]
-> The server has no authentication and no TLS by default. Any host that reaches the Gateway address can read and write the whole store. The network is the only boundary. See [Security](docs/runbook.md#security).
+> The server has no authentication and no TLS by default. Any host that reaches the Gateway address can read and write the whole store. The network is the only boundary. See [Security](docs/runbook.md#security). With a domain of your own, you can turn on TLS and a [Google login](docs/google-login.md).
 
 ## What it deploys
 
@@ -63,6 +63,7 @@ From a source tree, build the images instead of loading them ([runbook](docs/run
 - [prerequisites.md](docs/prerequisites.md): cluster, network, identities and Config Connector.
 - [runbook.md](docs/runbook.md): backend modes, garbage collection, seed and steady phase, upgrades, cache reset, teardown, security, the bundle.
 - [configuration.md](docs/configuration.md): every chart value and the KCC to chart name table.
+- [google-login.md](docs/google-login.md): optional TLS and login with Google accounts.
 - [ci-job.md](docs/ci-job.md): the build pod contract, the example Job, Airflow, node sizing.
 - [sizing.md](docs/sizing.md): address ranges, Gateway proxies, backend size, zones, standby buffer and telemetry cost for a large farm.
 - [troubleshooting.md](docs/troubleshooting.md): known failures and their causes.
