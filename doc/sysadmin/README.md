@@ -154,7 +154,7 @@ For a project without an organization, it is `agents.global.proj-<project number
 
 * The tokens of agents need an audience from `--auth-audience`.
 * Give agents a role with an `agent:` entry in the [roles file](#give-roles-to-users). Without a roles file, an agent can read and write everything.
-* Agents can't save named workspaces. They mount with `--tmp-ws`.
+* With [roles](#give-roles-to-users), agents can't save named workspaces, so they mount with `--tmp-ws`. This does not apply to agents with the role `admin`, or while the roles file has `audit: true`.
 * With `--acl-enabled`, agents have no access to refs and can't store build results, whatever the ACLs say.
 * The server doesn't check the certificate that a token of an agent can be bound to. Someone who steals a token can use it until it expires, usually for an hour.
 * The server fetches the keys for these tokens from `sts.googleapis.com`.
