@@ -36,6 +36,20 @@ type AuthInfo struct {
 	DisableTLS   bool
 }
 
+// Validate returns an error if a setting for AuthTypeOIDC is missing.
+func (i AuthInfo) Validate() error {
+	if i.Type != AuthTypeOIDC {
+		return nil
+	}
+	if i.OIDCIssuer == "" {
+		return errors.New("auth-type oidc needs the URL of the login service. Use the --oidc-issuer flag or the 'oidc-issuer' field in the config file")
+	}
+	if i.OIDCClientID == "" {
+		return errors.New("auth-type oidc needs the ID that the login service gave to ABFS. Use the --oidc-client-id flag or the 'oidc-client-id' field in the config file")
+	}
+	return nil
+}
+
 const (
 	AuthTypeNone    AuthType = "none"
 	AuthTypeGCPUser AuthType = "gcpuser"

@@ -69,6 +69,9 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if err := c.GetAuthInfo().Validate(); err != nil {
+		return err
+	}
 	c.ManifestServer = MaybeRemoveScheme(c.ManifestServer)
 
 	if c.RBEAsCAS {
