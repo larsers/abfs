@@ -37,7 +37,7 @@ N builds, b builds per node.
 | Pod range | nodes <= 2^(26 - prefix) | /14 (4,096 nodes) | /15 (2,048) |
 | Node subnet | n + system + server + pusher + buffer nodes <= 2^(32 - prefix) - 4 | /20 (4,092) | /21 (2,044) |
 | Gateway req/s R | C x r_c + (N - C) x w / T_w | C = 200 at r_c 2,580: 516,000; expiry wave: 67,000 | same |
-| Proxies P | max(R / 1,400, C x x x B_c / T_c / 18 MB/s) | measured cold build: 342 (bytes bind); r_c 2,580: 369 by requests, bytes: measure; expiry wave: 48 | same |
+| Proxies P | max(R / 1,400, C x x x B_c / T_c / 18 MB/s) | r_c 1,400: 342 (bytes bind); r_c 2,580: 369 by requests, bytes: measure; expiry wave: 48 | same |
 | Proxy-only subnet | addresses >= P of every Envoy-based load balancer in the region | /22 | /22 |
 | System pool | kube-dns `max` 64; `$SYSTEM_MAX` = ceil(64 / 13) + 1 ([System pool and kube-dns](#system-pool-and-kube-dns)) | 6 | 6 |
 | Connections per node | `gateway.connections` (below) | 4 | 4 |
@@ -50,7 +50,7 @@ N builds, b builds per node.
 | Primary-zone shapes | each family or machine type in the primary tier holds at most 1,000 nodes | 2 or more | 1 or more |
 | Monitoring ingest | n x series per cacheman / 60 samples/s, against 100,000 ([Telemetry cost](#telemetry-cost)) | 16,700 to 130,000 | 8,300 to 65,000 |
 
-**Proxies, worked.** The one measured cold build took T_c = 221 s and pulled B_c = 6.8 GB, so r_c = 2 x 155,000 / 221 s = 1,400. With C = 200 and x = 1: requests 200 x 1,400 / 1,400 = 200 proxies; bytes 200 x 6.8 GB / 221 s / 18 MB/s = 342 proxies. Bytes bind, so P = 342. At r_c = 2,580 (T_c = 121 s) requests give 369; the bytes of that build are not measured. Signed URLs (x below 1) lower the byte term.
+**Proxies, worked.** For a cold build with T_c = 221 s and B_c = 6.8 GB, r_c = 2 x 155,000 / 221 s = 1,400. With C = 200 and x = 1: requests 200 x 1,400 / 1,400 = 200 proxies; bytes 200 x 6.8 GB / 221 s / 18 MB/s = 342 proxies. Bytes bind, so P = 342. At r_c = 2,580 (T_c = 121 s) requests give 369; measure B_c for the byte term. Signed URLs (x below 1) lower the byte term.
 
 The Bigtable figure counts cold builds; the expiry wave adds up to 67,000 map lookups/s for about 2 hours (7 nodes).
 
@@ -125,5 +125,5 @@ Prices are list prices.
 
 - **Managed Service for Prometheus**: cacheman exports its OTLP metrics every 60 s; GKE bills them as Prometheus samples. One cacheman exports about 500 series (one build goal and target per node) to 3,900 (three goals, three targets): 43,200 samples per series per month. At 2,000 nodes: 43.2 to 337 billion samples per month, about $2,600 to $15,700 per month ($0.06 per million for the first 50 billion, $0.048 to 250 billion, $0.036 to 500 billion). This counts every histogram bucket; unchanged buckets are not billed, so the bill is lower.
 - **Monitoring ingest quota**: Managed Service for Prometheus shares the Cloud Monitoring API quota "Time series ingestion requests per minute": by default 500 requests/s of up to 200 samples, 100,000 samples/s per project. Load: n x series per cacheman / 60. At 2,000 nodes that is 16,700 samples/s at 500 series and 130,000 at 3,900, above the default; at 1,000 nodes 8,300 to 65,000. Above 100,000, request a quota increase before the farm grows, or cut the series (fewer build goals and targets per node). Over quota, writes fail with `429: Quota exceeded` and the metrics have gaps.
-- **Cloud Logging** (`--logging SYSTEM,WORKLOAD`): $0.50 per GiB above 50 GiB per project per month, system logs included. The volume per node is not measured: read it from the Logs Storage page after a day of CI load and multiply by n.
+- **Cloud Logging** (`--logging SYSTEM,WORKLOAD`): $0.50 per GiB above 50 GiB per project per month, system logs included. Read the volume per node from the Logs Storage page after a day of CI load and multiply by n.
 - **Cloud NAT**: $0.044 per hour per gateway above 32 VMs, plus $0.045 per GiB processed. With `--disable-default-snat` all Pod internet egress goes through it; Google APIs go through the Private Service Connect endpoint.

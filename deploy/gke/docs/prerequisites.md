@@ -6,7 +6,7 @@ The examples use the project `example-project`, the region `europe-west4`, the c
 
 ## Tools
 
-On the admin workstation: `gcloud`, `kubectl` (with kustomize), `helm` (checked with Helm 4), `skopeo`, `jq`, `make`, and `docker` for image builds and the backend check. The backend check runs the `abfs` binary of the `abfs-server` image with the admin's own credentials (`gcloud auth application-default login`); see the [runbook](runbook.md#conformance-check). [Install step 1](install.md#1-tools-on-the-admin-workstation) has the checks.
+On the admin workstation: `gcloud`, `kubectl` (with kustomize), `helm` 4, `skopeo`, `jq`, `make`, and `docker` for image builds and the backend check. The backend check runs the `abfs` binary of the `abfs-server` image with the admin's own credentials (`gcloud auth application-default login`); see the [runbook](runbook.md#conformance-check). [Install step 1](install.md#1-tools-on-the-admin-workstation) has the checks.
 
 ## Cluster
 
@@ -194,7 +194,7 @@ gcloud container clusters update abfs --project example-project --region europe-
 
 ## Config Connector
 
-Install Config Connector with its operator from the release bundle, at a pinned version, 1.130.1 or later (the tree is checked against 1.160.0), in namespaced mode. Use the newest version folder in `gs://configconnector-operator/`; a git tag can exist before its bundle is published. Do not use the GKE add-on (`--addons ConfigConnector`): its version lags, and the add-on of GKE 1.36.4-gke.2046003 (1.126.0) has no SpannerInstance `spec.labels`, so the `backend-new` apply fails with `strict decoding error: unknown field "spec.labels"`.
+Install Config Connector with its operator from the release bundle, at a pinned version, 1.130.1 or later (for example 1.160.0), in namespaced mode. Use the newest version folder in `gs://configconnector-operator/`; a git tag can exist before its bundle is published. Do not use the GKE add-on (`--addons ConfigConnector`): its version lags, and the add-on of GKE 1.36.4-gke.2046003 (1.126.0) has no SpannerInstance `spec.labels`, so the `backend-new` apply fails with `strict decoding error: unknown field "spec.labels"`.
 
 ### Install the operator
 
