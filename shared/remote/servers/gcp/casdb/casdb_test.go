@@ -162,6 +162,38 @@ func (f *fakeRefsSpannerServer) ExecuteStreamingSql(req *spannerpb.ExecuteSqlReq
 			},
 			Values: values,
 		})
+	case strings.Contains(sql, "ORDER BY r.Ref DESC"):
+		count := len(f.refs)
+		if limit, ok := req.GetParams().GetFields()["limit"]; ok {
+			n, err := strconv.Atoi(limit.GetStringValue())
+			if err != nil {
+				f.mu.Unlock()
+				return status.Errorf(codes.InvalidArgument, "invalid limit: %v", err)
+			}
+			count = min(count, n)
+		}
+		var values []*structpb.Value
+		for key, target := range f.refs {
+			if len(values) == 3*count {
+				break
+			}
+			values = append(values, structpb.NewStringValue(strconv.FormatInt(key.projectID, 10)), structpb.NewStringValue(key.ref), structpb.NewStringValue(target.StringVal))
+		}
+		f.mu.Unlock()
+
+		return stream.Send(&spannerpb.PartialResultSet{
+			Metadata: &spannerpb.ResultSetMetadata{
+				Transaction: txMeta,
+				RowType: &spannerpb.StructType{
+					Fields: []*spannerpb.StructType_Field{
+						{Name: "ProjectId", Type: &spannerpb.Type{Code: spannerpb.TypeCode_INT64}},
+						{Name: "Ref", Type: &spannerpb.Type{Code: spannerpb.TypeCode_STRING}},
+						{Name: "Target", Type: &spannerpb.Type{Code: spannerpb.TypeCode_STRING}},
+					},
+				},
+			},
+			Values: values,
+		})
 	default:
 		f.mu.Unlock()
 		return status.Errorf(codes.Unimplemented, "unsupported SQL in fake: %s", sql)
@@ -360,6 +392,20 @@ func TestXchgRefs(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []entities.Hash{hashA}, got)
 	})
+}
+
+func TestSearchRefs_LargeLimit(t *testing.T) {
+	c, fake := newTestCASDBWithFakeSpanner(t)
+	const count = maxSearchCapHint + 200
+	for i := range count {
+		fake.refs[refRowKey{projectID: 1, ref: fmt.Sprintf("refs/heads/b%d", i)}] = spanner.NullString{StringVal: strings.Repeat("a", 40), Valid: true}
+	}
+	for limit, want := range map[int]int{0: count, 5: 5, maxSearchCapHint + 100: maxSearchCapHint + 100, 1_000_000: count} {
+		refs, err := c.SearchRefs(context.Background(), "example.com", nil, "", limit)
+		require.NoError(t, err)
+		require.Len(t, refs, want, "limit %d", limit)
+		require.Less(t, cap(refs), 10*maxSearchCapHint, "limit %d", limit)
+	}
 }
 
 func TestBigtableClientOptions(t *testing.T) {

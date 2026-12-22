@@ -47,6 +47,7 @@ const (
 	maxLocalHeadersConcurrency = 40
 	defaultHeadersSemSize      = 2500
 	headersSemPoolMultiplier   = 50
+	maxSearchCapHint           = 1000
 	// serverSpannerChannels is the number of Spanner channels of a server.
 	serverSpannerChannels = 50
 )
@@ -688,7 +689,8 @@ func (c *CASDB) SearchRefs(ctx context.Context, host string, projectID *int64, r
 		params["limit"] = limit
 	}
 
-	capHint := limit
+	// The caller chooses the limit, so it must not decide how much memory is reserved.
+	capHint := min(limit, maxSearchCapHint)
 	if capHint <= 0 {
 		capHint = 16
 	}
