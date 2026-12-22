@@ -58,8 +58,9 @@ type SetupOpts struct {
 
 // Setup prepares existing Spanner and Bigtable instances and a bucket for the
 // server: it creates the database, the schema, the tables and the column
-// families that are missing, and checks that the bucket exists. It never deletes
-// data, so it can run again after an upgrade.
+// families that are missing, and checks that the bucket exists. A column family
+// without a GC policy gets one that keeps only the newest cell of each column.
+// It never deletes data the server reads, so it can run again after an upgrade.
 func Setup(ctx context.Context, opts *SetupOpts) error {
 	spannerDB := fmt.Sprintf("projects/%s/instances/%s/databases/%s", opts.ProjectID, opts.InstanceID, opts.DatabaseID)
 	if err := casdb.SetupSchema(ctx, spannerDB, opts.GC); err != nil {
@@ -78,6 +79,8 @@ func setupBigtable(ctx context.Context, project, instance string, gc bool) error
 	}
 	defer admin.Close()
 
+	// The server reads only the newest cell of each column.
+	gcPolicy := bigtable.MaxVersionsPolicy(1)
 	existing, err := admin.Tables(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list the tables of Bigtable instance %s: %w", instance, err)
@@ -94,15 +97,21 @@ func setupBigtable(ctx context.Context, project, instance string, gc bool) error
 			return fmt.Errorf("failed to read Bigtable table %s: %w", table.name, err)
 		}
 		for _, family := range table.families {
-			if slices.ContainsFunc(info.FamilyInfos, func(f bigtable.FamilyInfo) bool { return f.Name == family }) {
+			i := slices.IndexFunc(info.FamilyInfos, func(f bigtable.FamilyInfo) bool { return f.Name == family })
+			if i >= 0 {
+				// Without a policy Bigtable keeps every old cell. A policy that is
+				// set may be the operator's choice, so it stays.
+				if bigtable.GetPolicyType(info.FamilyInfos[i].FullGCPolicy) != bigtable.PolicyUnspecified {
+					continue
+				}
+				if err := admin.SetGCPolicy(ctx, table.name, family, gcPolicy); err != nil {
+					return fmt.Errorf("failed to set the GC policy of %s:%s: %w", table.name, family, err)
+				}
+				log.Printf("Set the missing GC policy of column family %s:%s", table.name, family)
 				continue
 			}
-			if err := admin.CreateColumnFamily(ctx, table.name, family); err != nil {
+			if err := admin.CreateColumnFamilyWithConfig(ctx, table.name, family, bigtable.Family{GCPolicy: gcPolicy}); err != nil {
 				return fmt.Errorf("failed to create column family %s of Bigtable table %s: %w", family, table.name, err)
-			}
-			// The server reads only the newest cell of each column.
-			if err := admin.SetGCPolicy(ctx, table.name, family, bigtable.MaxVersionsPolicy(1)); err != nil {
-				return fmt.Errorf("failed to set the GC policy of %s:%s: %w", table.name, family, err)
 			}
 			log.Printf("Created column family %s:%s", table.name, family)
 		}

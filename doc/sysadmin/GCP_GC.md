@@ -63,7 +63,7 @@ All `gc` commands are subcommands of `abfs server gcp gc` and take `--project`, 
 
 ### Create the resources
 
-With `--gc`, `abfs server gcp init` also creates the garbage collector resources: the Bigtable table `abfsgc`, the column family `abfsgc` of `objects`, and the Spanner tables `AbfsGcState`, `AbfsGcServers`, and `AbfsGcLists`. Running it again with `--gc` adds them to an existing deployment. `init` creates missing tables and does not change existing ones. The statements are in `shared/remote/servers/gcp/casdb/gcschema.sql`, and each can be applied again without effect.
+With `--gc`, `abfs server gcp init` also creates the garbage collector resources: the Bigtable table `abfsgc`, the column family `abfsgc` of `objects`, and the Spanner tables `AbfsGcState`, `AbfsGcServers`, and `AbfsGcLists`. Running it again with `--gc` adds them to an existing deployment. `init` creates missing tables and does not change existing ones, except that a Bigtable column family without a garbage collection policy gets one. The statements are in `shared/remote/servers/gcp/casdb/gcschema.sql`, and each can be applied again without effect.
 
 Run it with the new release before you start servers of that release. A server with `--gc` checks `AbfsGcState` and `AbfsGcServers` at start and refuses to start without them. When `AbfsGcLists` is missing, the condemn and delete modes fail with an error that names `init --gc`, and a dry run reports the error in `delete.plan_error`. The `gc` commands refuse to run without the garbage collector resources.
 

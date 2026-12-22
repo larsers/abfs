@@ -49,7 +49,7 @@ Create these with your usual tooling, in one region:
 
 ### Create the database and tables
 
-`abfs server gcp init` creates the Spanner database and its schema and the Bigtable tables and column families when they are missing, and checks that the bucket exists. It keeps existing data, so run it again after each upgrade:
+`abfs server gcp init` creates the Spanner database and its schema and the Bigtable tables and column families when they are missing, and checks that the bucket exists. Each column family keeps only the newest cell of a column; init sets this garbage collection policy on a family that has none, so Bigtable deletes the older cells there, and leaves any other policy alone. It keeps the data the server reads, so run it again after each upgrade:
 
 ```sh
 abfs server gcp init --project <project> --instance <spanner-instance> --bucket <bucket> [--db cas] [--bt-instance objects] [--gc]
