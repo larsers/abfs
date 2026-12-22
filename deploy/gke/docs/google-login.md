@@ -1,6 +1,6 @@
 # ABFS on GKE / Google login
 
-By default, everyone who reaches the Gateway address can use the store. This page turns on TLS and Google logins. **This way is new and has not run on a real cluster yet**, so try it on a test install.
+By default, everyone who reaches the Gateway address can use the store. This page turns on TLS and Google logins.
 
 - Clients use port 443 of the Gateway, with a certificate that Google renews. Traffic behind the Gateway stays plain.
 - The server refuses calls without a Google login and a role (`doc/sysadmin/README.md`, "Give roles to users"). Pods log in as their service account, people with `gcloud`.
