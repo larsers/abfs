@@ -30,6 +30,7 @@ import (
 	"cloud.google.com/go/spanner/admin/instance/apiv1/instancepb"
 	"cloud.google.com/go/storage"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -119,9 +120,9 @@ func newEmulatorBigtable(t *testing.T) {
 }
 
 // newEmptyEmulatorBigtable starts an in-process Bigtable without tables.
-func newEmptyEmulatorBigtable(t *testing.T) {
+func newEmptyEmulatorBigtable(t *testing.T, opt ...grpc.ServerOption) {
 	t.Helper()
-	srv, err := bttest.NewServer("localhost:0")
+	srv, err := bttest.NewServer("localhost:0", opt...)
 	require.NoError(t, err)
 	t.Cleanup(srv.Close)
 	t.Setenv("BIGTABLE_EMULATOR_HOST", srv.Addr)

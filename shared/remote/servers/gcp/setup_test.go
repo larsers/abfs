@@ -17,7 +17,10 @@ package gcp
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/bigtable"
 	"cloud.google.com/go/spanner"
@@ -25,6 +28,9 @@ import (
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/iterator"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
@@ -58,6 +64,9 @@ func TestSetup_CreatesMissingResourcesAndCanRunAgain(t *testing.T) {
 		info, err := adm.TableInfo(ctx, table.name)
 		require.NoError(err)
 		require.ElementsMatch(table.families, info.Families, table.name)
+		for _, f := range info.FamilyInfos {
+			require.Equal(bigtable.MaxVersionsPolicy(1), f.FullGCPolicy, "%s:%s", table.name, f.Name)
+		}
 	}
 
 	s, err := New(ctx, &NewServerOpts{
@@ -67,6 +76,70 @@ func TestSetup_CreatesMissingResourcesAndCanRunAgain(t *testing.T) {
 	require.NoError(err)
 	defer s.Close()
 	require.NoError(s.PutRefs(ctx, "example.com", "p", []remote.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}}))
+}
+
+// familyPolicies returns the GC policy of every column family in Bigtable, by
+// "table:family".
+func familyPolicies(t *testing.T, adm *bigtable.AdminClient) map[string]bigtable.GCPolicy {
+	t.Helper()
+	ctx := context.Background()
+	tables, err := adm.Tables(ctx)
+	require.NoError(t, err)
+	policies := map[string]bigtable.GCPolicy{}
+	for _, table := range tables {
+		info, err := adm.TableInfo(ctx, table)
+		require.NoError(t, err)
+		for _, f := range info.FamilyInfos {
+			policies[table+":"+f.Name] = f.FullGCPolicy
+		}
+	}
+	return policies
+}
+
+func TestSetupBigtable_InterruptedRunLeavesNoFamilyWithoutPolicy(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	var requests atomic.Int32
+	newEmptyEmulatorBigtable(t, grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if strings.HasSuffix(info.FullMethod, "/ModifyColumnFamilies") && requests.Add(1) == 2 {
+			return nil, status.Error(codes.PermissionDenied, "interrupted")
+		}
+		return handler(ctx, req)
+	}))
+	adm, err := bigtable.NewAdminClient(ctx, emulatorProject, emulatorBigtable)
+	require.NoError(err)
+	defer adm.Close()
+
+	require.ErrorContains(setupBigtable(ctx, emulatorProject, emulatorBigtable), "interrupted")
+	require.Equal(map[string]bigtable.GCPolicy{"objects:meta": bigtable.MaxVersionsPolicy(1)}, familyPolicies(t, adm))
+
+	require.NoError(setupBigtable(ctx, emulatorProject, emulatorBigtable))
+	want := map[string]bigtable.GCPolicy{}
+	for _, table := range bigtableTables {
+		for _, family := range table.families {
+			want[table.name+":"+family] = bigtable.MaxVersionsPolicy(1)
+		}
+	}
+	require.Equal(want, familyPolicies(t, adm))
+}
+
+func TestSetupBigtable_SetsOnlyMissingPolicies(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	newEmulatorBigtable(t) // creates the families without a policy
+	adm, err := bigtable.NewAdminClient(ctx, emulatorProject, emulatorBigtable)
+	require.NoError(err)
+	defer adm.Close()
+	require.NoError(adm.SetGCPolicy(ctx, "objects", "data", bigtable.MaxVersionsPolicy(3)))
+	require.NoError(adm.SetGCPolicy(ctx, "maps", "cf", bigtable.MaxAgePolicy(time.Hour)))
+
+	require.NoError(setupBigtable(ctx, emulatorProject, emulatorBigtable))
+
+	policies := familyPolicies(t, adm)
+	require.Equal(bigtable.MaxVersionsPolicy(1), policies["objects:meta"])
+	require.Equal(bigtable.MaxVersionsPolicy(3), policies["objects:data"])
+	require.Equal(bigtable.MaxAgePolicy(time.Hour), policies["maps:cf"])
+	require.Equal(bigtable.MaxVersionsPolicy(1), policies["chunks:data"])
 }
 
 // The schema shipped before had a foreign key from Refs.Target to an Objects

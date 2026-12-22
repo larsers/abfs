@@ -132,8 +132,9 @@ func (c *gcpInitCmd) Spec() cmd.CmdSpec {
 		Usage: "--project <project> --instance <instance> --bucket <bucket> [--db <db>] [--bt-instance <instance>]",
 		Desc: `Prepare the Spanner and Bigtable instances and the bucket of a GCP-backed ABFS server.
 Creates the Spanner database, its schema and the Bigtable tables when they are missing and
-checks that the bucket exists. The instances and the bucket must exist. Existing data is
-kept, so it is safe to run again, for example after an upgrade.`,
+checks that the bucket exists. A column family without a garbage collection policy gets one
+that keeps the newest cell. The instances and the bucket must exist. The data the server
+reads is kept, so it is safe to run again, for example after an upgrade.`,
 	}
 }
 
