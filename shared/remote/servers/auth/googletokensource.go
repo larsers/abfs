@@ -174,7 +174,9 @@ func fetchUserToken(ctx context.Context) (string, error) {
 func userTokenError(err error) *tokenError {
 	var retrieveErr *oauth2.RetrieveError
 	if !errors.As(err, &retrieveErr) {
-		return newTokenError(isNetworkError(err), fmt.Sprintf("failed to refresh the Google login: %v", err))
+		// The library gives an answer that breaks off only as text.
+		temporary := isNetworkError(err) || strings.HasPrefix(err.Error(), "oauth2: cannot fetch token: ") //nolint:abfsstyle // see above
+		return newTokenError(temporary, fmt.Sprintf("failed to refresh the Google login: %v", err))
 	}
 	if retrieveErr.ErrorCode == "invalid_grant" {
 		return userLoginError("Your Google login has ended.")
@@ -277,6 +279,8 @@ var (
 	statusCodeText = regexp.MustCompile(`status code (\d{3})`)
 	// The library appends the output of the credentials program, which can have a token.
 	programOutput = regexp.MustCompile(`(?s)(unable to parse "[^"]*"):.*`)
+	// The library starts its own errors with one of these.
+	libraryError = regexp.MustCompile(`^(auth|credentials|externalaccount|impersonate|jwt): `)
 )
 
 func serviceAccountError(file *credentialsFile, err error) *tokenError {
@@ -312,13 +316,26 @@ func isTemporary(httpStatus int) bool {
 	return httpStatus >= 500 || httpStatus == http.StatusRequestTimeout || httpStatus == http.StatusTooManyRequests
 }
 
+// isNetworkError reports whether err says that a service gave no answer. A proxy or a wrong certificate can
+// be the reason too.
 func isNetworkError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
 	var opErr *net.OpError
 	var dnsErr *net.DNSError
-	return errors.As(err, &opErr) || errors.As(err, &dnsErr) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return true
+	}
+	// The library gets the token of the source inside the request for the service account. An error of the
+	// source, for example of a credentials program, is then in the url.Error of a request that was never sent.
+	var urlErr *url.Error
+	for cause := err; errors.As(cause, &urlErr); {
+		cause = urlErr.Err
+	}
+	return urlErr != nil && urlErr.Op != "parse" && !libraryError.MatchString(urlErr.Err.Error())
 }

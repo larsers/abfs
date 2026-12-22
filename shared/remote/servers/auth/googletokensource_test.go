@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -314,6 +315,8 @@ func TestServiceAccountError(t *testing.T) {
 		{name: "program output", err: errors.New("credentials: unable to parse \"response\": Hello\n{secret}"), code: codes.Unauthenticated, msg: `unable to parse "response"`},
 		{name: "login of the source ended", file: impersonated, err: errors.New(`auth: "invalid_grant" "Bad Request"`), code: codes.Unauthenticated, final: true,
 			msg: "--impersonate-service-account=kim@example.iam.gserviceaccount.com"},
+		{name: "connection lost", err: fmt.Errorf("auth: cannot fetch token: %w", postError("http2: client connection lost")), code: codes.Unavailable},
+		{name: "program failed", err: fmt.Errorf("impersonate: unable to generate ID token: %w", postError("credentials: executable command failed with exit code 1")), code: codes.Unauthenticated, msg: "exit code 1"},
 		{name: "key refused", err: errors.New(`auth: "invalid_grant" "Invalid JWT"`), code: codes.Unauthenticated, msg: "Invalid JWT"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -324,6 +327,10 @@ func TestServiceAccountError(t *testing.T) {
 			requireTokenError(t, serviceAccountError(file, tt.err), tt.code, tt.final, tt.msg)
 		})
 	}
+}
+
+func postError(msg string) error {
+	return &url.Error{Op: "Post", URL: "https://example.com", Err: errors.New(msg)}
 }
 
 // setTransport replaces the transport that the Google libraries start from.
@@ -493,4 +500,58 @@ func TestCredentialSource_Timeout(t *testing.T) {
 		require.Equal(t, tt.want, file.CredentialSource.timeout())
 		require.Equal(t, tt.want, file.SourceCredentials.CredentialSource.timeout())
 	}
+}
+
+// A laptop in a hotel or behind a company proxy has a good login, but nobody can check it.
+func TestFetch_NoAnswer(t *testing.T) {
+	proxy := func(code int) func(t *testing.T) *http.Transport {
+		return func(t *testing.T) *http.Transport {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }))
+			t.Cleanup(s.Close)
+			proxyURL, err := url.Parse(s.URL)
+			require.NoError(t, err)
+			return &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		}
+	}
+	for _, tt := range []struct {
+		name      string
+		transport func(t *testing.T) *http.Transport
+	}{
+		{name: "proxy 407", transport: proxy(http.StatusProxyAuthRequired)},
+		{name: "proxy 502", transport: proxy(http.StatusBadGateway)},
+		{name: "proxy 503", transport: proxy(http.StatusServiceUnavailable)},
+		{name: "wrong certificate", transport: func(t *testing.T) *http.Transport {
+			s := httptest.NewTLSServer(nil)
+			t.Cleanup(s.Close)
+			return &http.Transport{DialContext: dialServer(s)}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := setupHome(t)
+			setTransport(t, tt.transport(t))
+			writeJSON(t, path, userFile())
+			_, err := fetchUserToken(t.Context())
+			requireTokenError(t, err, codes.Unavailable, false, "failed to refresh the Google login")
+
+			f := &serviceAccountFetcher{audience: testAudience, timeout: refreshTimeout}
+			for _, file := range []map[string]any{impersonatedFile(userFile()), federationFile(fileSource(t))} {
+				writeJSON(t, path, file)
+				_, err = f.fetch(t.Context())
+				requireTokenError(t, err, codes.Unavailable, false, "failed to get a token for the service account")
+			}
+		})
+	}
+}
+
+// The library gives an answer that breaks off without its cause.
+func TestFetchUserToken_AnswerBreaksOff(t *testing.T) {
+	path := setupHome(t)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("{"))
+	}))
+	defer s.Close()
+	writeJSON(t, path, map[string]string{"type": "authorized_user", "refresh_token": "secret", "token_uri": s.URL})
+	_, err := fetchUserToken(t.Context())
+	requireTokenError(t, err, codes.Unavailable, false)
 }
