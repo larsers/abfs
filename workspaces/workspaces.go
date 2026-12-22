@@ -157,13 +157,22 @@ func (s *Workspaces) SnapshotHash(wsName string) (entities.Hash, error) {
 	return refs[0], nil
 }
 
+// waitForUpload waits without a limit, because a large upload over a slow line can take long.
+func (s *Workspaces) waitForUpload(hash entities.Hash) error {
+	return s.Cacheman.WaitFor(0, 1.0, []entities.Hash{hash})
+}
+
 func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash) error {
+	return s.putSnapshotHash(wsName, hash, prevHash, s.waitForUpload)
+}
+
+func (s *Workspaces) putSnapshotHash(wsName string, hash, prevHash entities.Hash, waitForUpload func(entities.Hash) error) error {
 	ref, err := s.wsRef(wsName)
 	if err != nil {
 		return err
 	}
 	if !hash.IsZero() {
-		if err := s.Cacheman.WaitFor(0, 1.0, []entities.Hash{hash}); err != nil {
+		if err := waitForUpload(hash); err != nil {
 			return err
 		}
 	}
@@ -186,6 +195,10 @@ func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash
 }
 
 func (s *Workspaces) PutWSSnapshot(ctx context.Context, wsName string, wsSnap *binding.WSSnapshot, prevHash entities.Hash) error {
+	return s.putWSSnapshot(ctx, wsName, wsSnap, prevHash, s.waitForUpload)
+}
+
+func (s *Workspaces) putWSSnapshot(ctx context.Context, wsName string, wsSnap *binding.WSSnapshot, prevHash entities.Hash, waitForUpload func(entities.Hash) error) error {
 	if err := wsSnap.Encode(); err != nil {
 		return err
 	}
@@ -194,7 +207,7 @@ func (s *Workspaces) PutWSSnapshot(ctx context.Context, wsName string, wsSnap *b
 		return err
 	}
 
-	if err := s.PutSnapshotHash(wsName, wsSnap.Hash, prevHash); err != nil {
+	if err := s.putSnapshotHash(wsName, wsSnap.Hash, prevHash, waitForUpload); err != nil {
 		return err
 	}
 

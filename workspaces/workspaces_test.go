@@ -154,15 +154,9 @@ type cachedStore struct {
 	entities.CASStore
 }
 
-func TestWorkspaces_KeepName(t *testing.T) {
-	require := require.New(t)
-	ctx := context.Background()
-	server := inmemory.New()
-	name := "kim=example.com"
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ref-user", func(w http.ResponseWriter, r *http.Request) { refUserHandler(&name)(w, r) })
-	mux.HandleFunc("/put-refs", func(w http.ResponseWriter, r *http.Request) {
+// putRefsHandler writes the refs to server.
+func putRefsHandler(server remote.RemoteProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.PutRefsReq
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -177,7 +171,18 @@ func TestWorkspaces_KeepName(t *testing.T) {
 			return
 		}
 		_, _ = w.Write([]byte("true"))
-	})
+	}
+}
+
+func TestWorkspaces_KeepName(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	server := inmemory.New()
+	name := "kim=example.com"
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ref-user", func(w http.ResponseWriter, r *http.Request) { refUserHandler(&name)(w, r) })
+	mux.HandleFunc("/put-refs", putRefsHandler(server))
 	mux.HandleFunc("/wait-for", func(http.ResponseWriter, *http.Request) {})
 	cacheman := newCacheman(t, mux)
 

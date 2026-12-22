@@ -17,6 +17,7 @@ package workspaces
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -35,10 +36,18 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/filesystem/dirsync"
 	"github.com/google/abfs/shared/bindcas"
+	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/entities"
 )
 
-const wsFile = ".abfs.ws"
+const (
+	wsFile = ".abfs.ws"
+	// uploadReportInterval is how long a save waits for its upload before the status shows it as failed.
+	uploadReportInterval = time.Minute
+)
+
+var errSlowUpload = errors.New("the upload of your changes is not done after a minute, and goes on in the background. " +
+	"Run `abfs cacheman remote-ok` to check the server and your login")
 
 type ActiveWS struct {
 	workspaces *Workspaces
@@ -103,13 +112,49 @@ func (m *ActiveWS) GetStatus() *binding.WorkspaceStatus {
 }
 
 func (m *ActiveWS) PutWSSnapshot(ctx context.Context, wsSnap *binding.WSSnapshot, prevHash entities.Hash) error {
-	if err := m.workspaces.PutWSSnapshot(ctx, m.Name, wsSnap, prevHash); err != nil {
+	return m.putWSSnapshot(ctx, wsSnap, prevHash, m.workspaces.waitForUpload)
+}
+
+func (m *ActiveWS) putWSSnapshot(ctx context.Context, wsSnap *binding.WSSnapshot, prevHash entities.Hash, waitForUpload func(entities.Hash) error) error {
+	if err := m.workspaces.putWSSnapshot(ctx, m.Name, wsSnap, prevHash, waitForUpload); err != nil {
 		return err
 	}
+	m.statusLock.Lock()
+	defer m.statusLock.Unlock()
 	m.lastLocal = wsSnap
 	m.lastRemote = wsSnap
 	m.lastRemotePut = time.Now()
 	return nil
+}
+
+// save is PutWSSnapshot for the background sync. While the upload takes long, the status shows an error.
+func (m *ActiveWS) save(ctx context.Context, wsSnap *binding.WSSnapshot, prevHash entities.Hash) error {
+	return m.putWSSnapshot(ctx, wsSnap, prevHash, func(hash entities.Hash) error {
+		for {
+			// Keep the same snapshot. With a new one each time, a slow upload would never catch up with
+			// the edits, and cacheman would collect the old ones during an outage. A new wait is needed
+			// because cacheman forgets the old one when its config changes.
+			err := m.workspaces.Cacheman.WaitFor(uploadReportInterval, 1.0, []entities.Hash{hash})
+			if !errors.Is(err, client.ErrWaitTimeout) {
+				return err
+			}
+			// During an unmount, the path may no longer be the mount.
+			if ctx.Err() == nil {
+				m.reportSlowUpload()
+			}
+		}
+	})
+}
+
+func (m *ActiveWS) reportSlowUpload() {
+	log.Printf("Workspace %s is not saved: %v", m.Name, errSlowUpload)
+
+	m.statusLock.Lock()
+	m.lastSyncErr = errSlowUpload
+	m.statusLock.Unlock()
+	if err := m.WriteStatus(); err != nil {
+		log.Printf("Failed to write the workspace status: %v", err)
+	}
 }
 
 func ReadStatus(root string) (binding.WorkspaceStatus, error) {
@@ -385,7 +430,7 @@ func (m *ActiveWS) doSync(ctx context.Context) (retErr error) {
 			Time:         time.Now(),
 			Snapshot:     curSnap,
 		}
-		return m.PutWSSnapshot(ctx, wsSnap, curRemote.Hash)
+		return m.save(ctx, wsSnap, curRemote.Hash)
 	}
 
 	if !localChanged && len(curSnap.Conflicts) == 0 && len(curRemote.Snapshot.Conflicts) == 0 {
@@ -458,7 +503,7 @@ func (m *ActiveWS) doSync(ctx context.Context) (retErr error) {
 		Snapshot:     newSnap,
 	}
 	if len(localMap) > 0 || len(localDiff.indexDiffs) > 0 || len(newConflicts) > 0 {
-		if err := m.PutWSSnapshot(ctx, wsSnap, m.lastRemote.Hash); err != nil {
+		if err := m.save(ctx, wsSnap, m.lastRemote.Hash); err != nil {
 			return fmt.Errorf("failed to put new snapshot: %w", err)
 		}
 	}
