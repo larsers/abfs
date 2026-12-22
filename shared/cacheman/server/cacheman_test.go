@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1245,6 +1246,33 @@ func TestRemoteOk_LoginEnded(t *testing.T) {
 	require.Equal(http.StatusServiceUnavailable, code)
 	require.Contains(got, "connection refused")
 	require.Equal(int32(syscall.ENOTCONN), c.HealthStatus())
+}
+
+// slowLoginABFSClient waits for a token until the call ends.
+type slowLoginABFSClient struct {
+	mockFailingABFSClient
+}
+
+func (m *slowLoginABFSClient) Version(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	time.Sleep(time.Millisecond)
+	return "", m.err
+}
+
+func TestRemoteOk_SlowLogin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		const msg = "context deadline exceeded while waiting for a login token"
+		c := newRefUserCacheman(&slowLoginABFSClient{mockFailingABFSClient{err: errors.New(msg)}})
+		c.config.CacheDir = t.TempDir()
+		c.setCheckCreds(func(context.Context) error { return errors.New("bad login") })
+		w := httptest.NewRecorder()
+		c.httpHandler().ServeHTTP(w, httptest.NewRequest("GET", "/remote-ok", nil))
+		require.Equal(http.StatusServiceUnavailable, w.Code)
+		require.Contains(w.Body.String(), msg)
+		require.NotContains(w.Body.String(), "bad login")
+		require.Equal(int32(syscall.ENOTCONN), c.HealthStatus())
+	})
 }
 
 func TestFailedClientIsRetried(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -127,8 +128,19 @@ func (c *tokenCache) Token(ctx context.Context) (*oauth2.Token, error) {
 	case <-running.done:
 		return running.token, running.err
 	case <-ctx.Done():
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return nil, c.waitError(ctx)
 	}
+}
+
+// waitError returns the error for a caller whose ctx ended before there was a token.
+func (c *tokenCache) waitError(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	msg := fmt.Sprintf("%v while waiting for a login token", ctx.Err())
+	if c.err != nil {
+		msg += fmt.Sprintf(". The last try failed: %v", c.err)
+	}
+	return &tokenError{code: status.FromContextError(ctx.Err()).Code(), msg: msg}
 }
 
 func (c *tokenCache) due(file fileVersion, now time.Time) bool {

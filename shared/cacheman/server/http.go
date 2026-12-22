@@ -202,7 +202,8 @@ func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
 		c.ErrorJSON(w, r, err, http.StatusServiceUnavailable)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod)
+	// The check has the same limit. It must end first, because its error says what it waited for.
+	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod+time.Second)
 	defer cancel()
 
 	if err := c.checkRemoteHealth(ctx); err != nil {

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -207,6 +208,33 @@ func TestTokenCache_CallerKeepsItsDeadline(t *testing.T) {
 	require.NoError(err)
 	require.Equal(token, got)
 	require.Equal(1, c.fetches)
+}
+
+// The refresh starts after the call, so its error always comes too late for a caller with the same limit.
+func TestTokenCache_CallerWithRefreshTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		c := newTokenCache(func() string { return "" }, func(ctx context.Context) (string, error) {
+			time.Sleep(refreshTimeout)
+			return "", &tokenError{code: codes.Unavailable, msg: "the login service does not answer"}
+		})
+		call := func() error {
+			ctx, cancel := context.WithTimeout(t.Context(), refreshTimeout)
+			defer cancel()
+			time.Sleep(time.Millisecond)
+			_, err := c.Token(ctx)
+			return err
+		}
+		err := call()
+		require.Equal(codes.DeadlineExceeded, status.Code(err))
+		require.EqualError(err, "context deadline exceeded while waiting for a login token")
+
+		time.Sleep(2 * retryPause)
+		err = call()
+		require.Equal(codes.DeadlineExceeded, status.Code(err))
+		require.EqualError(err, "context deadline exceeded while waiting for a login token. The last try failed: the login service does not answer")
+		time.Sleep(refreshTimeout)
+	})
 }
 
 func TestTokenCache_OneRefreshForAllCallers(t *testing.T) {
