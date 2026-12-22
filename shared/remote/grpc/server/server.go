@@ -67,6 +67,9 @@ type GRPCServerOpts struct {
 	AuthLoginServices    []authn.LoginService
 	// Roles limits what callers can do. It needs AuthEnabled. Without it they can do everything.
 	Roles *authz.RolesFile
+	// MethodRoles are the roles that can call the methods of services that the caller of NewGRPCServer
+	// registers, by full method name. With Roles, only an admin can call a method that is not listed.
+	MethodRoles map[string]authz.Roles
 
 	ExtraServerOpts []grpc.ServerOption
 }
@@ -116,7 +119,7 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 		if !needAuth {
 			return nil, errors.New("roles need authentication")
 		}
-		gate := &roleGate{roles: o.Roles, aresServices: o.ProxyPrefixToConnManager}
+		gate := &roleGate{roles: o.Roles, aresServices: o.ProxyPrefixToConnManager, methodRoles: o.MethodRoles}
 		unaryInterceptors = append(unaryInterceptors, gate.unaryInterceptor)
 		streamInterceptors = append(streamInterceptors, gate.streamInterceptor)
 		abfsServer = servers.NewRoleServer(abfsServer)

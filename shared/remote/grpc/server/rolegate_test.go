@@ -61,6 +61,8 @@ reader:
   - user:dashboard@tools.iam.gserviceaccount.com
 writer:
   - domain:example.com
+admin:
+  - user:admin@example.org
 ci:
   - user:build@ci.iam.gserviceaccount.com
 `
@@ -74,6 +76,7 @@ func TestRoleGate(t *testing.T) {
 		Server:                   inmemory.New(),
 		Roles:                    openRoles(t, testRoles),
 		ProxyPrefixToConnManager: map[string]abfsgrpc.ConnectionManager{"ares.ARES": noWorkers{}},
+		MethodRoles:              map[string]authz.Roles{"/abfs.Later/Listed": authz.Writer},
 	})
 	client := pb.NewABFSClient(s.conn)
 	// The server does not decode a request for a method that it does not have.
@@ -120,7 +123,8 @@ func TestRoleGate(t *testing.T) {
 			_, err = stream.Recv()
 			return err
 		},
-		"unknown service": invoke("/abfs.Later/Call"),
+		"listed method":   invoke("/abfs.Later/Listed"),
+		"unlisted method": invoke("/abfs.Later/Call"),
 		"unknown method":  invoke("/abfs.ABFS/Later"),
 		"ARES":            invoke("/ares.ARES/Execute"),
 	}
@@ -140,21 +144,32 @@ func TestRoleGate(t *testing.T) {
 			name: "reader", email: reader, other: codes.OK,
 			codes: map[string]codes.Code{
 				"PutObject": codes.PermissionDenied, "ARES": codes.PermissionDenied,
-				"unknown service": codes.Unimplemented, "unknown method": codes.Unimplemented,
+				"listed method": codes.PermissionDenied, "unlisted method": codes.PermissionDenied,
+				"unknown method": codes.Unimplemented,
 			},
 		},
 		{
 			name: "writer", email: "kim@example.com", hostedDomain: "example.com", other: codes.OK,
 			codes: map[string]codes.Code{
-				"ARES":            codes.PermissionDenied,
-				"unknown service": codes.Unimplemented, "unknown method": codes.Unimplemented,
+				"ARES":          codes.PermissionDenied,
+				"listed method": codes.Unimplemented, "unlisted method": codes.PermissionDenied,
+				"unknown method": codes.Unimplemented,
 			},
 		},
 		{
 			name: "ci", email: ci, other: codes.OK,
 			codes: map[string]codes.Code{
-				"ARES":            codes.Unavailable,
-				"unknown service": codes.Unimplemented, "unknown method": codes.Unimplemented,
+				"ARES":          codes.Unavailable,
+				"listed method": codes.PermissionDenied, "unlisted method": codes.PermissionDenied,
+				"unknown method": codes.Unimplemented,
+			},
+		},
+		{
+			name: "admin", email: "admin@example.org", other: codes.OK,
+			codes: map[string]codes.Code{
+				"ARES":          codes.Unavailable,
+				"listed method": codes.Unimplemented, "unlisted method": codes.Unimplemented,
+				"unknown method": codes.Unimplemented,
 			},
 		},
 	} {

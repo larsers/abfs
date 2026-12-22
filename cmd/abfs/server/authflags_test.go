@@ -176,7 +176,15 @@ func (s *keyServer) RoundTrip(*http.Request) (*http.Response, error) {
 	return rec.Result(), nil
 }
 
-func TestServeWithRoles(t *testing.T) {
+// rolesServer is a running server with a roles file.
+type rolesServer struct {
+	ctx  context.Context
+	conn *grpc.ClientConn
+	key  *rsa.PrivateKey
+}
+
+func startServerWithRoles(t *testing.T, roles string, args ...string) *rolesServer {
+	t.Helper()
 	require := require.New(t)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(err)
@@ -186,18 +194,29 @@ func TestServeWithRoles(t *testing.T) {
 		PublicKeys: []oidctest.PublicKey{{PublicKey: key.Public(), KeyID: "key", Algorithm: "RS256"}},
 	}}
 	rolesFile := filepath.Join(t.TempDir(), "roles.yaml")
-	require.NoError(os.WriteFile(rolesFile, []byte("reader:\n  - user:kim@example.com\n"), 0600))
+	require.NoError(os.WriteFile(rolesFile, []byte(roles), 0600))
+	ctx, conn := startServer(t, append([]string{"--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile}, args...)...)
+	return &rolesServer{ctx: ctx, conn: conn, key: key}
+}
 
-	ctx, conn := startServer(t, "--auth-enabled", "--auth-audience=a", "--roles-file", rolesFile)
+// as returns the context for a call of the user.
+func (s *rolesServer) as(email string) context.Context {
+	token := oidctest.SignIDToken(s.key, "key", "RS256", fmt.Sprintf(
+		`{"iss":"https://accounts.google.com","aud":"a","sub":"1","email":%q,"email_verified":true,"iat":%d,"exp":%d}`,
+		email, time.Now().Unix(), time.Now().Add(time.Hour).Unix()))
+	return metadata.AppendToOutgoingContext(s.ctx, "authorization", "Bearer "+token)
+}
+
+func TestServeWithRoles(t *testing.T) {
+	s := startServerWithRoles(t, "reader:\n  - user:kim@example.com\n")
 	headers := func(email string) error {
-		token := oidctest.SignIDToken(key, "key", "RS256", fmt.Sprintf(
-			`{"iss":"https://accounts.google.com","aud":"a","sub":"1","email":%q,"email_verified":true,"iat":%d,"exp":%d}`,
-			email, time.Now().Unix(), time.Now().Add(time.Hour).Unix()))
-		ctx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
-		_, err := pb.NewABFSClient(conn).Headers(ctx, &pb.HeadersRequest{}, grpc.WaitForReady(true))
+		_, err := pb.NewABFSClient(s.conn).Headers(s.as(email), &pb.HeadersRequest{}, grpc.WaitForReady(true))
 		return err
 	}
-	require.NoError(headers("kim@example.com"))
-	err = headers("sam@example.com")
-	require.Equal(codes.PermissionDenied, status.Code(err), "error: %v", err)
+	require.NoError(t, headers("kim@example.com"))
+	err := headers("sam@example.com")
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "error: %v", err)
+
+	_, err = pb.NewABFSClient(s.conn).AddMapResult(s.as("kim@example.com"), &pb.AddMapResultRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "error: %v", err)
 }

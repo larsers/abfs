@@ -20,6 +20,8 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/remote"
@@ -29,12 +31,22 @@ import (
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
-// roleGate refuses callers without a role. It sees the calls of every service, so one that is
-// registered later is not open to them.
+// roleGate refuses callers without a role. It sees the calls of every service. Only an admin can call
+// a service that it does not know, so one that is registered later is not open by mistake.
 type roleGate struct {
 	roles *authz.RolesFile
 	// aresServices are the services that the server forwards to ARES.
 	aresServices map[string]abfsgrpc.ConnectionManager
+	// methodRoles are the roles for the methods of other services, by full method name.
+	methodRoles map[string]authz.Roles
+}
+
+// openServices need any role. The store checks the calls of the ABFS service once more, because their
+// roles depend on the ref or the object.
+var openServices = map[string]bool{
+	pb.ABFS_ServiceDesc.ServiceName:                                  true,
+	grpc_reflection_v1.ServerReflection_ServiceDesc.ServiceName:      true,
+	grpc_reflection_v1alpha.ServerReflection_ServiceDesc.ServiceName: true,
 }
 
 func (g *roleGate) unaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -71,13 +83,25 @@ func (g *roleGate) check(ctx context.Context, method string) (context.Context, e
 	if method == abfs+"/GetVersion" || method == abfs+"/WhoAmI" {
 		return ctx, nil
 	}
-	needed := authz.AnyRole
-	if _, ok := g.aresServices[service]; ok {
-		// ARES writes the results of the actions it runs to the build cache.
-		needed = authz.CI
-	}
-	if err := caller.Require(method, needed); err != nil {
+	if err := g.require(caller, service, method); err != nil {
 		return nil, abfsgrpc.WrapErrorInStatus(err)
 	}
 	return ctx, nil
+}
+
+func (g *roleGate) require(caller authz.Caller, service, method string) error {
+	if openServices[service] {
+		return caller.Require(method, authz.AnyRole)
+	}
+	if _, ok := g.aresServices[service]; ok {
+		// ARES writes the results of the actions it runs to the build cache.
+		return caller.Require(method, authz.CI)
+	}
+	if roles, ok := g.methodRoles[method]; ok {
+		return caller.Require(method, roles)
+	}
+	if caller.Has(authz.Admin) {
+		return nil
+	}
+	return caller.Refuse(method, "the role admin, because no other role covers this call")
 }
