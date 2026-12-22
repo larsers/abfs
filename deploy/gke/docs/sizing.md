@@ -66,13 +66,15 @@ gateway.connections = max(ceil(node peak req/s / 1,400), ceil(node peak bytes/s 
 
 A cold node needs 2; the default 4 gives about 650 requests/s per connection. That the load balancer places a node's connections on different proxies is not documented; check it in the load test (proxy count and per-proxy errors during a cold wave).
 
-**Signed URLs** (`server.linksContent`). The server returns objects above `thresholdBytes` (1 MiB) as signed Cloud Storage URLs, and the clients fetch them from Cloud Storage through the Private Service Connect endpoint, outside the Gateway. This cuts x in the byte budget, not the request count. Add the KCC component `links-content`: the server's account then holds `roles/iam.serviceAccountTokenCreator` on itself. The IAM quota for signing blobs is 60,000 per project per minute. A failed signing falls back to streaming, so the quota limits the savings, not the builds.
+**Signed URLs** (`server.linksContent`). The server returns objects above `thresholdBytes` (1 MiB) as signed Cloud Storage URLs, and the clients fetch them from Cloud Storage through the Private Service Connect endpoint, outside the Gateway. This cuts x in the byte budget, not the request count. Set `links_content = true` in `platform.tfvars`, or add the KCC component `links-content`: the server's account then holds `roles/iam.serviceAccountTokenCreator` on itself. The IAM quota for signing blobs is 60,000 per project per minute. A failed signing falls back to streaming, so the quota limits the savings, not the builds.
 
 Keep the Gateway access log at `sampleRate: 1000` (0.1 %); full logging halves the requests a proxy serves.
 
 ## Backend
 
-Bigtable: settings `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget` in `settings.yaml` (not with `backend-existing`). Bigtable requires the maximum to be at most 10 x the minimum and a CPU target from 10 to 80; `make check` refuses other values. Keep the target at 60 for latency. Set the minimum for the morning ramp: new nodes take up to 20 minutes to carry load. The default node quota is 30 SSD nodes per zone in most regions, and the configured maximum counts against it; request more before you raise `bigtableMaxNodes`.
+The settings are named here as in `settings.yaml` of a KCC overlay (not with `backend-existing`); in `backend.tfvars` they are `bigtable_min_nodes`, `bigtable_max_nodes`, `bigtable_cpu_target` and `spanner_processing_units`.
+
+Bigtable: settings `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`. Bigtable requires the maximum to be at most 10 x the minimum and a CPU target from 10 to 80; `make check` and `make tf-plan` refuse other values. Keep the target at 60 for latency. Set the minimum for the morning ramp: new nodes take up to 20 minutes to carry load. The default node quota is 30 SSD nodes per zone in most regions, and the configured maximum counts against it; request more before you raise `bigtableMaxNodes`.
 
 Spanner: setting `spannerProcessingUnits` (default 100; 100 to 1,000 in steps of 100, then steps of 1,000). Spanner holds refs only. The managed autoscaler needs at least 1,000 processing units and the Enterprise or Enterprise Plus edition, so the chart does not use it; raise the setting on CPU.
 

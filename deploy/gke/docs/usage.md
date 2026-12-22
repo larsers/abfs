@@ -46,7 +46,7 @@ Build cache keys differ per lunch target (`TARGET_PRODUCT` and variant) and incl
 
 ### Initial deployment
 
-1. **Install.** Config Connector creates the backend, the chart creates the rest, and the bootstrap Job writes the pool config and the client config into the store ([install](install.md)). No CI node exists yet.
+1. **Install.** Terraform, or Config Connector, creates the backend, the chart creates the rest, and the bootstrap Job writes the pool config and the client config into the store ([Terraform](terraform.md), [install](install.md)). No CI node exists yet.
 2. **Seed.** The pushers start in the phase `seed`, on large highmem nodes, and clone and push every project of the configured manifest branches. On a full Android platform tree this takes hours, and the pusher that holds the largest repository needs close to the full seed memory (`pusher.seedResources`, 200Gi).
 3. **First builds.** `abfs ready --wait` holds each build until its branch is complete, so the CI system can start before the seed ends. The first build of each lunch target runs every step and fills the cache; plan for it to take as long as a cold build, or longer. Builds of the same target that run at the same time all miss; start one build per target first when the farm is large.
 4. **Steady phase for the pushers.** When every pusher has finished its first push, switch `pusher.phase` to `steady` ([runbook](runbook.md#seed-and-steady-phase)). The pushers move to smaller nodes.
@@ -97,7 +97,7 @@ Use Spot nodes (`computeClasses.ci.spot`) only when the CI system retries a buil
 
 As a planning figure, one 16-vCPU replica carries about 10 warm builds at once at the HPA's 60 % target, so 3 to 10 replicas cover about 30 to 100 concurrent warm builds.
 
-Bigtable reaches its limit first: plan on its default cap of 3 nodes (`backend-new`, `backend-instances`) being reached at about 16 concurrent warm builds. Raise `bigtableMaxNodes` in the overlay's `settings.yaml` for a larger farm; each node is a fixed hourly cost ([sizing](sizing.md#backend)). Spanner holds only refs and stays at 100 processing units.
+Bigtable reaches its limit first: plan on its default cap of 3 nodes being reached at about 16 concurrent warm builds. For a larger farm raise `bigtable_max_nodes` in `backend.tfvars`, or `bigtableMaxNodes` in the `settings.yaml` of a KCC overlay; each node is a fixed hourly cost ([sizing](sizing.md#backend)). Spanner holds only refs and stays at 100 processing units.
 
 CI and server nodes run in the primary zone, by default the zone of the Bigtable cluster. With `computeClasses.zones.fallback` set, GKE uses those zones when the primary zone lacks capacity; servers move back when it has capacity again ([zones](sizing.md#zones)). For a farm of hundreds or thousands of nodes, see [sizing](sizing.md).
 
@@ -111,7 +111,7 @@ Each pusher owns a fixed share of the projects, chosen by a hash over its index 
 
 Upgrade from the store outward:
 
-1. **KCC overlay and backend schema.** Apply the new release's KCC overlay and wait until every object is Ready ([runbook](runbook.md#upgrades)). With `backend-new`, append the new release's schema entries to the KCC ddl list ([runbook](runbook.md#spanner-schema-changes)). With `backend-existing` or `backend-instances`, run the new release's `abfs server gcp init` ([runbook](runbook.md#conformance-check)); with `server.init.enabled`, the `helm upgrade` of step 2 does it. With garbage collection on, run `init --gc` instead in every mode, with `backend-new` after the new release's `components/gc` is applied ([runbook](runbook.md#garbage-collection)).
+1. **Google Cloud resources and backend schema.** With Terraform, plan and apply with the new release ([runbook](runbook.md#upgrades)); the `helm upgrade` of step 2 then updates the schema. With Config Connector, apply the new release's KCC overlay and wait until every object is Ready ([runbook](runbook.md#upgrades)). With `backend-new`, append the new release's schema entries to the KCC ddl list ([runbook](runbook.md#spanner-schema-changes)). With `backend-existing` or `backend-instances`, run the new release's `abfs server gcp init` ([runbook](runbook.md#conformance-check)); with `server.init.enabled`, the `helm upgrade` of step 2 does it. With garbage collection on, run `init --gc` instead in every mode, with `backend-new` after the new release's `components/gc` is applied ([runbook](runbook.md#garbage-collection)).
 2. **Server.** `helm upgrade` with the new images. The replicas roll one at a time with one extra replica; each drains for 120 s. Running builds continue.
 3. **Pushers.** They roll in the same `helm upgrade`, one pod at a time. Pushers of one pool must run the same release, and they are not checked against each other. When the new release changes how pushers split the projects or read the pool config, stop the pool first (`pusher.enabled=false`, then the upgrade with `true`), so two releases never run in one pool.
 4. **CI nodes.** Each cacheman keeps its old release until its pod is deleted (`updateStrategy: OnDelete`), because a stopped cacheman stops every mount on its node. Recycle the nodes: cordon the old nodes and let them empty, or drain them one by one ([runbook](runbook.md#upgrades)). A new casfs version takes effect on new nodes only.
@@ -126,7 +126,7 @@ Upgrade the server before the clients. Only turning on the [Google login](google
 ### GKE and Config Connector upgrades
 
 - **GKE.** The class `abfs-ci` holds back node upgrades of existing CI pools, because a new node image can change or drop the casfs module (with `ci.casfs.provider: daemonset`, casfs does not build on every kernel series). A new CI pool comes up at the control plane's version. After every control plane upgrade, run one canary build before CI resumes ([runbook](runbook.md#canary-after-every-control-plane-upgrade)). The CI system retries builds whose node auto-repair replaced ([ci-job](ci-job.md#build-pod-contract)). Server and pusher nodes take surge upgrades in the cluster's maintenance window; the PodDisruptionBudgets keep all but one replica of each running ([prerequisites](prerequisites.md#node-upgrades)).
-- **Config Connector** is installed by hand at a pinned version and upgraded with the operator file of the next version ([runbook](runbook.md#config-connector-upgrade-and-rollback)). Its upgrade does not touch the workloads.
+- **Config Connector**, on an install that uses it, is installed by hand at a pinned version and upgraded with the operator file of the next version ([runbook](runbook.md#config-connector-upgrade-and-rollback)). Its upgrade does not touch the workloads.
 
 ## What to watch
 
