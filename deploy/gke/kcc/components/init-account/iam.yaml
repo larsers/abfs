@@ -1,0 +1,87 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The Google identity of the chart's Job abfs-init, which runs `abfs server gcp
+# init` before an install or upgrade. The Kubernetes service account
+# abfs/abfs-init acts as it through Workload Identity. The backend is named by
+# external references, so the component works with every backend mode.
+apiVersion: iam.cnrm.cloud.google.com/v1beta1
+kind: IAMServiceAccount
+metadata:
+  name: abfs-init
+  namespace: abfs
+spec:
+  displayName: ABFS init Job
+---
+apiVersion: iam.cnrm.cloud.google.com/v1beta1
+kind: IAMPolicyMember
+metadata:
+  name: abfs-init-workload-identity
+  namespace: abfs
+spec:
+  member: WORKLOAD_IDENTITY_POOL[abfs/abfs-init]
+  role: roles/iam.workloadIdentityUser
+  resourceRef:
+    kind: IAMServiceAccount
+    name: abfs-init
+---
+# Reads and updates the schema of the database.
+apiVersion: iam.cnrm.cloud.google.com/v1beta1
+kind: IAMPolicyMember
+metadata:
+  name: abfs-init-spanner-database-user
+  namespace: abfs
+spec:
+  memberFrom:
+    serviceAccountRef:
+      name: abfs-init
+  role: roles/spanner.databaseUser
+  resourceRef:
+    kind: SpannerDatabase
+    external: projects/PROJECT_ID/instances/SPANNER_INSTANCE/databases/SPANNER_DATABASE
+---
+# The custom role, which the admin creates by hand (docs/runbook.md, Move the
+# tables to init, step 2). Config Connector does not manage it: the right to do so
+# would let anyone who can create objects in this namespace widen every custom
+# role of the project. The predefined roles that can create tables can also delete
+# the instance. This one can delete a column family (bigtable.tables.update), so
+# whoever runs pods as abfs/abfs-init can too; init never does.
+apiVersion: iam.cnrm.cloud.google.com/v1beta1
+kind: IAMPolicyMember
+metadata:
+  name: abfs-init-bigtable-tables
+  namespace: abfs
+spec:
+  memberFrom:
+    serviceAccountRef:
+      name: abfs-init
+  role: projects/PROJECT_ID/roles/abfsInit
+  resourceRef:
+    kind: BigtableInstance
+    external: projects/PROJECT_ID/instances/BIGTABLE_INSTANCE
+---
+# Lists objects, the check that the bucket exists.
+apiVersion: iam.cnrm.cloud.google.com/v1beta1
+kind: IAMPolicyMember
+metadata:
+  name: abfs-init-storage-object-viewer
+  namespace: abfs
+spec:
+  memberFrom:
+    serviceAccountRef:
+      name: abfs-init
+  role: roles/storage.objectViewer
+  resourceRef:
+    kind: StorageBucket
+    external: BUCKET

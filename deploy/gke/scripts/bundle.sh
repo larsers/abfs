@@ -17,7 +17,8 @@
 # Writes the release bundle abfs-gke-<version>.tar.gz of an ABFS commit:
 #   abfs-gke-<version>/
 #     COMMIT          the commit id
-#     AGENTS.md, README.md, Makefile, chart/, kcc/, docs/, scripts/   deploy/gke of that commit
+#     AGENTS.md, README.md, Makefile, .gitignore, chart/, docs/, kcc/, manifests/, scripts/,
+#     terraform/, installs/example/   deploy/gke of that commit
 #     images.txt      name, reference and digest of each image
 #     images/<name>.oci.tar            the images as OCI archives
 #     source/abfs-<version>.tar.gz     the ABFS tree of the commit
@@ -93,9 +94,13 @@ else
   echo "$0: $commit has no deploy/gke; pass --deploy-dir" >&2
   exit 1
 fi
-for part in AGENTS.md README.md Makefile chart kcc docs scripts; do
+# A directory given with --deploy-dir can hold installs of its own and what
+# Terraform and make wrote there. Of installs/ only the starter goes in.
+for part in AGENTS.md README.md Makefile .gitignore chart docs kcc manifests scripts terraform installs/example; do
   if [[ -e $tmp/deploy/$part ]]; then
-    cp -a "$tmp/deploy/$part" "$dir/"
+    tar -C "$tmp/deploy" --exclude=.terraform --exclude='*.tfplan' \
+      --exclude=installs/example/values-infra.yaml --exclude=installs/example/values-images.yaml \
+      -cf - "$part" | tar -x -C "$dir"
   else
     echo "warning: deploy/gke/$part is missing" >&2
   fi

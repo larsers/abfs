@@ -82,6 +82,12 @@ spec:
         localSSDCount: {{ int (index $ssdTypes $t).disks }}
         {{- else }}
         bootDiskSize: {{ $cc.ci.bootDiskGb }}
+        {{- with $cc.ci.bootDiskIops }}
+        bootDiskProvisionedIops: {{ int64 . }}
+        {{- end }}
+        {{- with $cc.ci.bootDiskThroughput }}
+        bootDiskProvisionedThroughput: {{ int64 . }}
+        {{- end }}
         {{- end }}
       {{- if $spot }}
       nodeSystemConfig:
@@ -105,6 +111,12 @@ spec:
       storage:
         bootDiskType: hyperdisk-balanced
         bootDiskSize: {{ $cc.ci.bootDiskGb }}
+        {{- with $cc.ci.bootDiskIops }}
+        bootDiskProvisionedIops: {{ int64 . }}
+        {{- end }}
+        {{- with $cc.ci.bootDiskThroughput }}
+        bootDiskProvisionedThroughput: {{ int64 . }}
+        {{- end }}
       {{- if $spot }}
       nodeSystemConfig:
         kubeletConfig:

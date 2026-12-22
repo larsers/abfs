@@ -317,7 +317,7 @@ A Docker repository for the four images, in the region of the cluster. The KCC t
 
 ## IOPS fallback node pool for CI
 
-The chart sets no boot disk IOPS or throughput in its ComputeClasses (the class fields `bootDiskProvisionedIops` and `bootDiskProvisionedThroughput` need GKE 1.37.2-gke.1803000 or later): an auto-created CI node gets the Hyperdisk Balanced defaults for its size. If builds are limited by boot disk speed, create CI node pools by hand with provisioned IOPS and list them first in the class. GKE applies the class's `nodePoolConfig` only to pools it creates, and a `nodepools` rule takes no other field, so the pool sets every class setting itself. Create it after the KCC apply, because it uses the node service account:
+An auto-created CI node gets the Hyperdisk Balanced defaults for its size. On GKE 1.37.2-gke.1803000 or later set `computeClasses.ci.bootDiskIops` and `.bootDiskThroughput` instead of what follows. On an earlier version, create CI node pools by hand with provisioned IOPS and list them first in the class. GKE applies the class's `nodePoolConfig` only to pools it creates, and a `nodepools` rule takes no other field, so the pool sets every class setting itself. Create it after the KCC apply, because it uses the node service account:
 
 ```sh
 gcloud container node-pools create abfs-ci-iops \

@@ -13,13 +13,35 @@
 # limitations under the License.
 
 {{- $uploads := and .Values.server.enabled .Values.server.reapi.enabled (not .Values.server.reapi.uploadDisk.storageClass) }}
-{{- if and .Values.pusher.dataDisk.createStorageClass (or .Values.pusher.enabled $uploads) }}
+{{- $own := ne (include "abfs.server.uploadStorageClass" .) .Values.pusher.dataDisk.storageClass }}
+{{- if and .Values.pusher.dataDisk.createStorageClass (or .Values.pusher.enabled (and $uploads (not $own))) }}
 # Hyperdisk Balanced for the pusher PVCs and the upload disks of the servers; it attaches to
 # all four families. A disk is created in the zone of the pod's first node.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: {{ .Values.pusher.dataDisk.storageClass }}
+  labels:
+    {{- include "abfs.labels" . | nindent 4 }}
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: hyperdisk-balanced
+  {{- with .Values.pusher.dataDisk.iops }}
+  provisioned-iops-on-create: {{ int64 . | quote }}
+  {{- end }}
+  {{- with .Values.pusher.dataDisk.throughput }}
+  provisioned-throughput-on-create: {{ printf "%dMi" (int64 .) | quote }}
+  {{- end }}
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+{{- end }}
+{{- if and .Values.pusher.dataDisk.createStorageClass $uploads $own }}
+---
+# The upload disks of the servers, without the speed that the class of the pushers has.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ include "abfs.server.uploadStorageClass" . }}
   labels:
     {{- include "abfs.labels" . | nindent 4 }}
 provisioner: pd.csi.storage.gke.io

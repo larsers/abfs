@@ -1,0 +1,84 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mode "instances": Config Connector owns the Spanner instance and database, the
+# Bigtable instance, the bucket and the server's roles. `abfs server gcp init`
+# owns the schema and the Bigtable tables. For an install that moved its tables
+# out of backend-new (docs/runbook.md, Move the tables to init). List
+# init-account with it for the chart value server.init.enabled, and
+# gc-app-profile in place of gc.
+#
+# Never go back to backend-new once init has added a column family: Config
+# Connector deletes a family that its table object does not list.
+#
+# backend-new is this component plus the tables and the schema, so the access
+# objects of both are the same. Every data resource carries deletion-policy
+# abandon, so deleting the objects keeps the data.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - spanner.yaml
+  - bigtable-instance.yaml
+  - storage.yaml
+  - iam.yaml
+replacements:
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.region}
+    targets:
+      - select: {kind: SpannerInstance, name: abfs-refs}
+        fieldPaths: [spec.config]
+        options: {delimiter: regional-, index: 1}
+      - select: {kind: StorageBucket, name: abfs-blobs}
+        fieldPaths: [spec.location]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.zone}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.cluster.0.zone]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.spannerInstance}
+    targets:
+      - select: {kind: SpannerInstance, name: abfs-refs}
+        fieldPaths: [spec.resourceID]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.spannerDatabase}
+    targets:
+      - select: {kind: SpannerDatabase, name: abfs-cas}
+        fieldPaths: [spec.resourceID]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableInstance}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.resourceID]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableCluster}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.cluster.0.clusterId]
+  # The settings are strings; a replacement keeps the integer type of the
+  # target field.
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableMinNodes}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.cluster.0.autoscalingConfig.minNodes]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableMaxNodes}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.cluster.0.autoscalingConfig.maxNodes]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableCpuTarget}
+    targets:
+      - select: {kind: BigtableInstance, name: abfs-objects}
+        fieldPaths: [spec.cluster.0.autoscalingConfig.cpuTarget]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.spannerProcessingUnits}
+    targets:
+      - select: {kind: SpannerInstance, name: abfs-refs}
+        fieldPaths: [spec.processingUnits]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bucket}
+    targets:
+      - select: {kind: StorageBucket, name: abfs-blobs}
+        fieldPaths: [spec.resourceID]

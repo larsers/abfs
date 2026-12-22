@@ -1,0 +1,125 @@
+{{- if and .Values.server.enabled (dig "init" "enabled" false .Values.server) }}
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $i := .Values.server.init }}
+{{- $b := .Values.backend }}
+{{- /* The default is for --reuse-values from a release without this value. */}}
+{{- $deadline := int ($i.deadlineSeconds | default 900) }}
+{{- if and .Release.IsInstall .Values.computeClasses.enabled (has $i.computeClass (list "abfs-ci" "abfs-server" "abfs-pusher-seed" "abfs-pusher-steady")) }}
+{{- fail (printf "server.init.computeClass %s does not exist before the first install: the Job runs before the chart creates its classes. Leave it empty for the system pool, or set it from the first upgrade on (helm template then needs --is-upgrade)" $i.computeClass) }}
+{{- end }}
+# `abfs server gcp init` before an install and an upgrade: creates the Spanner schema and the
+# Bigtable tables that are missing, so the servers find them when they start. When it fails,
+# Helm stops before it changes the running release. It keeps the data, so it can run again,
+# also next to a run that has not ended. Not a rollback hook: init only adds, so the servers
+# of the previous revision run on the newer schema.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: abfs-init
+  labels:
+    {{- include "abfs.labels" . | nindent 4 }}
+    {{- include "abfs.selectorLabels" "init" | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+    # Helm 4 prints the log of a failed Job.
+    "helm.sh/hook-output-log-policy": hook-failed
+spec:
+  # The container repeats init itself, so a failed Job has one pod with the whole log. Only
+  # a pod that a drain or an eviction stopped is replaced.
+  backoffLimit: 0
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+  activeDeadlineSeconds: {{ $deadline }}
+  template:
+    metadata:
+      labels:
+        {{- include "abfs.labels" . | nindent 8 }}
+        {{- include "abfs.selectorLabels" "init" | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: abfs-init
+      automountServiceAccountToken: false
+      {{- with include "abfs.placement" (dict "root" . "cfg" $i "what" "server.init") | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      # The shell does not pass SIGTERM on, and init may stop at any point.
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: init
+          image: {{ include "abfs.image" (dict "root" . "image" "server") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The metadata server gives a new pod no token in its first seconds, and a new
+          # role takes a few minutes to work, so a failed init runs again for 3 minutes. It
+          # ends 2 minutes before activeDeadlineSeconds, which would delete the pod and its log.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              start=$(date +%s)
+              passed() { echo $(($(date +%s) - start)); }
+              until timeout -k 5 $(({{ sub $deadline 120 }} - $(passed))) /usr/local/bin/abfs server gcp init "$@"; do
+                if [ "$(passed)" -ge 180 ]; then
+                  echo "init failed as {{ include "abfs.init.account" . }}; the errors are above (docs/configuration.md, server.init)" >&2
+                  exit 1
+                fi
+                echo "init failed, next try in 10 s" >&2
+                sleep 10
+              done
+            - abfs-init
+          args:
+            - --project={{ $b.project }}
+            - --instance={{ $b.spannerInstance }}
+            - --db={{ $b.spannerDatabase }}
+            - --bt-instance={{ $b.bigtableInstance }}
+            - --bucket={{ $b.bucket }}
+            {{- if .Values.server.gc.enabled }}
+            - --gc
+            {{- end }}
+          env:
+            - name: HOME
+              value: /tmp
+            # abfs needs a user name; the image has no passwd entry for 65532.
+            - name: USER
+              value: abfs-init
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

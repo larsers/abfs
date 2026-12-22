@@ -374,6 +374,35 @@ one empty entry: the rules carry no location and follow the cluster's node locat
 {{- end -}}
 
 {{/*
+StorageClass of the servers' upload disks: the pushers' class, or a plain one when the
+pushers' class has a speed.
+*/}}
+{{- define "abfs.server.uploadStorageClass" -}}
+{{- $d := .Values.pusher.dataDisk -}}
+{{- .Values.server.reapi.uploadDisk.storageClass | default (ternary "abfs-hyperdisk-balanced" $d.storageClass (or $d.iops $d.throughput | not | not)) -}}
+{{- end -}}
+
+{{/* Email of the Google service account of the init Job. */}}
+{{- define "abfs.init.account" -}}
+{{- .Values.server.init.gcpServiceAccount | default (printf "abfs-init@%s.iam.gserviceaccount.com" .Values.backend.project) -}}
+{{- end -}}
+
+{{/*
+Checks a provisioned Hyperdisk Balanced speed; the schema holds the fixed bounds. Compute
+Engine takes a throughput of IOPS / 256 to IOPS / 4 MiB/s.
+Arg: dict "iops" <n> "throughput" <n> "names" <the two values paths>.
+*/}}
+{{- define "abfs.validateDiskSpeed" -}}
+{{- if and .iops .throughput -}}
+{{- $p := int64 .iops -}}
+{{- $t := int64 .throughput -}}
+{{- if or (gt (mul $t 4) $p) (lt (mul $t 256) $p) -}}
+{{- fail (printf "%s: %d IOPS allow a throughput of %d to %d MiB/s, not %d" .names $p (max 140 (div (add $p 255) 256)) (min 2400 (div $p 4)) $t) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Placement of a pod that belongs to no node role: the bootstrap Job and the Helm tests.
 Without it they land on the system pool, whose node account often cannot pull from
 Artifact Registry. A class adds its node selector and the toleration of its taint to
@@ -556,7 +585,7 @@ starting server refuses the file, and a running one keeps the previous roles.
 
 {{/*
 Checks that do not belong to one object: the backend names, the server memory bound, the
-machine series and the CI node disk.
+machine series, the disk speeds and the CI node disk.
 */}}
 {{- define "abfs.validate" -}}
 {{- include "abfs.login.validate" . -}}
@@ -652,6 +681,22 @@ machine series and the CI node disk.
 {{- end -}}
 {{- if .Values.computeClasses.enabled -}}
 {{- include "abfs.validateMachineSeries" . -}}
+{{- if .Values.ci.enabled -}}
+{{- with .Values.computeClasses.ci -}}
+{{- include "abfs.validateDiskSpeed" (dict "iops" .bootDiskIops "throughput" .bootDiskThroughput "names" "computeClasses.ci.bootDiskIops and bootDiskThroughput") -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- with .Values.pusher.dataDisk -}}
+{{- if and $.Values.pusher.enabled (or .iops .throughput) -}}
+{{- if not .createStorageClass -}}
+{{- fail "pusher.dataDisk.iops and throughput need pusher.dataDisk.createStorageClass: they are parameters of the StorageClass; set them in the class you created" -}}
+{{- end -}}
+{{- if eq .storageClass "abfs-hyperdisk-balanced" -}}
+{{- fail "pusher.dataDisk.iops and throughput need another pusher.dataDisk.storageClass than abfs-hyperdisk-balanced, for example abfs-pusher-hyperdisk: the parameters of a StorageClass cannot change, and that name is the class without them. In a running install leave both empty and change the disks instead (docs/configuration.md, \"Pusher disk speed\")" -}}
+{{- end -}}
+{{- include "abfs.validateDiskSpeed" (dict "iops" .iops "throughput" .throughput "names" "pusher.dataDisk.iops and throughput") -}}
+{{- end -}}
 {{- end -}}
 {{- $ssd := .Values.ci.localSsd -}}
 {{- if and $ssd.enabled (not (and .Values.ci.enabled .Values.computeClasses.enabled)) -}}

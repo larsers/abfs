@@ -17,7 +17,8 @@
 # profile abfs-gc; then run `abfs server gcp init --gc` for the Spanner tables,
 # and set server.gc.enabled (docs/runbook.md, Garbage collection). It patches a
 # backend-new object, so it does not build with backend-existing, where `init
-# --gc` creates every GC resource and gcloud the app profile.
+# --gc` creates every GC resource and gcloud the app profile, nor with
+# backend-instances, which takes gc-app-profile instead.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:

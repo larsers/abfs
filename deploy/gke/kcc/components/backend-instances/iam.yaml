@@ -14,7 +14,8 @@
 
 # The runtime roles of the server, each on its own resource. The names equal
 # those of backend-existing, so an overlay that lists both components fails to
-# build.
+# build. backend-new and backend-instances share these objects: the spec of an
+# IAMPolicyMember cannot change, and deleting one takes the role away.
 apiVersion: iam.cnrm.cloud.google.com/v1beta1
 kind: IAMPolicyMember
 metadata:

@@ -1,6 +1,6 @@
 # ABFS on GKE / Configuration
 
-The chart's defaults are in `chart/abfs/values.yaml`; `values.schema.json` checks the types and the backend names. `chart/abfs/values-example.yaml` fits the KCC overlay `kcc/overlays/example`. Values marked **Preview** turn on GKE features in Preview.
+The chart's defaults are in `chart/abfs/values.yaml`; `values.schema.json` checks the types and the backend names. `installs/example/values.yaml` is the starting point of an install with Terraform; it goes before the generated `values-infra.yaml` and `values-images.yaml`. `chart/abfs/values-example.yaml` fits the KCC overlay `kcc/overlays/example`. Values marked **Preview** turn on GKE features in Preview.
 
 ## KCC names and chart values
 
@@ -18,6 +18,10 @@ Set each pair together; the chart cannot read the KCC objects.
 | `settings.yaml` `proxySubnetRange`, or the network's existing proxy-only subnet | `172.16.0.0/23` | `networkPolicy.proxyOnlySubnetCidr` |
 | `settings.yaml` `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`, `spannerProcessingUnits` | `1`, `3`, `60`, `100` | none; `make check` refuses maxNodes above 10 x minNodes, cpuTarget outside 10 to 80 and invalid processing units ([sizing](sizing.md#backend)) |
 | component `links-content` (`roles/iam.serviceAccountTokenCreator` of `abfs-server` on itself) | | `server.linksContent.enabled` |
+| component `backend-new` | | `server.init.enabled: false`: Config Connector owns the tables and the schema (`ddl` list) |
+| component `backend-existing` or `backend-instances` | | `server.init.enabled`, on or off: `abfs server gcp init` owns the tables and the schema ([backend modes](runbook.md#backend-modes)) |
+| component `init-account` (IAMServiceAccount `abfs-init` and its access) | | `server.init.enabled`; the KSA is always `abfs-init` in the release namespace. Not with `backend-new`. Create the custom role it names first ([runbook](runbook.md#2-create-the-custom-role)). |
+| component `gc` with `backend-new`, `gc-app-profile` with `backend-instances` | | `server.gc.enabled` and `gcCollector.enabled` ([runbook](runbook.md#garbage-collection)) |
 | component `google-login` (IAMServiceAccounts `abfs-cacheman`, `abfs-build`, `abfs-pusher`, `abfs-bootstrap`) | | `googleLogin.enabled`; the names are fixed, the project is `backend.project`, and the first two are bound to the namespace `abfs-ci` |
 | IAMServiceAccount `abfs-server` (base) | `abfs-server@example-project.iam.gserviceaccount.com` | `server.gcpServiceAccount`; empty means this name |
 | IAMServiceAccount `abfs-nodes` (base) | `abfs-nodes@example-project.iam.gserviceaccount.com` | `computeClasses.nodeServiceAccount` |
@@ -79,13 +83,17 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.healthProbeInterval` | `10s` | `--health-probe-interval` of the backend probe |
 | `server.shutdownTimeout` | `25s` | `--shutdown-timeout` |
 | `server.logSampleRate` | `0.01` | `--log-sample-rate` |
-| `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which neither backend mode creates by default: `components/gc` with `backend-new`, then `init --gc` ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). Also sets the clients' `gc-keepalive`, `true` or `false`, in `config:clients/configs` and in the local config that cacheman writes on each CI node, which the mounts there read before cacheman has the remote config and which wins over it. cacheman updates `OnDelete`, so a change reaches a node with a new cacheman pod ([runbook](runbook.md#turn-it-on)). A release with `server.enabled: false` writes `gc-keepalive` nowhere: its CI nodes take it from the client config of the server release, which cacheman reads after it starts. A mount that starts on a new node before then runs without keep-alive until it ends, and delete cycles refuse while it counts as live (exit 4). Check a node with `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config \| grep '^gc-keepalive:'`, which prints `gc-keepalive: true` once cacheman has the client config. |
+| `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which no backend mode creates by default. With `backend-new`: `components/gc`, then `init --gc`. Otherwise `init --gc` creates them, which the Job of `server.init.enabled` runs, except the collector's app profile ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). Also sets the clients' `gc-keepalive`, `true` or `false`, in `config:clients/configs` and in the local config that cacheman writes on each CI node, which the mounts there read before cacheman has the remote config and which wins over it. cacheman updates `OnDelete`, so a change reaches a node with a new cacheman pod ([runbook](runbook.md#turn-it-on)). A release with `server.enabled: false` writes `gc-keepalive` nowhere: its CI nodes take it from the client config of the server release, which cacheman reads after it starts. A mount that starts on a new node before then runs without keep-alive until it ends, and delete cycles refuse while it counts as live (exit 4). Check a node with `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config \| grep '^gc-keepalive:'`, which prints `gc-keepalive: true` once cacheman has the client config. |
 | `server.linksContent.enabled` | `false` | `--links-content`: objects above the threshold go to the clients as signed Cloud Storage URLs, outside the Gateway. Needs the KCC component `links-content` ([sizing](sizing.md#gateway)). |
 | `server.linksContent.thresholdBytes` | `1048576` | `--links-content-threshold`; the render fails below 1 with links on |
-| `server.reapi.enabled` | `false` | `--reapi-enabled`: the server is also a remote cache for clients of the Remote Execution API, at the address of the Gateway (`doc/sysadmin/REAPI.md`). The tables `sha256` and `chunkmappings` must exist, or the server does not start: on a running install, apply the KCC overlay or run `init` first ([runbook](runbook.md#conformance-check)). Without `googleLogin.required`, everyone who reaches the Gateway can store results that other builds use. Adds up to 4 GiB of server memory, which the memory check counts. |
+| `server.reapi.enabled` | `false` | `--reapi-enabled`: the server is also a remote cache for clients of the Remote Execution API, at the address of the Gateway (`doc/sysadmin/REAPI.md`). The tables `sha256` and `chunkmappings` must exist, or the server does not start: `init` creates them, and so does the KCC overlay with `backend-new`; on a running install without the init Job, do that first ([runbook](runbook.md#conformance-check)). Without `googleLogin.required`, everyone who reaches the Gateway can store results that other builds use. Adds up to 4 GiB of server memory, which the memory check counts. |
 | `server.reapi.uploadDisk.size` | `100Gi` | Disk of each replica for uploads above 1 MiB until they are complete, up to 128 at once. It comes and goes with the pod. When it is full, uploads fail and the server keeps running. |
-| `server.reapi.uploadDisk.storageClass` | `""` | Empty uses `pusher.dataDisk.storageClass` |
+| `server.reapi.uploadDisk.storageClass` | `""` | Empty uses `pusher.dataDisk.storageClass`, or the class `abfs-hyperdisk-balanced`, which the chart then creates, when `pusher.dataDisk.iops` or `.throughput` is set |
 | `server.extraArgs` | `[]` | More server flags. `--gc` and `--reapi-enabled` fail the render; set `server.gc.enabled` or `server.reapi.enabled`, which also set what belongs to them. |
+| `server.init.enabled` | `false` | Run `abfs server gcp init` as the Job `abfs-init` before every install and upgrade ([The init Job](#the-init-job)). Leave it off while Config Connector manages the tables (`backend-new`); [Move the tables to init](runbook.md#move-the-tables-to-init) has the way out. |
+| `server.init.gcpServiceAccount` | `""` | Google service account of the KSA `abfs-init`; empty means `abfs-init@<backend.project>.iam.gserviceaccount.com` |
+| `server.init.deadlineSeconds` | `900` | `activeDeadlineSeconds`, at least 600; keep it below the Helm `--timeout`. The container ends itself 2 minutes earlier, so that its log stays. |
+| `server.init.computeClass`, `.nodeSelector`, `.tolerations` | `""`, `{}`, `[]` | Placement, as for `bootstrap.computeClass`. Empty is the system pool, whose node account must be able to pull the image. The chart's own classes work from the first upgrade on; the render of an install fails with one. |
 | `server.preStopSleepSeconds` | `120` | Time the pod keeps serving after its endpoint is removed, at least `gateway.drainingTimeoutSec` plus about 60 s |
 | `server.terminationGracePeriodSeconds` | `240` | preStop (120 s) + the longest stop after SIGTERM (105 s: `server.drainDelay`, `server.shutdownTimeout`, with `server.gc.enabled` up to 20 s of GC touches and 30 s of heartbeat delete, 15 s of telemetry flush) + 15 s margin. Raise it with any of these. |
 | `server.minReadySeconds` | `60` | |
@@ -94,6 +102,19 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.probes.liveness` | period 10, timeout 2, failures 6 | TCP on 50051; gRPC health does not drive liveness |
 
 The server listens on 50051 (gRPC, plaintext h2c) and serves HTTP debug endpoints on 127.0.0.1:8051 only. The replicas spread over nodes (`topologySpreadConstraints` on `kubernetes.io/hostname`, `maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`). The pod mounts no service account token (`automountServiceAccountToken: false`); Workload Identity does not need one.
+
+### The init Job
+
+The Job `abfs-init` creates the Spanner schema and the Bigtable tables that are missing, with `server.gc.enabled` also those of the garbage collector, and keeps what exists. It is a `pre-install` and `pre-upgrade` hook, and so is its KSA. The Google service account needs `roles/spanner.databaseUser` on the database, a role with `bigtable.tables.list`, `.get`, `.create` and `.update` on the Bigtable instance, and `roles/storage.objectViewer` on the bucket. The instances, the database and the bucket must exist.
+
+On an install with Config Connector, set `server.init.computeClass: abfs-server`. The node account of its system pool cannot pull the ABFS images, so with the default placement the Job's pod stays in `ImagePullBackOff` until the Job fails, and the upgrade stops.
+
+| Case | What happens |
+| --- | --- |
+| The Job fails | A failed `init` runs again for 3 minutes, because a new pod or a new role is not usable at once. Then Helm stops, before it changes a running server. Read `kubectl -n abfs logs job/abfs-init` (Helm 4 also prints it), fix the cause and run `helm upgrade` with the same files, also after a failed first install. Without a log, the pod did not start. While the Job runs, `kubectl -n abfs describe pod -l app.kubernetes.io/component=init` shows why. At the deadline Kubernetes deletes the pod; its events stay for about an hour: `kubectl -n abfs get events --sort-by=.lastTimestamp \| grep abfs-init`. |
+| `helm rollback` | The Job does not run. `init` only adds, so the servers of the earlier release run on the newer schema. |
+| `helm uninstall` | Helm keeps the Job and the KSA; delete them with `kubectl -n abfs delete job,serviceaccount abfs-init`. The next install replaces them. |
+| `helm template` with `kubectl apply` | The Job starts together with the servers, which restart until the tables exist. Delete the Job before you apply again: its pod template cannot change. |
 
 ## gcCollector
 
@@ -110,7 +131,7 @@ The server listens on 50051 (gRPC, plaintext h2c) and serves HTTP debug endpoint
 | `gcCollector.retention` | `""` | `--retention`, a Go duration in `m` or `h`; empty passes no flag, so the binary default of `720h` applies. How long build, build-start and unmount refs, and what they reach, stay after they were written, and eval map rows after they were written or used. A lower value frees Bigtable storage sooner (`AbfsBigtableStorageHigh` under [`alerts.enabled`](#otel-pdb-networkpolicy-alerts-tests)). |
 | `gcCollector.computeClass`, `.nodeSelector`, `.tolerations` | `abfs-server`, `{}`, `[]` | Placement, as for `bootstrap.computeClass` |
 | alerts | | With `alerts.enabled` (needs `otel.enabled`), a `Rules` object `abfs-gc-collector`: `AbfsGcCycleNotClean` (a cycle that was not clean ended after the last clean one) and `AbfsGcNoCleanCycle` (no clean cycle within a day plus the starting deadline of 2 hours, `deadlineSeconds` rounded up to hours and an hour: 31 hours with the defaults), both on `abfs_gc_cycle_end_timestamp_seconds{mode,result}`. |
-| fixed | | `--bt-app-profile=abfs-gc`, the app profile of `components/gc`; `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 7200`, `backoffLimit: 0`, 7 successful and 7 failed Jobs kept, `terminationGracePeriodSeconds: 90`, `safe-to-evict: "false"` |
+| fixed | | `--bt-app-profile=abfs-gc`, the app profile of `components/gc` or `components/gc-app-profile`; `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 7200`, `backoffLimit: 0`, 7 successful and 7 failed Jobs kept, `terminationGracePeriodSeconds: 90`, `safe-to-evict: "false"` |
 
 ## gateway
 
@@ -151,7 +172,8 @@ TLS and a login with Google accounts, off by default. Turn it on in the order of
 | `pusher.port` | `9998` | HTTP `/info` port (`defaults.port` of the pool), also the readiness probe |
 | `pusher.dataDisk.size` | `1Ti` | PVC per pusher |
 | `pusher.dataDisk.storageClass` | `abfs-hyperdisk-balanced` | |
-| `pusher.dataDisk.createStorageClass` | `true` | Create that StorageClass (Hyperdisk Balanced, `WaitForFirstConsumer`, expandable). The upload disks of `server.reapi` use it too, also without pushers: with server and pushers in two releases, set it to `false` in one of them. |
+| `pusher.dataDisk.createStorageClass` | `true` | Create that StorageClass (Hyperdisk Balanced, `WaitForFirstConsumer`, expandable). The upload disks of `server.reapi` use it too, also without pushers, unless `iops` or `throughput` is set: with server and pushers in two releases, set it to `false` in one of them. |
+| `pusher.dataDisk.iops`, `.throughput` | `""`, `""` | Provisioned IOPS (3000 to 160000) and MiB/s (140 to 2400) of each disk, as parameters of that StorageClass. New installs only, with another class name ([Pusher disk speed](#pusher-disk-speed)). |
 | `pusher.phase` | `seed` | `seed`: class `abfs-pusher-seed`, `seedResources`. `steady`: class `abfs-pusher-steady`, `steadyResources` and the memory VPA. |
 | `pusher.seedResources` | 28 CPU, 200Gi request and limit | Sized for the largest repository |
 | `pusher.steadyResources` | 7 CPU, 32Gi request and limit | A starting value; the VPA adjusts the memory. 7 CPU fits an 8-vCPU node. |
@@ -181,6 +203,18 @@ Clients find the manifest by server and project. The chart writes `manifest-serv
 An override in `bootstrap.clientConfig` must keep `manifest-server` equal to the host part of the pool URL, port included; otherwise `ready` and `mount -b` look under a host no pusher writes to.
 
 With `pusher.enabled: false` (the pushers run in another release), set `pusher.pool.manifest` to the values of their pool, or set `manifest-server` and `manifest-project-name` in `bootstrap.clientConfig`. With neither, the render fails.
+
+### Pusher disk speed
+
+Empty values take Google's defaults for the disk size: 6 IOPS per GiB plus 3,000, and 1.5 MiB/s per GiB plus 140, so 9,144 IOPS and 1,676 MiB/s for `1Ti`. The part above 3,000 IOPS and 140 MiB/s is billed. The throughput must lie between IOPS / 256 and IOPS / 4, and the machine type caps both ([Hyperdisk Balanced](https://docs.cloud.google.com/compute/docs/disks/hd-types/hyperdisk-balanced)).
+
+Set `iops` and `throughput` before the first install. Kubernetes changes neither the parameters of a StorageClass nor the class of a StatefulSet's volumes, so the render fails for the class name `abfs-hyperdisk-balanced`, and an upgrade that changes the values or the class name fails in the cluster. In a running install, change each disk instead, at most once in 4 hours:
+
+```sh
+kubectl get pv -o custom-columns=CLAIM:.spec.claimRef.name,DISK:.spec.csi.volumeHandle | grep data-abfs-pusher
+gcloud compute disks update <disk> --project <project> --zone <zone> \
+  --provisioned-iops 6000 --provisioned-throughput 890
+```
 
 ## bootstrap
 
@@ -237,7 +271,8 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.ci.families` | `[n4, n4d, c4d, c4]` | Machine families in fallback order ([machine series](#machine-series)) |
 | `computeClasses.ci.machineTypes` | `[]` | Exact machine types in place of `families` (then `minCores` and `minMemoryGb` do not apply). Required with `ci.capacityBuffer`: types of at most 208 GB. C4D `-lssd` types need `ci.localSsd.enabled`; other Local SSD types and other [machine series](#machine-series) fail the render. |
 | `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `128` | Node floor. It holds one cold full-tree build of 28 CPU and 80Gi ([sizing](ci-job.md#sizing)). `c4-standard-32` (120) and `c4d-standard-32` (124) are below it, so C4 and C4D nodes are larger. |
-| `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
+| `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput, unless the next two do. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
+| `computeClasses.ci.bootDiskIops`, `.bootDiskThroughput` | `""`, `""` | GKE 1.37.2-gke.1803000 or later: provisioned IOPS (3000 to 160000) and MiB/s (140 to 2400) of that boot disk. Empty takes Google's defaults for the size, 9,600 and 1,790 for 1,100 GiB. The throughput must lie between IOPS / 256 and IOPS / 4, and the machine type caps both. Not for the Local SSD types. New CI node pools only. |
 | `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. The Spot rules set `kubeletConfig.shutdownGracePeriodSeconds: 120` (GKE 1.36.0-gke.3204000 or later), so pods get 105 s at preemption: build pods unmount, and cacheman's preStop hook keeps cacheman serving them for up to 90 s ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). New CI node pools only. |
 | `computeClasses.ci.consolidationDelayMinutes` | `60` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
 | `computeClasses.ci.consolidationThreshold` | `""` | Empty keeps the GKE default |
@@ -290,7 +325,7 @@ Every `families` list and `computeClasses.ci.machineTypes` accept only `n4`, `n4
 | Pushers | seed phase: class `abfs-pusher-seed`, fixed requests | steady phase: class `abfs-pusher-steady`, `steadyResources`, VPA on memory (`Initial` by default) |
 | cacheman memory | VPA `abfs-cacheman` in mode `Off` gives a recommendation; set `ci.cacheman.resources` from it | same |
 | CI nodes | node auto-creation for pending build pods (32 vCPU floor), four families; bounded by Compute Engine quota or a `CapacityQuota` | consolidation after 60 minutes under the threshold; build pods carry `safe-to-evict: "false"` |
-| Bigtable (`backend-new`) | autoscaling on `bigtableCpuTarget` (60 %) up to `bigtableMaxNodes` (3 by default, the cost cap) | down to `bigtableMinNodes` (1) |
+| Bigtable (`backend-new`, `backend-instances`) | autoscaling on `bigtableCpuTarget` (60 %) up to `bigtableMaxNodes` (3 by default, the cost cap) | down to `bigtableMinNodes` (1) |
 | Spanner | fixed `spannerProcessingUnits` (100) | 100 is the smallest regional size |
 | Gateway | managed | managed |
 

@@ -1,1 +1,9 @@
 /out/
+
+# An install holds project names and saved plans. Only the starter is in Git.
+/installs/*
+!/installs/example/
+/installs/example/.terraform/
+/installs/example/*.tfplan
+/installs/example/values-infra.yaml
+/installs/example/values-images.yaml

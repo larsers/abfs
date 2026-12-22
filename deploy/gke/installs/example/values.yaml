@@ -1,0 +1,73 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Your choices for the chart, set for one release of public AOSP. The names, addresses and
+# accounts of Google Cloud come from Terraform in values-infra.yaml and the image digests in
+# values-images.yaml; do not repeat them here. Pass all three to every helm command, in this
+# order: -f values.yaml -f values-infra.yaml -f values-images.yaml. All values are in
+# docs/configuration.md.
+
+server:
+  # Creates the Spanner schema and the Bigtable tables before the servers start, and what a
+  # new release adds before each upgrade.
+  init:
+    enabled: true
+
+pusher:
+  # seed starts the full push of the tree on one large node per pusher (32 vCPU, 240 GB).
+  # Change to steady when every project is pushed; the pushers then move to small nodes.
+  phase: seed
+  pool:
+    manifest:
+      # For your own Gerrit, the URL of its manifest project. Set project as well when the
+      # URL has a prefix: project platform/manifest for https://<host>/a/platform/manifest.
+      # The login goes into the Secret gerrit-credentials, never into this file.
+      url: https://android.googlesource.com/platform/manifest
+      project: ""
+    # The release. To use another one, change its name in the three places below. Add one
+    # entry in each place for a second one.
+    branchFiles:
+      - {branch: android-17.0.0_r1, file: default.xml}
+    # What the pushers fetch of every project. For your own Gerrit with branches, use
+    # +refs/heads/<branch>:refs/heads/<branch>.
+    fetchRefSpec:
+      - +refs/tags/android-17.0.0_r1:refs/tags/android-17.0.0_r1
+    # The manifest project needs its branch, which the line above leaves out. The name is the
+    # path of the manifest project.
+    overrides:
+      - name: platform/manifest
+        fetch-ref-spec: ["+refs/heads/android-17.0.0_r1:refs/heads/android-17.0.0_r1"]
+  # Memory for the largest repository of the tree. Raise it when a pusher is OOMKilled, and
+  # computeClasses.pusherSeed.minMemoryGb with it: a 240 GB node has little more room.
+  seedResources:
+    requests:
+      memory: 220Gi
+    limits:
+      memory: 220Gi
+  # Speed of the pusher disks: IOPS, and MiB/s of throughput. Change it before the first
+  # install only; it is fixed in the StorageClass, and so is the name of the class.
+  dataDisk:
+    storageClass: abfs-pusher-hyperdisk
+    iops: 6000
+    throughput: 890
+
+computeClasses:
+  # The other zones of your region. CI and server nodes go there when the zone of the backend
+  # has no capacity. Change them with the region or the zone.
+  zones:
+    fallback: [europe-west4-a, europe-west4-c]
+
+# Alert rules in Managed Service for Prometheus. Set false if you do not want them.
+alerts:
+  enabled: true

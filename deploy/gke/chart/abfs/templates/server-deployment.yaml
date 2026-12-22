@@ -179,7 +179,7 @@ spec:
             volumeClaimTemplate:
               spec:
                 accessModes: ["ReadWriteOnce"]
-                storageClassName: {{ $s.reapi.uploadDisk.storageClass | default .Values.pusher.dataDisk.storageClass }}
+                storageClassName: {{ include "abfs.server.uploadStorageClass" . }}
                 resources:
                   requests:
                     storage: {{ $s.reapi.uploadDisk.size }}

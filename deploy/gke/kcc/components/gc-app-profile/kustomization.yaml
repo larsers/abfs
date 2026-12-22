@@ -1,0 +1,36 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Garbage collection for an install whose tables `abfs server gcp init` owns: only
+# the app profile abfs-gc of the collector, which init does not create. List it
+# after backend-instances, in place of gc; `init --gc` creates the table abfsgc,
+# the family objects:abfsgc and the Spanner tables (docs/runbook.md, Garbage
+# collection). It does not build with backend-new, which needs gc, nor with
+# backend-existing, where gcloud creates the app profile.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - app-profile.yaml
+  - no-table-objects.yaml
+# The source exists only with a Bigtable instance of Config Connector, so the
+# build fails with backend-existing.
+replacements:
+  - source: {kind: BigtableInstance, name: abfs-objects, fieldPath: metadata.name}
+    targets:
+      - select: {kind: BigtableAppProfile, name: abfs-gc}
+        fieldPaths: [spec.instanceRef.name]
+  - source: {kind: ConfigMap, name: abfs-kcc-settings, fieldPath: data.bigtableCluster}
+    targets:
+      - select: {kind: BigtableAppProfile, name: abfs-gc}
+        fieldPaths: [spec.singleClusterRouting.clusterId]
