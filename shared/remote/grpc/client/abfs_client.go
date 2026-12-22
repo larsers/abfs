@@ -53,15 +53,21 @@ type ABFSClientOpts struct {
 	Servers         []string
 	AuthInfo        instance.AuthInfo
 	SkipHealthCheck bool
+	// TokenSource replaces the token source of AuthInfo, for a token that is not saved yet.
+	TokenSource auth.TokenSource
 }
 
 func NewABFSClient(o *ABFSClientOpts) (*ABFSClient, error) {
 	if len(o.Servers) == 0 {
 		return nil, errors.New("empty server list provided")
 	}
-	tokenSource, err := auth.GenerateTokenSource(o.AuthInfo)
-	if err != nil {
-		return nil, err
+	tokenSource := o.TokenSource
+	if tokenSource == nil {
+		var err error
+		tokenSource, err = auth.GenerateTokenSource(o.AuthInfo)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.TLSServerName, o.AuthInfo.DisableTLS, o.SkipHealthCheck)
 	if err != nil {
