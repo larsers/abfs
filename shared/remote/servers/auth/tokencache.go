@@ -82,6 +82,8 @@ type tokenCache struct {
 	// err is the error of the last refresh.
 	err     error
 	retryAt time.Time
+	// refreshed is the end of the last refresh. If it is in the future, the clock was set back.
+	refreshed time.Time
 	// fetched is the version of the credentials file at the start of the last refresh.
 	fetched fileVersion
 	// running is the refresh that runs now, if any.
@@ -110,6 +112,7 @@ func (c *tokenCache) Token(ctx context.Context) (*oauth2.Token, error) {
 
 	c.mu.Lock()
 	now := c.now()
+	c.checkClock(now)
 	if c.running == nil && c.due(file, now) {
 		c.fetched = file
 		c.running = &refresh{done: make(chan struct{})}
@@ -143,8 +146,15 @@ func (c *tokenCache) waitError(ctx context.Context) error {
 	return &tokenError{code: status.FromContextError(ctx.Err()).Code(), msg: msg}
 }
 
+// checkClock drops the token if the clock was set back, because its expiry is then wrong.
+func (c *tokenCache) checkClock(now time.Time) {
+	if now.Before(c.refreshed) {
+		c.token = nil
+	}
+}
+
 func (c *tokenCache) due(file fileVersion, now time.Time) bool {
-	if file != c.fetched {
+	if file != c.fetched || now.Before(c.refreshed) {
 		return true
 	}
 	if c.err == nil {
@@ -164,6 +174,8 @@ func (c *tokenCache) refresh(r *refresh) {
 	defer close(r.done)
 	c.running = nil
 	now := c.now()
+	c.checkClock(now)
+	c.refreshed = now
 	var lifetime time.Duration
 	if err == nil {
 		lifetime, err = tokenLifetime(idToken, now)

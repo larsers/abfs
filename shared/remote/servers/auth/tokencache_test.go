@@ -193,6 +193,53 @@ func TestTokenCache_EndedLoginWaitsForNewFile(t *testing.T) {
 	require.Equal(second, got)
 }
 
+// newCacheTestWithToken returns a cache that has a token for an hour from the file at c.path.
+func newCacheTestWithToken(t *testing.T) (*cacheTest, string) {
+	c := newCacheTest(t)
+	require.NoError(t, os.WriteFile(c.path, []byte("1"), 0600))
+	token := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: token}
+	got, err := c.get()
+	require.NoError(t, err)
+	require.Equal(t, token, got)
+	return c, token
+}
+
+func TestTokenCache_ClockSetBack(t *testing.T) {
+	require := require.New(t)
+	c, _ := newCacheTestWithToken(t)
+
+	// The old token would seem to live for three more hours.
+	c.clock = c.clock.Add(-2 * time.Hour)
+	outage := &tokenError{code: codes.Unavailable, msg: "no network"}
+	c.results <- fetchResult{err: outage}
+	_, err := c.get()
+	require.ErrorIs(err, outage)
+
+	// The next try does not wait until the clock is there again.
+	c.clock = c.clock.Add(-time.Hour)
+	second := idTokenFor(c.clock, time.Hour)
+	c.results <- fetchResult{token: second}
+	got, err := c.get()
+	require.NoError(err)
+	require.Equal(second, got)
+	require.Equal(3, c.fetches)
+}
+
+func TestTokenCache_ClockSetBackDuringRefresh(t *testing.T) {
+	require := require.New(t)
+	c, _ := newCacheTestWithToken(t)
+	c.clock = c.clock.Add(30 * time.Minute)
+	_, err := c.get()
+	require.NoError(err)
+
+	c.clock = c.clock.Add(-2 * time.Hour)
+	outage := &tokenError{code: codes.Unavailable, msg: "no network"}
+	c.finish(fetchResult{err: outage})
+	_, err = c.get()
+	require.ErrorIs(err, outage)
+}
+
 func TestTokenCache_CallerKeepsItsDeadline(t *testing.T) {
 	require := require.New(t)
 	c := newCacheTest(t)
