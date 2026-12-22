@@ -118,6 +118,23 @@ server:
     enabled: false
     thresholdBytes: 1048576
   extraArgs: []
+  # `abfs server gcp init`, with --gc when gc.enabled is set, as the hook Job abfs-init before
+  # every install and upgrade: it creates the Spanner schema and the Bigtable tables that are
+  # missing. Leave it off while Config Connector manages the tables (KCC component
+  # backend-new); docs/runbook.md, "Move the tables to init", has the way out.
+  init:
+    enabled: false
+    # GSA bound to the abfs-init KSA through Workload Identity. Empty means
+    # abfs-init@<backend.project>.iam.gserviceaccount.com.
+    gcpServiceAccount: ""
+    # activeDeadlineSeconds, at least 600. Keep it below the Helm --timeout.
+    deadlineSeconds: 900
+    # Placement, as for bootstrap.computeClass. Empty runs the Job on the system pool, whose
+    # node account must be able to pull the image. The chart's own classes do not exist before
+    # the first install, so the render of an install fails with one of them.
+    computeClass: ""
+    nodeSelector: {}
+    tolerations: []
   preStopSleepSeconds: 120
   # preStop, then the server's longest stop after SIGTERM, then a margin: 120 s +
   # 105 s (15 s drain, 25 s graceful gRPC stop, with gc 20 s touch drain and 30 s
@@ -230,6 +247,12 @@ pusher:
     storageClass: abfs-hyperdisk-balanced
     # Create the StorageClass above (Hyperdisk Balanced, WaitForFirstConsumer).
     createStorageClass: true
+    # Provisioned IOPS (3000 to 160000) and throughput in MiB/s (140 to 2400) of each disk,
+    # as parameters of the StorageClass. Empty takes Google's defaults for the size, 9144 and
+    # 1676 for 1Ti; the part above 3000 and 140 is billed. Only for a new install, and with a
+    # storageClass of another name (docs/configuration.md, "Pusher disk speed").
+    iops: ""
+    throughput: ""
   # seed: class abfs-pusher-seed with seedResources. steady: class abfs-pusher-steady with
   # steadyResources and the memory VPA. Switch back to seed for a re-shard, a lost PVC or a
   # large new branch.
@@ -455,6 +478,12 @@ computeClasses:
     # IOPS and throughput. 1100 fits ci.cacheman.cacheDisk plus one ci.buildDisk; two
     # builds per node need 1600 (docs/ci-job.md, "Node disk").
     bootDiskGb: 1100
+    # GKE 1.37.2-gke.1803000 or later: provisioned IOPS (3000 to 160000) and throughput in
+    # MiB/s (140 to 2400) of that boot disk. Empty takes Google's defaults for the size, 9600
+    # and 1790 for 1100 GiB. The machine type caps both. Not for the Local SSD types, whose
+    # boot disk is ci.localSsd.bootDiskGb. New node pools only.
+    bootDiskIops: ""
+    bootDiskThroughput: ""
     # Spot rules before the on-demand ones. Only if the CI retries preempted builds. The
     # Spot rules set the node shutdown grace to 120 s, so pods get 105 s: build pods
     # unmount while cacheman's preStop hook keeps cacheman serving them.

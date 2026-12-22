@@ -351,6 +351,38 @@ template:
 	grep -qxF '    audit: true' <<<"$$(login -f $(CI)/google-login-required-overlay.yaml --set googleLogin.audit=true)" || \
 	  { echo "FAIL: googleLogin.audit does not reach the roles file" >&2; exit 1; }; \
 	echo "OK: googleLogin changes nothing without enabled, enabled leaves the server alone, required leaves no plaintext port on the Gateway, and no client sends a login to the Gateway without TLS"
+	@with() { helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml "$$@"; } ; \
+	r=$$(with; with --set server.init.enabled=true --set server.enabled=false --set bootstrap.computeClass= --set tests.computeClass=); \
+	if grep -qF 'abfs-init' <<<"$$r"; then \
+	  echo "FAIL: the init Job renders without server.init.enabled or without server.enabled" >&2; exit 1; \
+	fi; \
+	j=$$(with --set server.init.enabled=true --show-only templates/init-job.yaml); \
+	a=$$(with --set server.init.enabled=true --show-only templates/init-serviceaccount.yaml); \
+	for w in '    "helm.sh/hook": pre-install,pre-upgrade' '    "helm.sh/hook-delete-policy": before-hook-creation'; do \
+	  for o in "$$j" "$$a"; do \
+	    grep -qxF -- "$$w" <<<"$$o" || { echo "FAIL: the init Job or its ServiceAccount lacks '$$w'" >&2; exit 1; }; \
+	  done; \
+	done; \
+	weight() { sed -n 's/^    "helm.sh\/hook-weight": "\(.*\)"$$/\1/p' <<<"$$1"; } ; \
+	[[ $$(weight "$$a") -lt $$(weight "$$j") ]] || { echo "FAIL: the ServiceAccount of the init Job is not created before the Job" >&2; exit 1; }; \
+	for w in '      serviceAccountName: abfs-init' '      automountServiceAccountToken: false' '      restartPolicy: Never' \
+	    '  backoffLimit: 0' '            readOnlyRootFilesystem: true' '            - --project=example-project' \
+	    '            - --bucket=example-project-abfs-blobs'; do \
+	  grep -qxF -- "$$w" <<<"$$j" || { echo "FAIL: the init Job lacks '$$w'" >&2; exit 1; }; \
+	done; \
+	if grep -qE -- '--gc$$|^      (nodeSelector|tolerations):' <<<"$$j"; then \
+	  echo "FAIL: the init Job passes --gc without server.gc.enabled, or does not run on the system pool" >&2; exit 1; \
+	fi; \
+	j=$$(with --is-upgrade --set server.init.enabled=true --set server.init.computeClass=abfs-server --show-only templates/init-job.yaml); \
+	grep -qxF '        cloud.google.com/compute-class: abfs-server' <<<"$$j" || \
+	  { echo "FAIL: an upgrade cannot run the init Job on the class abfs-server" >&2; exit 1; }; \
+	echo "OK: the init Job is off by default, runs after its ServiceAccount and before the rest, on the system pool, and passes --gc only with server.gc.enabled"; \
+	c=$$(with -f $(CI)/local-ssd-overlay.yaml --set computeClasses.ci.bootDiskIops=20000 --set computeClasses.ci.bootDiskThroughput=1200 \
+	  --show-only templates/computeclasses.yaml | \
+	  awk '/^    - machineType:/ { t = $$3 } /^        bootDiskProvisioned(Iops|Throughput):/ { printf "%s %s;", t, $$2 }'); \
+	[[ $$c == 'n4-standard-32 20000;n4-standard-32 1200;' ]] || \
+	  { echo "FAIL: the CI boot disk speed is not on the types without Local SSD alone: $$c" >&2; exit 1; }; \
+	echo "OK: the CI boot disk speed goes on every type but the Local SSD ones"
 	@for o in $(CI_FAILS); do \
 	  if helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml -f $$o >/dev/null 2>$(OUT)/template/fail.err; then \
 	    echo "FAIL: seed-values + $$o rendered, but must fail" >&2; exit 1; \
@@ -431,8 +463,28 @@ upgrade:
 # The smoke test values render on the example values, replace its pool, and give the
 # clients the server and project of the manifest host; the host file builds, and its
 # Service has the name, namespace and port of the pool URL.
+#
+# The starter values of installs/example render with stand-ins of the two generated files and
+# set no value of theirs: the order of the files makes no difference. manifests/namespace.yaml
+# has the Pod Security labels of the KCC base.
 examples:
 	@mkdir -p $(OUT)/template $(OUT)/kustomize
+	@v=installs/example/values.yaml; r=$(OUT)/template/install-example; \
+	infra="-f $(CI)/install-infra-values.yaml -f $(CI)/install-images-values.yaml"; \
+	helm lint --strict $(CHART) -f $$v $$infra >/dev/null; \
+	helm template abfs $(CHART) -n abfs -f $$v $$infra >$$r.yaml; \
+	helm template abfs $(CHART) -n abfs $$infra -f $$v >$$r-last.yaml; \
+	cmp -s $$r.yaml $$r-last.yaml || { echo "FAIL: $$v sets a value of values-infra.yaml or values-images.yaml" >&2; exit 1; }; \
+	for want in 'name: abfs-init' 'storageClassName: abfs-pusher-hyperdisk' 'manifest-project-name: platform/manifest' 'kind: GlobalRules'; do \
+	  grep -qF -- "$$want" $$r.yaml || { echo "FAIL: $$v: no '$$want' in the render" >&2; exit 1; }; \
+	done; \
+	helm template abfs $(CHART) -n abfs -f $$v $$infra -f $(EXAMPLES)/values-smoke.yaml >/dev/null; \
+	echo "OK: $$v ($$(grep -c '^kind:' $$r.yaml) objects), also with $(EXAMPLES)/values-smoke.yaml"
+	@l=$$(grep '^    pod-security' $(KCC)/base/namespace.yaml); \
+	[[ -n $$l && $$(grep '^    pod-security' manifests/namespace.yaml) == "$$l" ]] || \
+	  { echo "FAIL: manifests/namespace.yaml does not have the Pod Security labels of the KCC base" >&2; exit 1; }; \
+	KUBECONFIG=/dev/null kubectl annotate --local -f manifests/namespace.yaml -o name x- >/dev/null; \
+	echo "OK: manifests/namespace.yaml has the Pod Security labels of the KCC base"
 	@v=$(EXAMPLES)/values-smoke.yaml; r=$(OUT)/template/smoke.yaml; \
 	helm template abfs $(CHART) -n abfs -f $(EXAMPLE_VALUES) $(EXAMPLE_SET) -f $$v >$$r; \
 	url=$$(sed -n 's/^ *url: //p' $$v); \
@@ -638,6 +690,82 @@ ddl:
 # Without DDL_SOURCE the list is checked against the ddl-base hash of the file.
 ddl-check:
 	@scripts/check-ddl.sh -C $(DDL_REPO) $(DDL_FILE) $(DDL_SOURCE)
+
+# Offline checks of both Terraform roots, with the inputs of installs/example and
+# mocked providers. Not part of check: the first run downloads the providers.
+TF_ROOTS := platform backend
+
+terraform:
+	@terraform fmt -check -diff -recursive terraform
+	@terraform fmt -check -diff installs/example
+	@mkdir -p $(OUT)/terraform
+	@for r in $(TF_ROOTS); do \
+	  tf() { TF_DATA_DIR=$(CURDIR)/$(OUT)/terraform/$$r terraform -chdir=terraform/$$r "$$@"; } ; \
+	  echo "== terraform validate and test: $$r"; \
+	  tf init -backend=false -input=false -lockfile=readonly >$(OUT)/terraform/$$r.log 2>&1 || \
+	    { cat $(OUT)/terraform/$$r.log >&2; exit 1; }; \
+	  tf validate; \
+	  for v in $$(sed -n 's/^\(# \)\{0,1\}\([a-z_]*\) *= .*/\2/p' installs/example/common.tfvars installs/example/$$r.tfvars); do \
+	    grep -q "^variable \"$$v\" " terraform/$$r/variables.tf || \
+	      { echo "FAIL: installs/example names $$v, which terraform/$$r does not have" >&2; exit 1; }; \
+	  done; \
+	  tf test -var-file=$(CURDIR)/installs/example/common.tfvars -var-file=$(CURDIR)/installs/example/$$r.tfvars; \
+	done
+
+# The Terraform of one install, installs/<name>, a copy of installs/example:
+#   make tf-plan INSTALL=<name>     saves the plans of both roots; read them
+#   make tf-apply INSTALL=<name>    applies exactly these plans
+#   make tf-values INSTALL=<name>   writes installs/<name>/values-infra.yaml
+tf-plan tf-apply tf-values: tf-install
+
+tf-install:
+	@[[ "$(INSTALL)" =~ ^[a-z0-9][a-z0-9-]*$$ ]] || \
+	  { echo "set INSTALL=<name>, a directory of installs/ named with lower-case letters, digits and hyphens" >&2; exit 2; }
+	@command -v terraform >/dev/null || { echo "terraform not found on the PATH" >&2; exit 2; }
+	@for f in common.tfvars platform.tfvars backend.tfvars state.hcl; do \
+	  [[ -f installs/$(INSTALL)/$$f ]] || \
+	    { echo "installs/$(INSTALL)/$$f not found; copy installs/example to installs/$(INSTALL) and set its values" >&2; exit 2; }; \
+	done
+
+# tf <root> <arguments> runs Terraform with a data directory of the install, so
+# that two installs never share a state. tf_init <root> selects the state.
+TF_SH = d=$(CURDIR)/installs/$(INSTALL); \
+	tf() { TF_DATA_DIR=$$d/.terraform/$$1 terraform -chdir=terraform/$$1 "$${@:2}"; } ; \
+	tf_init() { tf $$1 init -input=false -lockfile=readonly -backend-config=$$d/state.hcl -backend-config=prefix=abfs/$(INSTALL)/$$1; }
+
+# The old plans go first, so that tf-apply never finds one beside a failed new plan.
+tf-plan:
+	@rm -f installs/$(INSTALL)/platform.tfplan installs/$(INSTALL)/backend.tfplan
+	@$(TF_SH); \
+	for r in $(TF_ROOTS); do \
+	  echo "== terraform plan: $$r"; \
+	  tf_init $$r; \
+	  tf $$r plan -input=false -var-file=$$d/common.tfvars -var-file=$$d/$$r.tfvars -out=$$d/$$r.tfplan; \
+	done; \
+	echo "Read both plans. To apply exactly these: make tf-apply INSTALL=$(INSTALL)"
+
+tf-apply:
+	@$(TF_SH); \
+	for r in $(TF_ROOTS); do \
+	  [[ -f $$d/$$r.tfplan ]] || \
+	    { echo "installs/$(INSTALL)/$$r.tfplan not found; run make tf-plan INSTALL=$(INSTALL) and read the plans" >&2; exit 2; }; \
+	done; \
+	for r in $(TF_ROOTS); do \
+	  echo "== terraform apply: $$r"; \
+	  tf $$r apply -input=false $$d/$$r.tfplan || \
+	    { echo "the apply of $$r failed; fix the cause, then run make tf-plan INSTALL=$(INSTALL) again" >&2; exit 1; }; \
+	  rm installs/$(INSTALL)/$$r.tfplan; \
+	done
+
+# Both outputs are read before the file is written.
+tf-values:
+	@$(TF_SH); \
+	values() { tf_init $$1 >/dev/null && tf $$1 output -raw helm_values || \
+	  { echo "no output of $$1; run make tf-plan and make tf-apply with INSTALL=$(INSTALL) first" >&2; return 1; }; } ; \
+	platform=$$(values platform); \
+	backend=$$(values backend); \
+	printf '%s\n' "# Written by make tf-values INSTALL=$(INSTALL). Do not edit." "$$platform" "$$backend" >$$d/values-infra.yaml; \
+	echo "wrote installs/$(INSTALL)/values-infra.yaml"
 
 # Builds the four images locally, without a push. CASFS is the abfs-casfs
 # repository. The base images and Go modules must be in the local caches to

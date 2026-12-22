@@ -1,0 +1,31 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Overlay on seed-values.yaml: provisioned speed of the pusher disks, in a StorageClass of
+# another name, and of the CI boot disks. make template also checks the Local SSD types.
+# expect:   name: abfs-pusher-hyperdisk
+# expect:   provisioned-iops-on-create: "6000"
+# expect:   provisioned-throughput-on-create: "890Mi"
+# expect:         storageClassName: abfs-pusher-hyperdisk
+# expect:         bootDiskProvisionedIops: 100000
+# expect:         bootDiskProvisionedThroughput: 1600
+pusher:
+  dataDisk:
+    storageClass: abfs-pusher-hyperdisk
+    iops: 6000
+    throughput: 890
+computeClasses:
+  ci:
+    bootDiskIops: 100000
+    bootDiskThroughput: 1600

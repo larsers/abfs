@@ -24,6 +24,12 @@ metadata:
 provisioner: pd.csi.storage.gke.io
 parameters:
   type: hyperdisk-balanced
+  {{- with .Values.pusher.dataDisk.iops }}
+  provisioned-iops-on-create: {{ int64 . | quote }}
+  {{- end }}
+  {{- with .Values.pusher.dataDisk.throughput }}
+  provisioned-throughput-on-create: {{ printf "%dMi" (int64 .) | quote }}
+  {{- end }}
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 {{- end }}
