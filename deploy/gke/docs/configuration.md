@@ -207,7 +207,7 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `ci.cacheman.cacheDisk` | `400Gi` | Node cache reservation, as cacheman's `ephemeral-storage` request; no limit. Eviction threshold 90 % of it (360 GiB). The render fails when it plus `ci.buildDisk` exceed the allocatable of `computeClasses.ci.bootDiskGb` (with a Local SSD type: [Local SSD](ci-job.md#local-ssd)), below 10Gi, or when `ci.cacheman.resources` sets `ephemeral-storage`. Replaces `ci.cacheman.evictThreshold`, which now fails the render ([runbook](runbook.md#upgrades)). |
 | `ci.cacheman.fsyncObjects` | `true` | |
 | `ci.cacheman.toolDir` | `/opt/abfs/bin` | Tool set in the `abfs-client` image |
-| `ci.cacheman.resources` | 2 CPU, 4Gi request, 8Gi limit | No CPU limit and no `GOMAXPROCS`. The VerticalPodAutoscaler `abfs-cacheman` recommends a memory request ([Right-sizing](#right-sizing)). |
+| `ci.cacheman.resources` | 2 CPU; 12Gi memory request and limit | No CPU limit and no `GOMAXPROCS`. Without cacheman every build on its node fails, so keep the memory request equal to the limit: a node that runs out of memory evicts the pods above their request first. The VerticalPodAutoscaler `abfs-cacheman` recommends a memory request ([Right-sizing](#right-sizing)). |
 | `ci.casfs.provider` | `image` | `image`: COS CI nodes, secure boot on, casfs from the node image (COS 133 build 44-193 or later). `daemonset`: Ubuntu CI nodes, secure boot off, the loader builds casfs on each node; not possible under `constraints/compute.requireShieldedVm`. |
 | `ci.casfs.maxMounts` | `4` | `casfs_max_mounts`: build pods per node plus 2. Read-only after load. |
 | `ci.casfs.mountGbPerWorkspace` | `6` | Kernel memory per active workspace, for the slab budget ([sizing](ci-job.md#sizing)) |
@@ -234,9 +234,9 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 | `computeClasses.imageStreaming` | `true` | Image streaming on all four classes. Needs the Container File System API and `roles/serviceusage.serviceUsageConsumer` for the node account, both in the KCC base ([prerequisites](prerequisites.md#image-streaming)). New node pools only. |
 | `computeClasses.zones.primary` | `""` | Zone tried first by the CI and server classes; empty means `backend.zone`, the Bigtable zone ([Zones](sizing.md#zones)) |
 | `computeClasses.zones.fallback` | `[]` | Other zones of the region, tried with `locationPolicy: ANY` when the primary zone lacks capacity. Empty means the primary zone only: a stockout there leaves build pods pending. Set it for every regional cluster ([install step 13](install.md#13-chart-values-and-the-gerrit-secret)). The render fails when it holds the primary zone or a zone of another region. |
-| `computeClasses.ci.families` | `[n4, n4d, c4d, c4]` | Machine families in fallback order |
-| `computeClasses.ci.machineTypes` | `[]` | Exact machine types in place of `families` (then `minCores` and `minMemoryGb` do not apply). Required with `ci.capacityBuffer`: types of at most 208 GB. C4D `-lssd` types need `ci.localSsd.enabled`; other Local SSD types fail the render. |
-| `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `120` | Node floor; 120 GB keeps highcpu shapes out |
+| `computeClasses.ci.families` | `[n4, n4d, c4d, c4]` | Machine families in fallback order ([machine series](#machine-series)) |
+| `computeClasses.ci.machineTypes` | `[]` | Exact machine types in place of `families` (then `minCores` and `minMemoryGb` do not apply). Required with `ci.capacityBuffer`: types of at most 208 GB. C4D `-lssd` types need `ci.localSsd.enabled`; other Local SSD types and other [machine series](#machine-series) fail the render. |
+| `computeClasses.ci.minCores`, `.minMemoryGb` | `32`, `128` | Node floor. It holds one cold full-tree build of 28 CPU and 80Gi ([sizing](ci-job.md#sizing)). `c4-standard-32` (120) and `c4d-standard-32` (124) are below it, so C4 and C4D nodes are larger. |
 | `computeClasses.ci.bootDiskGb` | `1100` | Hyperdisk Balanced boot disk in GiB; also sets the disk IOPS and throughput. 1,100 fits the cache and one build; two builds need 1,600 ([node disk](ci-job.md#node-disk)). New CI node pools only ([runbook](runbook.md#upgrades)). |
 | `computeClasses.ci.spot` | `false` | Spot rules before the on-demand ones. Only if the CI system retries builds whose node was preempted. The Spot rules set `kubeletConfig.shutdownGracePeriodSeconds: 120` (GKE 1.36.0-gke.3204000 or later), so pods get 105 s at preemption: build pods unmount, and cacheman's preStop hook keeps cacheman serving them for up to 90 s ([Unmount on every exit](ci-job.md#unmount-on-every-exit)). New CI node pools only. |
 | `computeClasses.ci.consolidationDelayMinutes` | `60` | How long an empty CI node stays. It keeps the object cache; map entries expire 6 to 8 hours after they were written regardless ([Consolidation delay](sizing.md#consolidation-delay)). |
@@ -255,6 +255,10 @@ With `pusher.enabled: false` (the pushers run in another release), set `pusher.p
 Every class sets `whenUnsatisfiable: DoNotScaleUp`, Hyperdisk Balanced boot disks, `nodePoolConfig.imageStreaming` from `computeClasses.imageStreaming`, and secure boot and integrity monitoring on (`nodePoolAutoCreation.shieldedInstanceConfig`, GKE 1.36.3-gke.1244000 or later). The CI class sets `maintenanceExclusion: UNTIL_END_OF_SUPPORT` and uses `cos_containerd` (`ci.casfs.provider: image`), or `ubuntu_containerd` with secure boot off (`daemonset`). A change applies to new node pools only ([Secure boot on the CI nodes](prerequisites.md#secure-boot-on-the-ci-nodes)). The other classes use `cos_containerd`. Servers and pushers never run on Spot.
 
 Rule order of the CI class: the `nodepools` rule, then the primary zone (Spot rules first with `ci.spot`, each family or machine type), then the fallback zones in the same order with `locationPolicy: ANY`. The server class: the primary zone, then the fallback zones, each over its families. `locationPolicy` needs GKE 1.34.1-gke.2541000 or later. The pusher classes set no zone; a pusher follows its disk.
+
+### Machine series
+
+Every `families` list and `computeClasses.ci.machineTypes` accept only `n4`, `n4d`, `c4` and `c4d`, custom types such as `n4-custom-32-131072` included. The render fails for any other series and names the entry. `c4a` and `n4a` are Arm, and the images are `linux/amd64` only. The chart does not check the machines of `computeClasses.ci.nodepools`.
 
 ## otel, pdb, networkPolicy, alerts, tests
 
@@ -301,7 +305,7 @@ The cacheman VPA (mode `Off`, memory only) only recommends; cacheman must not re
 kubectl -n abfs-ci get vpa abfs-cacheman -o jsonpath='{range .status.recommendation.containerRecommendations[*]}{.containerName}{" target "}{.target.memory}{" upper "}{.upperBound.memory}{"\n"}{end}'
 ```
 
-Set `ci.cacheman.resources.requests.memory` near `target` and the limit at or above `upperBound`. A new value reaches a node when its cacheman pod is recreated, on new or recycled CI nodes ([runbook](runbook.md#upgrades)).
+Set the memory request and the limit of `ci.cacheman.resources` to the same value, at or above `upperBound`. A new value reaches a node when its cacheman pod is recreated, on new or recycled CI nodes ([runbook](runbook.md#upgrades)).
 
 The CI node size follows the build pod request your CI system sets ([ci-job.md](ci-job.md#sizing)). With `optimize-utilization`, builds pack onto busy nodes and share one boot disk.
 

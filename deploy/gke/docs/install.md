@@ -18,7 +18,7 @@ NET_P=$P                        # the project of the network: $P, or the host pr
 NET=example-network             # the VPC network
 SUBNET=example-subnet           # the cluster's subnet in $REGION
 CLUSTER=abfs                    # the cluster name
-GKE_VERSION=1.37.2-gke.1803000  # see step 3
+GKE_VERSION=1.37.4-gke.1117000  # see step 3
 AR=abfs                         # the Artifact Registry repository
 REG=$REGION-docker.pkg.dev/$P/$AR
 PSC_IP=10.100.0.5               # a free address for the Private Service Connect endpoint
@@ -38,7 +38,7 @@ The other pages use the literal names `example-project`, `europe-west4` and clus
 | `kubectl` with kustomize | KCC overlay, workloads | `kubectl version --client` |
 | `helm` 4 | the chart | `helm version --short` prints `v4.` |
 | `skopeo` | step 11 | `skopeo --version` |
-| `jq` | step 3, seed progress | `jq --version` |
+| `jq` | offline checks, steps 2 and 3, seed progress | `jq --version` |
 | `make` | offline checks | `make --version` |
 | `docker` | step 12, image builds from source | `docker version` |
 
@@ -95,12 +95,39 @@ gcloud services list --enabled --project $P --format 'value(config.name)' | sort
 
 It lists all nine. In a Shared VPC, run it with `--project $NET_P` too; it lists the three.
 
-## 3. GKE version for the CI nodes
+### Check the quota
 
-With the default `ci.casfs.provider: image`, the COS node image must ship casfs 0.1.24 or later ([GKE version for the CI nodes](prerequisites.md#gke-version-for-the-ci-nodes)). `1.37.2-gke.1803000` (Rapid) uses `cos-133-19999-44-261`, which does. Rapid versions leave the channel within weeks; when the example is no longer listed, take the newest patch of the same minor version. For another version, find its COS image in the GKE release notes and check it, with the build number in dots:
+Read-only, before anything billable exists. It needs the `alpha` component of gcloud and prints the limits that apply in `$REGION` and `$ZONE`:
 
 ```sh
-gcloud storage cat gs://cos-tools/19999.44.261/cos-package-info.json \
+limits() {
+  gcloud alpha services quota list --consumer projects/$P --service $1 --filter "metric:($2)" --format json |
+    jq -r --arg r $REGION --arg z $ZONE '{region: $r, zone: $z, vm_family: "N4"} as $here
+      | .[] | .metric as $m | .consumerQuotaLimits[]
+      | [.quotaBuckets[] | select(all(.dimensions // {} | to_entries[]; $here[.key] == .value))]
+      | max_by(.dimensions // {} | length) | select(.) | (.effectiveLimit // "0") as $l
+      | select(($l | tonumber) >= 0) | "\($l) \($m)"'
+}
+limits compute.googleapis.com 'cpus_all_regions OR cpus_per_vm_family OR hyperdisk_balanced_total_storage'
+limits bigtableadmin.googleapis.com ssd_nodes
+```
+
+| Metric | The default install needs | Values that change it |
+| --- | --- | --- |
+| `cpus_per_vm_family`, here for the N4 series, and `cpus_all_regions` | 204 vCPUs: 3 server nodes of 16, 3 pusher seed nodes of 32, one CI node of 32, 3 system nodes of 4, and 16 more during a rolling server update | `server.replicas`, `server.cpuRequest`, `server.memoryLimit`, `pusher.count`, `pusher.seedResources`, `computeClasses.ci.minCores` or `.machineTypes`; 32 for each further CI node |
+| `hyperdisk_balanced_total_storage` | 5,172 GB: 3 pusher disks of 1,024, one CI boot disk of 1,100, and 10 boot disks of 100 for the other nodes | `pusher.count`, `pusher.dataDisk.size`, `computeClasses.ci.bootDiskGb`; 1,100 for each further CI node |
+| `ssd_nodes` (Bigtable, per zone) | 3, with `backend-new` | `bigtableMaxNodes` in `settings.yaml`, which counts in full |
+
+Check: each limit, less what the project already uses (console, **IAM & Admin > Quotas & System Limits**), covers the need. A metric without a line has no limit. The classes try N4 first; N4D, C4D and C4 have quotas of their own (`vm_family` in the command), but the system pool is N4. For a large farm: [sizing](sizing.md#formulas-and-examples).
+
+If it fails: [request more quota](https://docs.cloud.google.com/docs/quotas/view-manage), or lower the values.
+
+## 3. GKE version for the CI nodes
+
+Use 1.37.3-gke.1303000 or later: some earlier 1.37 versions can drop TCP traffic that a node forwards. With the default `ci.casfs.provider: image`, the COS node image must also ship casfs 0.1.24 or later ([GKE version for the CI nodes](prerequisites.md#gke-version-for-the-ci-nodes)). `1.37.4-gke.1117000` (Rapid) uses `cos-133-19999-372-19`, which does. Rapid versions leave the channel within weeks; when the example is no longer listed, take the newest patch of the same minor version. For another version, find its COS image in the GKE release notes and check it, with the build number in dots:
+
+```sh
+gcloud storage cat gs://cos-tools/19999.372.19/cos-package-info.json \
   | jq -c '.installedPackages[] | select(.name == "casfs")'
 gcloud container get-server-config --location $REGION --project $P \
   --flatten channels --filter 'channels.channel=RAPID' --format 'value(channels.validVersions)'
@@ -216,12 +243,12 @@ The system pool's account ([Node service account](prerequisites.md#node-service-
 gcloud iam service-accounts create abfs-system-nodes --project $P \
   --display-name "ABFS system node pool"
 for r in roles/container.defaultNodeServiceAccount roles/serviceusage.serviceUsageConsumer; do
-  gcloud projects add-iam-policy-binding $P \
+  gcloud projects add-iam-policy-binding $P --condition=None \
     --member serviceAccount:abfs-system-nodes@$P.iam.gserviceaccount.com --role $r
 done
 ```
 
-IAM may not see a new service account for about a minute, so if a binding fails with `Service account ... does not exist`, run the loop again a minute later.
+Without `--condition=None`, gcloud prompts, or fails in a script, when the project's policy has conditional bindings. IAM may not see a new service account for about a minute, so if a binding fails with `Service account ... does not exist`, run the loop again a minute later.
 
 Step 6 needs `iam.serviceAccounts.actAs` on it. Grant the admin of step 6 `roles/iam.serviceAccountUser` (a project owner has it):
 
@@ -286,12 +313,26 @@ gcloud container clusters get-credentials $CLUSTER --project $P --region $REGION
   --dns-endpoint
 ```
 
-A regional create waits for capacity in every zone. On a zone stockout, wait for the operation to end, delete the cluster, and recreate it with `--node-locations` set to zones that have capacity.
+If the create fails, look at the cluster and its operation first:
+
+```sh
+gcloud container clusters list --project $P --region $REGION --format 'table(name, status, statusMessage)'
+gcloud container operations list --project $P --location $REGION \
+  --filter "operationType=CREATE_CLUSTER AND targetLink~/clusters/$CLUSTER\$" \
+  --format 'yaml(name, status, statusMessage, error, startTime)'
+```
+
+A cluster in status `ERROR` cannot be repaired. Wait until the operation is `DONE`, fix the cause it names, delete the cluster, and create it again. An `Internal error` names no cause: create it again with the same command. A regional create waits for capacity in every zone; after a zone stockout, add `--node-locations` with zones that have capacity.
+
+```sh
+gcloud container clusters delete $CLUSTER --project $P --region $REGION
+```
 
 Other users get `roles/container.viewer`, `roles/container.developer` or `roles/container.admin`; a CI system gets `roles/container.clusterViewer` and a Role in `abfs-ci` ([CI access to the control plane](prerequisites.md#ci-access-to-the-control-plane)). Grant them only with the project owner's approval:
 
 ```sh
-gcloud projects add-iam-policy-binding $P --member user:<email> --role roles/container.viewer
+gcloud projects add-iam-policy-binding $P --condition=None \
+  --member user:<email> --role roles/container.viewer
 ```
 
 Check:
@@ -309,11 +350,11 @@ gcloud container clusters describe $CLUSTER --project $P --region $REGION \
 kubectl get nodes -o wide
 kubectl get crd computeclasses.cloud.google.com gateways.gateway.networking.k8s.io \
   verticalpodautoscalers.autoscaling.k8s.io
-end=$(( $(date +%s) + 600 ))
-until kubectl get gatewayclass gke-l7-rilb; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "no gke-l7-rilb after 10 minutes" >&2; break; }
-  sleep 15
-done
+( end=$(( $(date +%s) + 600 ))
+  until kubectl get gatewayclass gke-l7-rilb; do
+    [ "$(date +%s)" -ge "$end" ] && { echo "no gke-l7-rilb after 10 minutes" >&2; exit 1; }
+    sleep 15
+  done )
 ```
 
 Expected:
@@ -389,18 +430,18 @@ spec:
   mode: namespaced
   stateIntoSpec: Absent
 EOF
-end=$(( $(date +%s) + 900 ))
-until kubectl get crd spannerinstances.spanner.cnrm.cloud.google.com >/dev/null 2>&1 &&
-    kubectl -n cnrm-system get deployment cnrm-webhook-manager >/dev/null 2>&1; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "no Config Connector CRDs or webhook after 15 minutes" >&2; break; }
-  sleep 10
-done
-kubectl -n cnrm-system wait --for=condition=Available deployment/cnrm-webhook-manager --timeout=10m
-end=$(( $(date +%s) + 600 ))
-until kubectl get mutatingwebhookconfiguration mutating-webhook.cnrm.cloud.google.com >/dev/null 2>&1; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "no Config Connector webhook configuration after 10 minutes" >&2; break; }
-  sleep 10
-done
+( ( end=$(( $(date +%s) + 900 ))
+    until kubectl get crd spannerinstances.spanner.cnrm.cloud.google.com >/dev/null 2>&1 &&
+        kubectl -n cnrm-system get deployment cnrm-webhook-manager >/dev/null 2>&1; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "no Config Connector CRDs or webhook after 15 minutes" >&2; exit 1; }
+      sleep 10
+    done ) &&
+  kubectl -n cnrm-system wait --for=condition=Available deployment/cnrm-webhook-manager --timeout=10m &&
+  ( end=$(( $(date +%s) + 600 ))
+    until kubectl get mutatingwebhookconfiguration mutating-webhook.cnrm.cloud.google.com >/dev/null 2>&1; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "no Config Connector webhook configuration after 10 minutes" >&2; exit 1; }
+      sleep 10
+    done ) && echo "Config Connector is up" )
 ```
 
 Create the account Config Connector uses for namespace `abfs` ([Service account of the namespace](prerequisites.md#service-account-of-the-namespace); with `backend-existing` the three backend roles can be narrower):
@@ -411,7 +452,7 @@ for r in roles/serviceusage.serviceUsageAdmin roles/iam.serviceAccountAdmin \
     roles/resourcemanager.projectIamAdmin roles/compute.networkAdmin \
     roles/spanner.admin roles/bigtable.admin roles/storage.admin \
     roles/monitoring.metricWriter; do
-  gcloud projects add-iam-policy-binding $P \
+  gcloud projects add-iam-policy-binding $P --condition=None \
     --member serviceAccount:kcc-abfs@$P.iam.gserviceaccount.com --role $r
 done
 gcloud iam service-accounts add-iam-policy-binding kcc-abfs@$P.iam.gserviceaccount.com \
@@ -426,7 +467,7 @@ In a Shared VPC, grant the account `roles/compute.networkUser` on `$SUBNET` (the
 ```sh
 gcloud compute networks subnets add-iam-policy-binding $SUBNET --project $NET_P --region $REGION \
   --member serviceAccount:kcc-abfs@$P.iam.gserviceaccount.com --role roles/compute.networkUser
-gcloud projects add-iam-policy-binding $NET_P \
+gcloud projects add-iam-policy-binding $NET_P --condition=None \
   --member serviceAccount:kcc-abfs@$P.iam.gserviceaccount.com --role roles/compute.networkAdmin
 ```
 
@@ -447,7 +488,7 @@ gcloud projects get-iam-policy $NET_P --flatten 'bindings[].members' \
   --filter 'bindings.members:kcc-abfs@' --format 'value(bindings.role)'
 ```
 
-Expected: the installed version, no timeout message from the waits, the eight roles. In a Shared VPC: `roles/compute.networkUser` on the subnet, and `roles/compute.networkAdmin` on the host project when used.
+Expected: `Config Connector is up` from the waits, the installed version, the eight roles. In a Shared VPC: `roles/compute.networkUser` on the subnet, and `roles/compute.networkAdmin` on the host project when used.
 
 If it fails: never apply the KCC overlay before the webhook exists ([KCC objects created before the webhook](troubleshooting.md#kcc-objects-created-before-the-webhook)).
 
@@ -693,7 +734,7 @@ Level 1 always runs. Offer levels 2 and 3 to the human with this table; run one 
 | 2. [Quick end-to-end test](#quick-end-to-end-test) | egress, pushers, store, mount and file read, with two small projects | about 15 minutes | the CI node for longer, maybe a server node; a few MiB that stay | optional, before the first full seed |
 | 3. [AAOS acceptance test](#16-aaos-acceptance-test) | full AAOS seed, cold build, warm rebuild from the store | hours | seed and build nodes, Cloud NAT, up to about 1 TiB that stays, billed monthly | optional, only after the human approves |
 
-**Creates (level 1):** a CI node of at least 32 vCPU and 120 GB with a 1,100 GiB boot disk, removed about 60 minutes after its last pod ends.
+**Creates (level 1):** a CI node of at least 32 vCPU and 128 GB with a 1,100 GiB boot disk, removed about 60 minutes after its last pod ends.
 
 ### helm test
 
@@ -910,19 +951,19 @@ If it fails: `Last State: Terminated, Reason: OOMKilled` on a pusher: [A pusher 
 The build image needs `bash` and the Android build host tools ([Example Job](ci-job.md#example-job)). Start the Job, wait for its `build` container, and follow its log:
 
 ```sh
-helm template abfs chart/abfs -n abfs -f values.yaml -f values-images.yaml -f values-aaos.yaml \
-  --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
-  --set ci.exampleJob.branch=android-15.0.0_r36 \
-  --set ci.exampleJob.target=aosp_cf_x86_64_auto-bp1a-userdebug \
-  --show-only templates/ci-example-job.yaml | kubectl create -f -
-end=$(( $(date +%s) + 2700 ))
-until kubectl -n abfs-ci get pods -l job-name=abfs-example-build \
-    -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="build")].state}' |
-    grep -q -e running -e terminated; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the build container has not started after 45 minutes" >&2; break; }
-  sleep 30
-done
-kubectl -n abfs-ci logs -f job/abfs-example-build -c build
+( helm template abfs chart/abfs -n abfs -f values.yaml -f values-images.yaml -f values-aaos.yaml \
+    --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
+    --set ci.exampleJob.branch=android-15.0.0_r36 \
+    --set ci.exampleJob.target=aosp_cf_x86_64_auto-bp1a-userdebug \
+    --show-only templates/ci-example-job.yaml | kubectl create -f - &&
+  ( end=$(( $(date +%s) + 2700 ))
+    until kubectl -n abfs-ci get pods -l job-name=abfs-example-build \
+        -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="build")].state}' |
+        grep -q -e running -e terminated; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the build container has not started after 45 minutes" >&2; exit 1; }
+      sleep 30
+    done ) &&
+  kubectl -n abfs-ci logs -f job/abfs-example-build -c build )
 ```
 
 If the log stream drops, the build goes on; the next block waits for the end. A failed pod is retried twice (`backoffLimit: 2`); the Job deadline is 12 hours with retries (`ci.exampleJob.deadlineSeconds`). When a build fails and the human does not want the retry, run `kubectl -n abfs-ci logs job/abfs-example-build -c build >cold-build.log`, then `kubectl -n abfs-ci delete job abfs-example-build`.
@@ -930,16 +971,17 @@ If the log stream drops, the build goes on; the next block waits for the end. A 
 Wait for the end of the Job, keep its log, then delete it (the next run uses the same name):
 
 ```sh
-ended() { kubectl -n abfs-ci get job abfs-example-build \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -q -e Complete -e Failed; }
-end=$(( $(date +%s) + 46800 ))
-until ended; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; break; }
-  sleep 60
-done
-kubectl -n abfs-ci get job abfs-example-build
-kubectl -n abfs-ci logs job/abfs-example-build -c build >cold-build.log
-ended && kubectl -n abfs-ci delete job abfs-example-build
+( ( end=$(( $(date +%s) + 46800 ))
+    until kubectl -n abfs-ci get job abfs-example-build \
+        -o jsonpath='{.status.conditions[?(@.status=="True")].type}' |
+        grep -q -e Complete -e Failed; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; exit 1; }
+      sleep 60
+    done ) && {
+    kubectl -n abfs-ci get job abfs-example-build
+    kubectl -n abfs-ci logs job/abfs-example-build -c build >cold-build.log &&
+    kubectl -n abfs-ci delete job abfs-example-build
+  } )
 ```
 
 Check: `COMPLETIONS 1/1`; the log ends with `build completed successfully`; the `cache: hits:` ratio is close to 0.
@@ -951,29 +993,35 @@ If it fails: `OOMKilled` means `ci.exampleJob.resources` is too small ([Sizing](
 Start the same Job again: a new pod at the same mount path `/work/src` ([Build cache hits](ci-job.md#build-cache-hits)):
 
 ```sh
-helm template abfs chart/abfs -n abfs -f values.yaml -f values-images.yaml -f values-aaos.yaml \
-  --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
-  --set ci.exampleJob.branch=android-15.0.0_r36 \
-  --set ci.exampleJob.target=aosp_cf_x86_64_auto-bp1a-userdebug \
-  --show-only templates/ci-example-job.yaml | kubectl create -f -
-end=$(( $(date +%s) + 2700 ))
-until kubectl -n abfs-ci get pods -l job-name=abfs-example-build \
-    -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="build")].state}' |
-    grep -q -e running -e terminated; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the build container has not started after 45 minutes" >&2; break; }
-  sleep 30
-done
-kubectl -n abfs-ci logs -f job/abfs-example-build -c build
-ended() { kubectl -n abfs-ci get job abfs-example-build \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -q -e Complete -e Failed; }
-end=$(( $(date +%s) + 46800 ))
-until ended; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; break; }
-  sleep 60
-done
-kubectl -n abfs-ci get job abfs-example-build
-kubectl -n abfs-ci logs job/abfs-example-build -c build >warm-build.log
-ended && kubectl -n abfs-ci delete job abfs-example-build
+( helm template abfs chart/abfs -n abfs -f values.yaml -f values-images.yaml -f values-aaos.yaml \
+    --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
+    --set ci.exampleJob.branch=android-15.0.0_r36 \
+    --set ci.exampleJob.target=aosp_cf_x86_64_auto-bp1a-userdebug \
+    --show-only templates/ci-example-job.yaml | kubectl create -f - &&
+  ( end=$(( $(date +%s) + 2700 ))
+    until kubectl -n abfs-ci get pods -l job-name=abfs-example-build \
+        -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="build")].state}' |
+        grep -q -e running -e terminated; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the build container has not started after 45 minutes" >&2; exit 1; }
+      sleep 30
+    done ) &&
+  kubectl -n abfs-ci logs -f job/abfs-example-build -c build )
+```
+
+Then wait for the end, as for the cold build:
+
+```sh
+( ( end=$(( $(date +%s) + 46800 ))
+    until kubectl -n abfs-ci get job abfs-example-build \
+        -o jsonpath='{.status.conditions[?(@.status=="True")].type}' |
+        grep -q -e Complete -e Failed; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; exit 1; }
+      sleep 60
+    done ) && {
+    kubectl -n abfs-ci get job abfs-example-build
+    kubectl -n abfs-ci logs job/abfs-example-build -c build >warm-build.log &&
+    kubectl -n abfs-ci delete job abfs-example-build
+  } )
 ```
 
 Check: `COMPLETIONS 1/1`.

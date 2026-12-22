@@ -464,11 +464,30 @@ and the allocatable ephemeral storage in GiB (values.yaml, ci.localSsd).
 {{- end -}}
 
 {{/*
-"true" when a machine type attaches Local SSD: an -lssd type, or Z3, Z4D and Z4M, whose
-names need not say so. Arg: machine type.
+Fails for a machine family, or a machine type of a family, that the chart does not support,
+in the classes it renders.
+C4A and N4A are Arm; the images are linux/amd64. computeClasses.ci.nodepools names existing
+pools, whose machines the chart does not see.
 */}}
-{{- define "abfs.ci.isLocalSsdType" -}}
-{{- if regexMatch "lssd|^z3-|^z4d-|^z4m-" (toString .) -}}true{{- end -}}
+{{- define "abfs.validateMachineSeries" -}}
+{{- $cc := .Values.computeClasses -}}
+{{- $series := list "n4" "n4d" "c4" "c4d" -}}
+{{- $msg := "computeClasses.%s entry %q: the chart supports only the x86 machine series n4, n4d, c4 and c4d" -}}
+{{- $on := dict "ci" .Values.ci.enabled "server" .Values.server.enabled "pusherSeed" .Values.pusher.enabled "pusherSteady" .Values.pusher.enabled -}}
+{{- range $class, $enabled := $on -}}
+{{- if $enabled -}}
+{{- range $f := (index $cc $class).families -}}
+{{- if not (has $f $series) -}}
+{{- fail (printf $msg (printf "%s.families" $class) $f) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $mt := $cc.ci.machineTypes -}}
+{{- if and $.Values.ci.enabled (not (has (splitList "-" $mt | first) $series)) -}}
+{{- fail (printf $msg "ci.machineTypes" $mt) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/* cacheman's --evict-threshold in bytes: 90 % of ci.cacheman.cacheDisk. */}}
@@ -536,8 +555,8 @@ starting server refuses the file, and a running one keeps the previous roles.
 {{- end -}}
 
 {{/*
-Checks that do not belong to one object: the backend names, the server memory bound and
-the CI node disk.
+Checks that do not belong to one object: the backend names, the server memory bound, the
+machine series and the CI node disk.
 */}}
 {{- define "abfs.validate" -}}
 {{- include "abfs.login.validate" . -}}
@@ -631,6 +650,9 @@ the CI node disk.
 {{- fail (printf "ci.cacheman.cacheDisk %s is below 10Gi; cacheman's eviction threshold is 90 %% of it, and 0 would turn eviction off (docs/ci-job.md, \"Node disk\")" (toString .Values.ci.cacheman.cacheDisk)) -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.computeClasses.enabled -}}
+{{- include "abfs.validateMachineSeries" . -}}
+{{- end -}}
 {{- $ssd := .Values.ci.localSsd -}}
 {{- if and $ssd.enabled (not (and .Values.ci.enabled .Values.computeClasses.enabled)) -}}
 {{- fail "ci.localSsd.enabled needs ci.enabled and computeClasses.enabled: the Local SSD types are rules of the class abfs-ci" -}}
@@ -643,7 +665,7 @@ the CI node disk.
 {{- $bootTypes := not .Values.computeClasses.ci.machineTypes -}}
 {{- $ssdTypes := false -}}
 {{- range $mt := .Values.computeClasses.ci.machineTypes -}}
-{{- if include "abfs.ci.isLocalSsdType" $mt -}}
+{{- if contains "lssd" $mt -}}
 {{- if not (hasKey $table $mt) -}}
 {{- fail (printf "computeClasses.ci.machineTypes entry %q attaches Local SSD; the chart supports only c4d-standard and c4d-highmem -lssd types with 32, 48, 64, 96, 192 or 384 vCPUs (values.yaml, ci.localSsd)" $mt) -}}
 {{- end -}}

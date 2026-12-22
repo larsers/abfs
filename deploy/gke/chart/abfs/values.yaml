@@ -353,13 +353,16 @@ ci:
     # Directory of the static tool set in the abfs-client image.
     toolDir: /opt/abfs/bin
     # No CPU limit and no GOMAXPROCS: the one cacheman of a node serves every build pod
-    # there, so it may use all cores. The request is a scheduling floor only.
+    # there, so it may use all cores. The CPU request is a scheduling floor only.
+    # The memory request equals the limit, so the node keeps it free: a node that runs out
+    # of memory evicts the pods above their request first, and without cacheman every build
+    # on the node fails.
     resources:
       requests:
         cpu: "2"
-        memory: 4Gi
+        memory: 12Gi
       limits:
-        memory: 8Gi
+        memory: 12Gi
   casfs:
     # image: COS nodes; the node image ships casfs (COS 133 build 44-193 or later ships
     # 0.1.24), the loader loads and checks it. daemonset: Ubuntu nodes; the loader builds
@@ -437,6 +440,8 @@ ci:
       limits:
         memory: 80Gi
 
+# families and machineTypes accept the x86 machine series n4, n4d, c4 and c4d only, custom
+# types such as n4-custom-32-131072 included; the render fails for any other.
 computeClasses:
   enabled: true
   # Node service account of every class (KCC base).
@@ -459,7 +464,8 @@ computeClasses:
     # (C4D -lssd only) need ci.localSsd.enabled; the render fails otherwise.
     machineTypes: []
     minCores: 32
-    minMemoryGb: 120
+    # Holds one cold full-tree build with the 80Gi of ci.exampleJob (docs/ci-job.md, "Sizing").
+    minMemoryGb: 128
     # GiB. Holds the node cache and the build outputs; it also sets the default Hyperdisk
     # IOPS and throughput. 1100 fits ci.cacheman.cacheDisk plus one ci.buildDisk; two
     # builds per node need 1600 (docs/ci-job.md, "Node disk").

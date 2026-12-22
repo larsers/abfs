@@ -249,19 +249,20 @@ The `abfs-ci` class holds back upgrades of existing CI pools with `maintenanceEx
 After every control plane upgrade, run one build pod before CI resumes, and record the versions it ran on:
 
 ```sh
-helm template abfs chart/abfs -n abfs -f <values.yaml> \
-  --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
-  --show-only templates/ci-example-job.yaml | kubectl create -f -
-ended() { kubectl -n abfs-ci get job abfs-example-build \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -q -e Complete -e Failed; }
-end=$(( $(date +%s) + 46800 ))
-until ended; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; break; }
-  sleep 60
-done
-kubectl -n abfs-ci get job abfs-example-build
-kubectl -n abfs-ci logs job/abfs-example-build --all-containers
-ended && kubectl -n abfs-ci delete job abfs-example-build
+( helm template abfs chart/abfs -n abfs -f <values.yaml> \
+    --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
+    --show-only templates/ci-example-job.yaml | kubectl create -f - &&
+  ( end=$(( $(date +%s) + 46800 ))
+    until kubectl -n abfs-ci get job abfs-example-build \
+        -o jsonpath='{.status.conditions[?(@.status=="True")].type}' |
+        grep -q -e Complete -e Failed; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; exit 1; }
+      sleep 60
+    done ) && {
+    kubectl -n abfs-ci get job abfs-example-build
+    kubectl -n abfs-ci logs job/abfs-example-build --all-containers &&
+    kubectl -n abfs-ci delete job abfs-example-build
+  } )
 kubectl get nodes -l cloud.google.com/compute-class=abfs-ci \
   -o custom-columns=NAME:.metadata.name,VERSION:.status.nodeInfo.kubeletVersion,KERNEL:.status.nodeInfo.kernelVersion
 ```
@@ -345,6 +346,10 @@ The bootstrap Job rewrites the two configs when they changed. `helm rollback abf
 
 The default of `computeClasses.ci.consolidationDelayMinutes` is now 60 minutes, up from 30: an empty CI node stays an hour, so builds that come within the hour find a warm node cache. Each node idles up to 30 minutes longer before it goes away. To keep 30, set it in your values file.
 
+The memory request and limit of cacheman (`ci.cacheman.resources`) are now both 12Gi, up from 4Gi and 8Gi; a CI node gets them with its next cacheman pod (`OnDelete`, as above), so replace that pod only while no build runs on the node. The memory floor of new CI nodes (`computeClasses.ci.minMemoryGb`) is now 128, up from 120.
+
+`computeClasses.*.families` and `computeClasses.ci.machineTypes` accept only the machine series n4, n4d, c4 and c4d. With any other series, `helm upgrade` fails before it changes anything and names the entry; replace it in your values file.
+
 `ci.cacheman.evictThreshold` was removed; the threshold is now 90 % of `ci.cacheman.cacheDisk`, so remove it from your values files. With `alerts.enabled`, `alerts.clusterName` is required.
 
 `computeClasses.server.zone` was removed; set `computeClasses.zones.primary` instead (empty means `backend.zone`). The CI class now creates nodes in the primary zone only, unless `computeClasses.zones.fallback` lists more zones; CI nodes in other zones stay until consolidation removes them.
@@ -399,7 +404,11 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
 
    ```sh
    helm uninstall abfs -n abfs --timeout 30m
-   until [ -z "$(kubectl get nodes -l cloud.google.com/compute-class -o name)" ]; do sleep 30; done
+   ( end=$(( $(date +%s) + 1800 ))
+     until nodes=$(kubectl get nodes -l cloud.google.com/compute-class -o name) && [ -z "$nodes" ]; do
+       [ "$(date +%s)" -ge "$end" ] && { echo "ABFS nodes are left after 30 minutes: $nodes" >&2; exit 1; }
+       sleep 30
+     done )
    ```
 
    This removes the Gateway, its load balancer and the ComputeClasses. The reserved Gateway address, the pusher PVCs and the namespace `abfs-ci` stay.
@@ -553,7 +562,7 @@ The release bundle holds this folder's `AGENTS.md`, `README.md`, `Makefile`, `ch
 From the bundle root, these run as in `deploy/gke`:
 
 - every `kubectl` and `helm` command of this runbook, and `scripts/load-images.sh`;
-- `make check` (lint, template, kustomize, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
+- `make check` (lint, template, upgrade, kustomize, examples, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
 
 These need a clone of the ABFS repository at the deployed commit:
 

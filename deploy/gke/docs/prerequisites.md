@@ -10,11 +10,11 @@ On the admin workstation: `gcloud`, `kubectl` (with kustomize), `helm` 4, `skope
 
 ## Cluster
 
-GKE Standard with a regional control plane. Autopilot does not allow the privileged CI pods. For node counts, address ranges, quotas and the backend size of a large farm, see [sizing](sizing.md).
+GKE Standard with a regional control plane. By default, Autopilot blocks the privileged CI pods; Google can let an eligible organization allowlist [its own privileged workloads](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/about-autopilot-privileged-workloads#customer-owned-privileged-workloads), which these guides do not cover. For node counts, address ranges, quotas and the backend size of a large farm, see [sizing](sizing.md).
 
 | Item | Setting |
 | --- | --- |
-| GKE version | a version whose COS image ships casfs 0.1.24 or later: COS 133 from build 44-193, first in 1.37.2-gke.1325000 on the Rapid channel ([GKE version for the CI nodes](#gke-version-for-the-ci-nodes)). With `ci.casfs.provider: daemonset`, 1.36.4-gke.1082000 or later (the ComputeClass `maintenanceExclusion` field), and no enforced `constraints/compute.requireShieldedVm` ([Secure boot on the CI nodes](#secure-boot-on-the-ci-nodes)). HPA rightsizing (Preview) needs 1.36.3-gke.1630000 or later. |
+| GKE version | 1.37.3-gke.1303000 or later for a new cluster, with a COS image that ships casfs 0.1.24 or later: COS 133 from build 44-193 ([GKE version for the CI nodes](#gke-version-for-the-ci-nodes)). With `ci.casfs.provider: daemonset`, 1.36.4-gke.1082000 or later (the ComputeClass `maintenanceExclusion` field) outside the range that section names, and no enforced `constraints/compute.requireShieldedVm` ([Secure boot on the CI nodes](#secure-boot-on-the-ci-nodes)). HPA rightsizing (Preview) needs 1.36.3-gke.1630000 or later. |
 | Gateway API | channel `standard` |
 | Workload Identity | `workloadPool: <project>.svc.id.goog`, GKE metadata server on every node pool |
 | Managed OpenTelemetry | scope `COLLECTION_AND_INSTRUMENTATION_COMPONENTS`, GKE 1.34.1-gke.2178000 or later. The chart sets the OTLP environment itself and uses no Instrumentation resource. |
@@ -106,7 +106,20 @@ Set it when the cluster is created. Turning it on or off later recreates the nod
 
 With the default `ci.casfs.provider: image`, the CI nodes run COS and load the casfs module of the node image. The client tools need casfs 0.1.24 or later (interface 1.5.0). The loader refuses older modules, and build pods on such a node never start.
 
-Each GKE version uses one COS image; the GKE release notes name it, for example `cos-133-19999-44-193` for 1.37.2-gke.1325000. [Install step 3](install.md#3-gke-version-for-the-ci-nodes) reads its casfs version (`ebuild_version`), which must be 0.1.24 or later. If your channel has no such version, use the Rapid channel (no GKE SLA), or `ci.casfs.provider: daemonset` with Ubuntu CI nodes, which needs [egress](#egress-for-the-ci-nodes).
+Each GKE version uses one COS image; the GKE release notes name it, for example `cos-133-19999-372-19` for 1.37.4-gke.1117000. The first version with a matching casfs is 1.37.2-gke.1325000 (`cos-133-19999-44-193`). [Install step 3](install.md#3-gke-version-for-the-ci-nodes) reads the casfs version (`ebuild_version`), which must be 0.1.24 or later. If your channel has no such version outside the range below, use the Rapid channel (no GKE SLA), or `ci.casfs.provider: daemonset` with Ubuntu CI nodes, which needs [egress](#egress-for-the-ci-nodes).
+
+**Dropped TCP traffic in earlier 1.37 versions.** COS nodes on 1.37.1-gke.3011000 through 1.37.3-gke.1214000 can drop TCP traffic that arrives at a node and that the node forwards to a Pod on another node, on third-generation or newer machine series such as N4, N4D, C4 and C4D ([GKE release note of 2026-12-15](https://docs.cloud.google.com/kubernetes-engine/docs/release-notes#December_15_2026)). This is the path of NodePort and passthrough LoadBalancer Services with `externalTrafficPolicy: Cluster`, instance group Ingress and custom forwarding. The chart creates none of these; other workloads of the cluster can. 1.37.3-gke.1303000 has the fix and is the minimum for a new cluster. With `ci.casfs.provider: daemonset`, 1.36 versions work too, but avoid the range: the server and pusher nodes run COS.
+
+Move an existing cluster in that range to a fixed version, control plane first: soon if a workload uses such a path, else in your next maintenance. The new CI nodes start with an empty cache. A cluster on the Regular channel can take a newer patch of its own minor version from Rapid this way. Do not start during a seed.
+
+```sh
+gcloud container clusters upgrade abfs --project example-project --region europe-west4 \
+  --master --cluster-version 1.37.4-gke.1117000
+kubectl get nodes -L cloud.google.com/compute-class,cloud.google.com/gke-nodepool
+gcloud container clusters upgrade abfs --project example-project --region europe-west4 --node-pool <pool>
+```
+
+Run the last command for each system, server and pusher pool. The CI pools hold version upgrades ([Node upgrades](#node-upgrades)), so replace them: pause CI dispatch, cordon their nodes, wait until the builds end, drain the uploads as in [Upgrades](runbook.md#upgrades), and delete the pools. GKE creates new CI pools on the control plane's version; create a hand-made pool again yourself. Then run the [canary](runbook.md#canary-after-every-control-plane-upgrade).
 
 ### Secure boot on the CI nodes
 
@@ -114,7 +127,7 @@ Every class turns secure boot and integrity monitoring on; COS loads the casfs m
 
 ### Move to the Regular channel
 
-Move from Rapid to Regular once Regular offers the cluster's minor version at a version whose COS image ships casfs 0.1.24 or later. GKE refuses the change otherwise. List the versions and check the COS image of each as above:
+Rapid has no GKE SLA. Regular offers 1.37 versions with a matching casfs, but check that they are outside the [range that can drop TCP traffic](#gke-version-for-the-ci-nodes). Move once Regular offers 1.37.3-gke.1303000 or later. The cluster's control plane version must be available in Regular, or GKE refuses the change. List the versions and check the COS image as above:
 
 ```sh
 gcloud container get-server-config --location europe-west4 --project example-project \
@@ -289,9 +302,9 @@ When the repository is in another project, grant both roles there:
 
 ```sh
 gcloud artifacts repositories add-iam-policy-binding abfs --project <registry project> \
-  --location europe-west4 --role roles/artifactregistry.reader \
+  --location europe-west4 --condition=None --role roles/artifactregistry.reader \
   --member serviceAccount:abfs-nodes@example-project.iam.gserviceaccount.com
-gcloud projects add-iam-policy-binding <registry project> \
+gcloud projects add-iam-policy-binding <registry project> --condition=None \
   --role roles/serviceusage.serviceUsageConsumer \
   --member serviceAccount:abfs-nodes@example-project.iam.gserviceaccount.com
 ```
@@ -304,7 +317,7 @@ A Docker repository for the four images, in the region of the cluster. The KCC t
 
 ## IOPS fallback node pool for CI
 
-A ComputeClass sets no boot disk IOPS: an auto-created CI node gets the Hyperdisk Balanced defaults for its size. If builds are limited by boot disk speed, create CI node pools by hand with provisioned IOPS and list them first in the class. GKE applies the class's `nodePoolConfig` only to pools it creates, and a `nodepools` rule takes no other field, so the pool sets every class setting itself. Create it after the KCC apply, because it uses the node service account:
+The chart sets no boot disk IOPS or throughput in its ComputeClasses (the class fields `bootDiskProvisionedIops` and `bootDiskProvisionedThroughput` need GKE 1.37.2-gke.1803000 or later): an auto-created CI node gets the Hyperdisk Balanced defaults for its size. If builds are limited by boot disk speed, create CI node pools by hand with provisioned IOPS and list them first in the class. GKE applies the class's `nodePoolConfig` only to pools it creates, and a `nodepools` rule takes no other field, so the pool sets every class setting itself. Create it after the KCC apply, because it uses the node service account:
 
 ```sh
 gcloud container node-pools create abfs-ci-iops \
@@ -345,7 +358,7 @@ gcloud compute disks describe <node name> --project example-project --zone <zone
 
 These are steps of the [install](install.md):
 
-- a GKE version whose COS image ships casfs 0.1.24 or later, and the `no_minor_upgrades` exclusion ([GKE version for the CI nodes](#gke-version-for-the-ci-nodes)), unless `ci.casfs.provider` is `daemonset`;
+- GKE 1.37.3-gke.1303000 or later with a COS image that ships casfs 0.1.24 or later, and the `no_minor_upgrades` exclusion ([GKE version for the CI nodes](#gke-version-for-the-ci-nodes)), unless `ci.casfs.provider` is `daemonset`, which has [its own minimum](#cluster);
 - no namespace `abfs-ci` from elsewhere: the chart creates it with Pod Security level `privileged` (the KCC base creates only `abfs`), unless `namespaces.createCi` is false;
 - the Secret `gerrit-credentials` in `abfs` with the key `.netrc` (and `.gitcookies` when `pusher.gerrit.cookies` is true);
 - the images in Artifact Registry, with their digests in `values-images.yaml` or `images.txt`;

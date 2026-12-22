@@ -1,0 +1,99 @@
+{
+  "ComputeClass abfs-ci": {},
+  "ComputeClass abfs-pusher-seed": {},
+  "ComputeClass abfs-pusher-steady": {},
+  "ComputeClass abfs-server": {},
+  "ConfigMap abfs-bootstrap-config": {},
+  "ConfigMap abfs-ci/abfs-casfs-loader": {},
+  "DaemonSet abfs-ci/abfs-cacheman": {
+    "selector": {
+      "matchLabels": {
+        "app.kubernetes.io/component": "cacheman",
+        "app.kubernetes.io/name": "abfs"
+      }
+    }
+  },
+  "DaemonSet abfs-ci/abfs-casfs-loader": {
+    "selector": {
+      "matchLabels": {
+        "app.kubernetes.io/component": "casfs-loader",
+        "app.kubernetes.io/name": "abfs"
+      }
+    }
+  },
+  "Deployment abfs-server": {
+    "selector": {
+      "matchLabels": {
+        "app.kubernetes.io/component": "server",
+        "app.kubernetes.io/name": "abfs"
+      }
+    }
+  },
+  "GCPBackendPolicy abfs-server": {},
+  "Gateway abfs": {},
+  "HTTPRoute abfs-server": {},
+  "HealthCheckPolicy abfs-server": {},
+  "HorizontalPodAutoscaler abfs-server": {},
+  "Job abfs-bootstrap": {},
+  "Namespace abfs-ci": {},
+  "NetworkPolicy abfs-server": {},
+  "Pod abfs-ci/abfs-test-ci-tools": {},
+  "Pod abfs-test-server-health": {},
+  "PodDisruptionBudget abfs-pusher": {},
+  "PodDisruptionBudget abfs-server": {},
+  "PriorityClass abfs-ci-node": {
+    "preemptionPolicy": "PreemptLowerPriority",
+    "value": 1000000000
+  },
+  "Service abfs-pusher": {
+    "clusterIP": "None"
+  },
+  "Service abfs-server": {
+    "clusterIP": ""
+  },
+  "ServiceAccount abfs-server": {
+    "iam.gke.io/gcp-service-account": "abfs-server@example-project.iam.gserviceaccount.com"
+  },
+  "StatefulSet abfs-pusher": {
+    "podManagementPolicy": "Parallel",
+    "selector": {
+      "matchLabels": {
+        "app.kubernetes.io/component": "pusher",
+        "app.kubernetes.io/name": "abfs"
+      }
+    },
+    "serviceName": "abfs-pusher",
+    "volumeClaimTemplates": [
+      {
+        "metadata": {
+          "labels": {
+            "app.kubernetes.io/component": "pusher",
+            "app.kubernetes.io/name": "abfs"
+          },
+          "name": "data"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "1Ti"
+            }
+          },
+          "storageClassName": "abfs-hyperdisk-balanced"
+        }
+      }
+    ]
+  },
+  "StorageClass abfs-hyperdisk-balanced": {
+    "parameters": {
+      "type": "hyperdisk-balanced"
+    },
+    "provisioner": "pd.csi.storage.gke.io",
+    "reclaimPolicy": "Delete",
+    "volumeBindingMode": "WaitForFirstConsumer"
+  },
+  "VerticalPodAutoscaler abfs-ci/abfs-cacheman": {},
+  "VerticalPodAutoscaler abfs-server": {}
+}
