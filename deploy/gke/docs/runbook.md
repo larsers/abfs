@@ -248,19 +248,20 @@ The `abfs-ci` class holds back upgrades of existing CI pools with `maintenanceEx
 After every control plane upgrade, run one build pod before CI resumes, and record the versions it ran on:
 
 ```sh
-helm template abfs chart/abfs -n abfs -f <values.yaml> \
-  --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
-  --show-only templates/ci-example-job.yaml | kubectl create -f -
-ended() { kubectl -n abfs-ci get job abfs-example-build \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}' | grep -q -e Complete -e Failed; }
-end=$(( $(date +%s) + 46800 ))
-until ended; do
-  [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; break; }
-  sleep 60
-done
-kubectl -n abfs-ci get job abfs-example-build
-kubectl -n abfs-ci logs job/abfs-example-build --all-containers
-ended && kubectl -n abfs-ci delete job abfs-example-build
+( helm template abfs chart/abfs -n abfs -f <values.yaml> \
+    --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
+    --show-only templates/ci-example-job.yaml | kubectl create -f - &&
+  ( end=$(( $(date +%s) + 46800 ))
+    until kubectl -n abfs-ci get job abfs-example-build \
+        -o jsonpath='{.status.conditions[?(@.status=="True")].type}' |
+        grep -q -e Complete -e Failed; do
+      [ "$(date +%s)" -ge "$end" ] && { echo "the Job has not ended after 13 hours; it is kept" >&2; exit 1; }
+      sleep 60
+    done ) && {
+    kubectl -n abfs-ci get job abfs-example-build
+    kubectl -n abfs-ci logs job/abfs-example-build --all-containers &&
+    kubectl -n abfs-ci delete job abfs-example-build
+  } )
 kubectl get nodes -l cloud.google.com/compute-class=abfs-ci \
   -o custom-columns=NAME:.metadata.name,VERSION:.status.nodeInfo.kubeletVersion,KERNEL:.status.nodeInfo.kernelVersion
 ```
@@ -402,7 +403,11 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
 
    ```sh
    helm uninstall abfs -n abfs --timeout 30m
-   until [ -z "$(kubectl get nodes -l cloud.google.com/compute-class -o name)" ]; do sleep 30; done
+   ( end=$(( $(date +%s) + 1800 ))
+     until nodes=$(kubectl get nodes -l cloud.google.com/compute-class -o name) && [ -z "$nodes" ]; do
+       [ "$(date +%s)" -ge "$end" ] && { echo "ABFS nodes are left after 30 minutes: $nodes" >&2; exit 1; }
+       sleep 30
+     done )
    ```
 
    This removes the Gateway, its load balancer and the ComputeClasses. The reserved Gateway address, the pusher PVCs and the namespace `abfs-ci` stay.

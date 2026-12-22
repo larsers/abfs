@@ -10,6 +10,7 @@ The open-source ABFS (Android Build File System) on GKE Standard, for CI builds 
 
 - **Ask the human before** any step that spends money, creates or deletes a cloud resource, or changes IAM. Show the step's **Creates** line and command, and wait for a yes. Read-only commands (`describe`, `list`, `get`, `logs`, `helm template`, `kubectl kustomize`, `make check`) need no approval.
 - **Check the admin's roles** against `docs/install.md` step 2 before step 2. A missing `roles/iam.serviceAccountUser` on `abfs-system-nodes` fails step 6; a missing `roles/logging.viewer` fails step 14. Granting a role needs a yes.
+- **Check the quota** in step 2, before anything billable exists. The default install needs 204 N4 vCPUs, 5,172 GB of Hyperdisk Balanced and 3 Bigtable nodes; more for larger values. Show the limits; a quota request needs a yes.
 - **The network is shared.** Run the read-only check of step 4.0, show it, and create nothing in step 4 until the human or the network owner agrees what to create and what to reuse.
 - **Never skip a check.** Compare each check's output with `docs/install.md`; start the next step only after it passes.
 - **Stop on a failed check.** Report the command, output and troubleshooting pointer, and propose a fix. Do not improvise, and do not retry a step that creates resources without asking.
@@ -45,7 +46,7 @@ Ask for each; say which defaults they may keep.
 - What the network has (step 4.0): private zones for `googleapis.com`, `pkg.dev`, `gcr.io`, endpoints for Google APIs, a Cloud NAT gateway; whether other subnets may get NAT egress.
 - An existing proxy-only subnet, or a free `/23` (`/22` for thousands of CI nodes) outside the node subnet, the Pod range, `PSC_IP` and peered ranges; in a Shared VPC also outside the Pod and Service secondary ranges.
 - A free IP for the Private Service Connect endpoint; whether admin hosts need the `gke.goog` zone.
-- Cluster name, GKE version and channel (default `1.37.2-gke.1803000`, Rapid), maintenance window.
+- Cluster name, GKE version and channel (default `1.37.4-gke.1117000`, Rapid; 1.37.3-gke.1303000 or later), maintenance window.
 - The admin account, and who gets cluster access with which role.
 - The CI system, where it runs, and its Google service account (attached or through Workload Identity Federation, never a key).
 - Backend mode: `backend-new`, or `backend-existing` with the existing resource names.

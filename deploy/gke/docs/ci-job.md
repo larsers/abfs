@@ -219,7 +219,7 @@ Airflow starts each build as a pod in the ABFS cluster with `GKEStartPodOperator
 - `roles/container.clusterViewer` for the environment's service account on the ABFS cluster's project, and the Role and RoleBinding below in `abfs-ci`. The role holds `container.clusters.get` and `container.clusters.connect` and grants nothing inside the cluster. Do not grant `roles/container.viewer`, `roles/container.developer` or `roles/container.admin`: they open every namespace.
 
 ```sh
-gcloud projects add-iam-policy-binding example-project \
+gcloud projects add-iam-policy-binding example-project --condition=None \
   --member serviceAccount:<environment service account email> \
   --role roles/container.clusterViewer
 ```
