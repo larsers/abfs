@@ -43,6 +43,8 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.NoLocalCache, "no-local-cache", "", "Do not use local cache and connect to server directly (override config)")
 	optflags.OptBool(fl, &c.FsyncObjects, "fsync-objects", "", "Fsync objects when writing to localcache (override config)")
 	optflags.OptString(fl, &c.AuthAudience, "auth-audience", "", "The audience to use for the auth token (override config)")
+	optflags.OptString(fl, &c.OIDCIssuer, "oidc-issuer", "", "The URL of the company login service for --auth-type oidc (override config)")
+	optflags.OptString(fl, &c.OIDCClientID, "oidc-client-id", "", "The ID that the company login service gave to ABFS (override config)")
 	optflags.OptBool(fl, &c.RemoteReadOnly, "remote-read-only", "", "Run ABFS with remote read-only access (override config)")
 	optflags.OptBool(fl, &c.GitPrefetching, "git-prefetching", "", "Prefetch git objects to speed up git operations")
 	optflags.OptVar(fl, &c.FSType, "fs", "", fmt.Sprintf("Filesystem type [%s] (override config)", instance.CASFSTypes()))

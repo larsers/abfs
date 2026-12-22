@@ -19,9 +19,9 @@ import (
 	"fmt"
 )
 
-// We only support GCP user or service account authentication.
-// This can move to a plugin based solution in the future if required
-// to enable users to extend.
+// AuthType is how a client logs in at the server: with a GCP user or service account, or at an OpenID
+// Connect login service. This can move to a plugin based solution in the future if required to enable
+// users to extend.
 type AuthType string
 type AuthInfo struct {
 	Type       AuthType
@@ -29,13 +29,18 @@ type AuthInfo struct {
 	RootCAFile string
 	// TLSServerName is the name to expect in the server certificate, if not the host dialed.
 	TLSServerName string
-	DisableTLS    bool
+	// OIDCIssuer, OIDCClientID and LoginFile are for AuthTypeOIDC.
+	OIDCIssuer   string
+	OIDCClientID string
+	LoginFile    string
+	DisableTLS   bool
 }
 
 const (
 	AuthTypeNone    AuthType = "none"
 	AuthTypeGCPUser AuthType = "gcpuser"
 	AuthTypeGCPSA   AuthType = "gcpsa"
+	AuthTypeOIDC    AuthType = "oidc"
 )
 
 func (t *AuthType) Set(value string) error {
@@ -46,6 +51,8 @@ func (t *AuthType) Set(value string) error {
 		*t = AuthTypeGCPUser
 	case AuthTypeGCPSA:
 		*t = AuthTypeGCPSA
+	case AuthTypeOIDC:
+		*t = AuthTypeOIDC
 	default:
 		return errors.New("invalid auth type")
 	}
@@ -60,7 +67,7 @@ func (t *AuthType) Type() string {
 }
 
 func AuthTypes() string {
-	return fmt.Sprintf("%s,%s,%s", AuthTypeNone, AuthTypeGCPUser, AuthTypeGCPSA)
+	return fmt.Sprintf("%s,%s,%s,%s", AuthTypeNone, AuthTypeGCPUser, AuthTypeGCPSA, AuthTypeOIDC)
 }
 
 func (AuthType) EnumValues() [][2]string {
@@ -68,6 +75,7 @@ func (AuthType) EnumValues() [][2]string {
 		{string(AuthTypeNone), "No authentication"},
 		{string(AuthTypeGCPUser), "GCP user authentication (gcloud)"},
 		{string(AuthTypeGCPSA), "GCP service account authentication"},
+		{string(AuthTypeOIDC), "Company login service (abfs login)"},
 	}
 }
 

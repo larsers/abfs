@@ -37,6 +37,8 @@ type Config struct {
 	NoLocalCache        bool          `yaml:"no-local-cache,omitempty" json:",omitempty" desc:"Bypass local cache and connect directly to server"`
 	AuthType            AuthType      `yaml:"auth-type,omitempty" json:",omitempty" desc:"Authentication type"`
 	AuthAudience        string        `yaml:"auth-audience,omitempty" json:",omitempty" desc:"Audience for authentication token"`
+	OIDCIssuer          string        `yaml:"oidc-issuer,omitempty" json:",omitempty" desc:"URL of the company login service for auth-type oidc"`
+	OIDCClientID        string        `yaml:"oidc-client-id,omitempty" json:",omitempty" desc:"ID that the company login service gave to ABFS"`
 	RootCAFile          string        `yaml:"root-ca-file,omitempty" json:",omitempty" desc:"Custom root CA certificate file path"`
 	TLSServerName       string        `yaml:"tls-server-name,omitempty" json:",omitempty" desc:"Name to expect in the server certificate instead of the remote server host"`
 	DisableTLS          bool          `yaml:"disable-tls,omitempty" json:",omitempty" desc:"Disable TLS for remote connections"`
@@ -69,6 +71,8 @@ type Config struct {
 
 	GCKeepAlive              bool          `yaml:"gc-keepalive,omitempty" json:",omitempty" desc:"Keep live mounts and workspace snapshots visible to the server GC: refresh the mount ref, touch the mount's objects, give each ws snapshot a ref, and keep local writes in the cache until the server confirms them"`
 	GCKeepAliveTouchInterval time.Duration `yaml:"gc-keepalive-touch-interval,omitempty" json:",omitempty" desc:"With gc-keepalive, interval between Headers touches of a live mount's objects for the server GC; zero disables"`
+	// LoginFile is where "abfs login" keeps the login of this instance. It cannot be configured.
+	LoginFile string `yaml:"-" json:",omitempty"`
 	// GCKeepAliveRefInterval is always GCKeepAliveRefInterval and cannot be
 	// configured; the mount details record it for the server GC.
 	GCKeepAliveRefInterval time.Duration `yaml:"-" json:",omitempty"`
@@ -115,6 +119,8 @@ type ConfigOptional struct {
 	NoLocalCache        *bool          `yaml:"no-local-cache,omitempty" json:",omitempty"`
 	AuthType            *AuthType      `yaml:"auth-type,omitempty" json:",omitempty"`
 	AuthAudience        *string        `yaml:"auth-audience,omitempty" json:",omitempty"`
+	OIDCIssuer          *string        `yaml:"oidc-issuer,omitempty" json:",omitempty"`
+	OIDCClientID        *string        `yaml:"oidc-client-id,omitempty" json:",omitempty"`
 	RootCAFile          *string        `yaml:"root-ca-file,omitempty" json:",omitempty"`
 	TLSServerName       *string        `yaml:"tls-server-name,omitempty" json:",omitempty"`
 	DisableTLS          *bool          `yaml:"disable-tls,omitempty" json:",omitempty"`

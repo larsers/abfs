@@ -388,6 +388,9 @@ func (c *Config) EffectiveRemoteServers() []string {
 func (c *Config) GetAuthInfo() AuthInfo {
 	info := CreateAuthInfo(c.AuthType, c.AuthAudience, c.RootCAFile, c.DisableTLS)
 	info.TLSServerName = c.TLSServerName
+	info.OIDCIssuer = c.OIDCIssuer
+	info.OIDCClientID = c.OIDCClientID
+	info.LoginFile = c.LoginFile
 	return info
 }
 
