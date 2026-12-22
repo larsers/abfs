@@ -69,7 +69,7 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.hpa.scaleDownPeriodSeconds` | `300` | After the window, at most one replica goes per period |
 | `server.caches.headers` | `100000000` | Object header entries, about 180 B each (up to 18 GB) |
 | `server.caches.contents` | `400000` | Content entries, up to about 49 KB each (up to about 20 GB; the server's own default of 1,000,000 can reach 49 GB) |
-| `server.memoryLimit` | `48Gi` | Memory request and limit. `GOMEMLIMIT` is 90 % of it. The render fails when headers x 180 B + contents x 49 KB + 6 GiB exceed it, or + 7 GiB with `server.gc.enabled`. |
+| `server.memoryLimit` | `48Gi` | Memory request and limit. `GOMEMLIMIT` is 90 % of it. The render fails when headers x 180 B + contents x 49 KB + 6 GiB exceed it. `server.gc.enabled` adds 1 GiB to that, `server.reapi.enabled` 4 GiB. |
 | `server.cpuRequest` | `14` | CPU request; no CPU limit. `GOMAXPROCS` follows the request. 14 fits one replica on a 16-vCPU node; 16 would need a 32-vCPU node. |
 | `server.vpa.enabled` | `true` | Create a VerticalPodAutoscaler for the server, CPU only |
 | `server.vpa.mode` | `Off` | `Off` (recommendations only) or `Recreate` (applies them by recreating pods); no in-place resizing ([Right-sizing](#right-sizing)). With `server.hpa.enabled`, `Recreate` needs `hpaRightsizing: true`, or the render fails. |
@@ -82,7 +82,10 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which neither backend mode creates by default: `components/gc` with `backend-new`, then `init --gc` ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). Also sets the clients' `gc-keepalive`, `true` or `false`, in `config:clients/configs` and in the local config that cacheman writes on each CI node, which the mounts there read before cacheman has the remote config and which wins over it. cacheman updates `OnDelete`, so a change reaches a node with a new cacheman pod ([runbook](runbook.md#turn-it-on)). A release with `server.enabled: false` writes `gc-keepalive` nowhere: its CI nodes take it from the client config of the server release, which cacheman reads after it starts. A mount that starts on a new node before then runs without keep-alive until it ends, and delete cycles refuse while it counts as live (exit 4). Check a node with `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config \| grep '^gc-keepalive:'`, which prints `gc-keepalive: true` once cacheman has the client config. |
 | `server.linksContent.enabled` | `false` | `--links-content`: objects above the threshold go to the clients as signed Cloud Storage URLs, outside the Gateway. Needs the KCC component `links-content` ([sizing](sizing.md#gateway)). |
 | `server.linksContent.thresholdBytes` | `1048576` | `--links-content-threshold`; the render fails below 1 with links on |
-| `server.extraArgs` | `[]` | More server flags. `--gc` fails the render; set `server.gc.enabled`, which also sets the clients' `gc-keepalive`. |
+| `server.reapi.enabled` | `false` | `--reapi-enabled`: the server is also a remote cache for clients of the Remote Execution API, at the address of the Gateway (`doc/sysadmin/REAPI.md`). The tables `sha256` and `chunkmappings` must exist, or the server does not start: on a running install, apply the KCC overlay or run `init` first ([runbook](runbook.md#conformance-check)). Without `googleLogin.required`, everyone who reaches the Gateway can store results that other builds use. Adds up to 4 GiB of server memory, which the memory check counts. |
+| `server.reapi.uploadDisk.size` | `100Gi` | Disk of each replica for uploads above 1 MiB until they are complete, up to 128 at once. It comes and goes with the pod. When it is full, uploads fail and the server keeps running. |
+| `server.reapi.uploadDisk.storageClass` | `""` | Empty uses `pusher.dataDisk.storageClass` |
+| `server.extraArgs` | `[]` | More server flags. `--gc` and `--reapi-enabled` fail the render; set `server.gc.enabled` or `server.reapi.enabled`, which also set what belongs to them. |
 | `server.preStopSleepSeconds` | `120` | Time the pod keeps serving after its endpoint is removed, at least `gateway.drainingTimeoutSec` plus about 60 s |
 | `server.terminationGracePeriodSeconds` | `240` | preStop (120 s) + the longest stop after SIGTERM (105 s: `server.drainDelay`, `server.shutdownTimeout`, with `server.gc.enabled` up to 20 s of GC touches and 30 s of heartbeat delete, 15 s of telemetry flush) + 15 s margin. Raise it with any of these. |
 | `server.minReadySeconds` | `60` | |
@@ -148,7 +151,7 @@ TLS and a login with Google accounts, off by default. Turn it on in the order of
 | `pusher.port` | `9998` | HTTP `/info` port (`defaults.port` of the pool), also the readiness probe |
 | `pusher.dataDisk.size` | `1Ti` | PVC per pusher |
 | `pusher.dataDisk.storageClass` | `abfs-hyperdisk-balanced` | |
-| `pusher.dataDisk.createStorageClass` | `true` | Create that StorageClass (Hyperdisk Balanced, `WaitForFirstConsumer`, expandable) |
+| `pusher.dataDisk.createStorageClass` | `true` | Create that StorageClass (Hyperdisk Balanced, `WaitForFirstConsumer`, expandable). The upload disks of `server.reapi` use it too, also without pushers: with server and pushers in two releases, set it to `false` in one of them. |
 | `pusher.phase` | `seed` | `seed`: class `abfs-pusher-seed`, `seedResources`. `steady`: class `abfs-pusher-steady`, `steadyResources` and the memory VPA. |
 | `pusher.seedResources` | 28 CPU, 200Gi request and limit | Sized for the largest repository |
 | `pusher.steadyResources` | 7 CPU, 32Gi request and limit | A starting value; the VPA adjusts the memory. 7 CPU fits an 8-vCPU node. |

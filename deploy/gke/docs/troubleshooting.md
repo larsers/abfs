@@ -159,7 +159,7 @@ Events show `Startup probe failed: dial tcp ...:50051: connect: connection refus
 
 ## Render fails on the cache bounds
 
-`server.memoryLimit ... is below the cache bounds plus 6 GiB`: lower `server.caches.contents` or `server.caches.headers`, or raise `server.memoryLimit`. The chart counts 180 B per header and 49 KB per content entry, plus 6 GiB (7 GiB with `server.gc.enabled`). The defaults (100,000,000 headers, 400,000 contents, 48Gi) fit.
+`server.memoryLimit ... is below the cache bounds plus 6 GiB`: lower `server.caches.contents` or `server.caches.headers`, or raise `server.memoryLimit`. The chart counts 180 B per header and 49 KB per content entry, plus 6 GiB (1 GiB more with `server.gc.enabled`, 4 GiB more with `server.reapi.enabled`). The defaults (100,000,000 headers, 400,000 contents, 48Gi) fit.
 
 ## Render fails on the CI node disk
 

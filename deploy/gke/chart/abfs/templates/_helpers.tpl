@@ -549,12 +549,22 @@ the CI node disk.
 {{- end -}}
 {{- end -}}
 {{- $c := .Values.server.caches -}}
-{{- $base := 6442450944 -}}
-{{- $what := "6 GiB" -}}
+{{- $gib := 6 -}}
+{{- $with := list -}}
 {{- if .Values.server.gc.enabled -}}
 {{- /* The garbage collector's touch buffers: about 870 MB at the map row cap. */ -}}
-{{- $base = 7516192768 -}}
-{{- $what = "7 GiB with server.gc.enabled" -}}
+{{- $gib = add $gib 1 -}}
+{{- $with = append $with "server.gc.enabled" -}}
+{{- end -}}
+{{- if .Values.server.reapi.enabled -}}
+{{- /* The budgets for uploads (2 GiB), cuts and whole-blob reads (1 GiB each). */ -}}
+{{- $gib = add $gib 4 -}}
+{{- $with = append $with "server.reapi.enabled" -}}
+{{- end -}}
+{{- $base := mul $gib 1073741824 -}}
+{{- $what := printf "%d GiB" $gib -}}
+{{- with $with -}}
+{{- $what = printf "%s with %s" $what (join " and " .) -}}
 {{- end -}}
 {{- $need := add (mul (int64 $c.headers) 180) (mul (int64 $c.contents) 49000) $base -}}
 {{- $limit := include "abfs.bytes" .Values.server.memoryLimit | int64 -}}
@@ -565,6 +575,9 @@ the CI node disk.
 {{- range .Values.server.extraArgs -}}
 {{- if regexMatch "^--gc(=|$)" . -}}
 {{- fail (printf "server.extraArgs %q: set server.gc.enabled instead: it also sets gc-keepalive of the clients and counts the garbage collector in the server memory check" .) -}}
+{{- end -}}
+{{- if regexMatch "^--reapi-enabled(=|$)" . -}}
+{{- fail (printf "server.extraArgs %q: set server.reapi.enabled instead: it also gives uploads their own disk and counts them in the server memory check" .) -}}
 {{- end -}}
 {{- end -}}
 {{- with .Values.server.linksContent -}}
