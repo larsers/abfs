@@ -15,9 +15,11 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -283,6 +285,29 @@ func TestTokenCache_NewFileSlow(t *testing.T) {
 		require.NoError(err)
 		require.Equal(second, got)
 	})
+}
+
+func TestTokenCache_LogsEndedLoginOnce(t *testing.T) {
+	require := require.New(t)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	c, first := newCacheTestWithToken(t)
+
+	c.clock = c.clock.Add(30 * time.Minute)
+	_, err := c.get()
+	require.NoError(err)
+	c.finish(fetchResult{err: userLoginError("Your Google login has ended.")})
+	for range 3 {
+		c.clock = c.clock.Add(time.Minute)
+		got, err := c.get()
+		require.NoError(err)
+		require.Equal(first, got)
+		c.requireNoRefresh()
+	}
+	require.Equal(1, bytes.Count(buf.Bytes(), []byte("\n")), buf.String())
+	require.Contains(buf.String(), `Your Google login has ended. Run "gcloud auth application-default login".`)
+	require.NotContains(buf.String(), first)
 }
 
 func TestTokenCache_ClockSetBack(t *testing.T) {

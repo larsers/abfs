@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -242,7 +243,7 @@ func (c *tokenCache) refresh(r *refresh) {
 		c.retryAt = now.Add(retryPause)
 		r.err = err
 		if isFinal(err) {
-			c.loginEnded(r.file)
+			c.loginEnded(r.file, now)
 		}
 		return
 	}
@@ -254,11 +255,16 @@ func (c *tokenCache) refresh(r *refresh) {
 }
 
 // loginEnded is called once for each login that has ended, because only a new file starts another refresh.
-func (c *tokenCache) loginEnded(file fileVersion) {
+func (c *tokenCache) loginEnded(file fileVersion, now time.Time) {
+	if c.token == nil || !now.Before(c.token.Expiry) {
+		return
+	}
 	if c.tokenFile != file {
 		// The token is from a login that was replaced or removed.
 		c.token = nil
+		return
 	}
+	log.Printf("WARNING: the login for the ABFS server works only until %s: %v", c.token.Expiry.Format(time.TimeOnly), c.err)
 }
 
 // Subject returns the sub claim of a token from a TokenSource, which tells one user from another.
