@@ -35,6 +35,7 @@ bazel build \
 ```
 
 * Use `grpcs://` if clients connect with TLS.
+* If the server requires a login, see [Log in with Bazel](#log-in-with-bazel).
 * `--remote_timeout` limits each whole upload or download, 60 seconds by default. Raise it if your build has files of more than about 1 GB, for example `--remote_timeout=600`.
 * Results are separate for each `--remote_instance_name`. The files themselves are shared.
 * Add `--remote_download_outputs=toplevel` or `--remote_download_outputs=minimal` to leave outputs on the server.
@@ -97,9 +98,98 @@ Recommended settings:
 ## Access
 
 > [!WARNING]
-> Without ACLs, every client that can reach the server can store results, and other builds will use them. Only run it on a trusted network.
+> Without a login and roles, every client that can reach the server can store results, and other builds will use them. Only run it on a trusted network.
 
-With `--auth-enabled --acl-enabled`, a user needs the right to write map results to store build results. Reading them doesn't need that right.
+The cache uses the login of the ABFS service, see [Require authentication](README.md#require-authentication). With a [roles file](README.md#give-roles-to-users), the roles mean this here:
+
+| Role | What it allows |
+| --- | --- |
+| `reader` | Read files and results |
+| `writer` | The same as `reader`, and upload files, for example the inputs of remote execution |
+| `ci`, `pusher` | The same as `writer`, and store results for everyone |
+| `admin` | Everything |
+
+So give `writer` to developers, and `ci` to builds of reviewed code. Developers then use the results of CI. Bazel can keep their own results on their machine with `--disk_cache=<directory>`.
+
+With `--acl-enabled`, a user also needs the right to write map results to store results. Bazel doesn't learn from the server that this right is missing, and prints warnings about refused uploads.
+
+### Log in with Bazel
+
+Bazel gets the login from `abfs`, which the client install also links as `abfs-credential-helper`. First [set up the client](README.md#require-authentication) and log in as for ABFS. Then add this to `.bazelrc`:
+
+```
+build --remote_cache=grpcs://abfs.example.com:443
+build --credential_helper=abfs.example.com=abfs-credential-helper
+build --credential_helper_timeout=30s
+```
+
+* Always write the host in front of the helper. Without it, Bazel sends the login to every host that it talks to.
+* Use TLS. Without it, anyone on the network path can read the login and use it until it expires.
+* `abfs-credential-helper` must be in the `PATH` of Bazel. A full path works too.
+* For another ABFS instance, set `ABFS_INSTANCE` in the environment of Bazel.
+* For developers, also add `build --remote_upload_local_results=false`. It turns off a warning that they can't store results.
+* If the certificate of the server is from a private CA, add `build --tls_certificate=<CA file>`. Bazel doesn't read `root-ca-file` of ABFS.
+* `--google_default_credentials` doesn't work, because it sends another kind of token.
+
+To see what Bazel gets, run the command below. It prints the login, so don't share the output.
+
+```sh
+echo '{"uri":""}' | abfs-credential-helper get
+```
+
+### Log in with Buildbarn
+
+Buildbarn can use the same helper. This needs a version of `bb-storage` from 2026-11-23 or later in the scheduler and the workers. In their configuration, wherever the address of the ABFS server is:
+
+```jsonnet
+grpc: { client: {
+  address: 'abfs.example.com:443',
+  tls: {},  // for a private CA: { serverCertificateAuthorities: importstr '/abfs/ca.pem' }
+  credentialHelper: { path: '/abfs/abfs-credential-helper', timeout: '30s' },
+} }
+```
+
+* The images of Buildbarn have no C library, so they need a static `abfs`. Build it as below, and copy it into the containers:
+
+  ```sh
+  CGO_ENABLED=1 go build -tags netgo,osusergo \
+    -ldflags '-linkmode external -extldflags -static -s -w' \
+    -o abfs-credential-helper cmd/abfs/abfs.go
+  ```
+
+* The containers need no `abfs init`. Mount a directory with the file `default/config`, and set `ABFS_BASE_DIR` to the directory:
+
+  ```yaml
+  auth-type: gcpsa
+  auth-audience: https://abfs.example.com
+  ```
+
+* If the user of the container has no entry in `/etc/passwd`, also set `USER` to any name.
+* Give the scheduler a service account with the role `reader`, and the workers another one with `ci`. A build step fails if the worker can't store its result. On GKE, link the accounts as described for [gcpsa](README.md#require-authentication).
+
+> [!WARNING]
+> A worker stores the results of all build steps with its own role, whoever started the build. A build step can get the login of its worker, or change the results of later steps. So only let accounts with the role `ci` start remote builds.
+
+For this, the scheduler must know who calls. It can check the same login, with the public keys of the login service in a file. Buildbarn doesn't fetch them itself, and the service changes them from time to time, so update the file regularly. For Google accounts, they are at `https://www.googleapis.com/oauth2/v3/certs`:
+
+```jsonnet
+clientGrpcServers: [{
+  listenAddresses: [':8980'],
+  tls: { /* certificate of the scheduler */ },
+  authenticationPolicy: { jwt: {
+    jwksFile: '/abfs/jwks.json',
+    maximumCacheSize: 1000,
+    cacheReplacementPolicy: 'LEAST_RECENTLY_USED',
+    claimsValidationJmespathExpression: { expression:
+      "payload.iss == 'https://accounts.google.com' && payload.aud == 'https://abfs.example.com' && payload.email_verified" },
+    metadataExtractionJmespathExpression: { expression: '{"public": {"email": payload.email}}' },
+  } },
+}],
+executeAuthorizer: { jmespathExpression: { expression:
+  "authenticationMetadata.public.email == 'release-build@acme-ci.iam.gserviceaccount.com'" } },
+```
+
+Then give Bazel the login for the scheduler too, with a second `--credential_helper=<host of the scheduler>=abfs-credential-helper`. For an account that the scheduler refuses, Bazel 9.3.3 stops with an internal error that ends in `PERMISSION_DENIED`.
 
 ## Disk space
 
@@ -112,6 +202,7 @@ The server refuses:
 * Results with a nonzero exit code
 * Digests other than SHA-256 and Git SHA-1
 * Compressed blobs, so leave cache compression off in Bazel
+* Messages above 4 MiB. A build step with some tens of thousands of separate output files can reach this. The build still passes with a warning, but the result is not stored. An output directory has no such limit
 * Lists of more than 100,000 chunks, so a Buildbarn worker can't store an output above about 200 GB
 
 The in-memory and file-based servers support only Git SHA-1 and don't work with Buildbarn, because they don't cut files.

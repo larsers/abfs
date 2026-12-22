@@ -264,7 +264,7 @@ writer:
 | --- | --- |
 | `reader` | Read files, build results, git refs and build records, but not the workspaces and snapshots of others |
 | `writer` | The same as `reader`, and mount, build, and save own workspaces and snapshots |
-| `ci` | The same as `writer`, and store build results for everyone, record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
+| `ci` | The same as `writer`, and store build results for everyone, also those of [Bazel and Buildbarn](REAPI.md#access), record builds under any `--ref-prefix` that doesn't start with `user/`, and run actions on ARES |
 | `pusher` | The same as `reader`, and store sources and git refs. This is the role for git-pushers |
 | `admin` | Everything, including the central configuration and removing build records |
 
