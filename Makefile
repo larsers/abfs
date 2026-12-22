@@ -58,12 +58,14 @@ cacheman-static:
 abfs: maybe-copy-license
 	go install -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/version.expiration=$(EXPIRATION_EPOCH_SEC)" \
 	  cmd/abfs/abfs.go
+	ln -sf abfs $(DESTDIR)/abfs-credential-helper
 
 abfs-client: maybe-copy-license
 	go install -ldflags="-X github.com/google/abfs/shared/version.version=$(VERSION)-client \
 	  -X github.com/google/abfs/shared/version.expiration=$(EXPIRATION_EPOCH_SEC) \
 	  -X github.com/google/abfs/shared/instance.forceFlavor=abfs.client" \
 	  cmd/abfs/abfs.go
+	ln -sf abfs $(DESTDIR)/abfs-credential-helper
 
 abfs-pusher: maybe-copy-license
 	go install -ldflags="-X github.com/google/abfs/shared/version.version=$(VERSION)-pusher \
@@ -188,7 +190,7 @@ install-pusher: abfs-pusher
 install-server: abfs abfs-server
 
 clean:
-	rm -f $(DESTDIR)/abfs $(DESTDIR)/abfs-server \
+	rm -f $(DESTDIR)/abfs $(DESTDIR)/abfs-credential-helper $(DESTDIR)/abfs-server \
 	$(DESTDIR)/casfs-mounter $(DESTDIR)/casfuse-mounter \
 	$(DESTDIR)/tap-no-cgo \
 	$(DESTDIR)/abfsbox $(DESTDIR)/abfsbox-no-cgo \
