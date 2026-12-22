@@ -64,6 +64,13 @@ func (m *retryFailedNode) String() string {
 	return fmt.Sprintf("{node: %s", m.node)
 }
 
+type retryFailed struct {
+}
+
+func (m *retryFailed) String() string {
+	return "{}"
+}
+
 type runMaintenance struct {
 }
 

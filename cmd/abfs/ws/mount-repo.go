@@ -107,7 +107,7 @@ func (c *mountRepoCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringVar(&c.BranchFile, "branch-file", "default.xml", "Manifest file to use from the manifest branch")
 	fl.StringSliceVarP(&c.Groups, "groups", "g", nil, "Groups to filter. Same as repo init -g")
 	fl.BoolVar(&c.Force, "force", false, "Attempt to unmount an existing casfs mount or create the mountpoint")
-	fl.StringVarP(&c.RefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER)")
+	fl.StringVarP(&c.RefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER, or the email if the server has roles)")
 	fl.BoolVarP(&c.SmartSync, "smart-sync", "s", false, "Sync to a known good revision as specified by the manifest server")
 	fl.StringVarP(&c.SmartTag, "smart-tag", "t", "", "Sync to a tag as specified by the manifest server")
 	fl.StringVar(&c.ManifestServerUsername, "manifest-server-username", "", "Username to authenticate with the manifest server")

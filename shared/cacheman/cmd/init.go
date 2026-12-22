@@ -78,6 +78,12 @@ func (c *initCmd) init(ctx context.Context) error {
 
 	// We don't want to save the 'write-to-config' flag itself into the config file.
 	cfgToWrite.WriteToConfig = nil
+	newConfig := inst.DefaultConfig.Clone()
+	newConfig.Apply(inst.RemoteConfig)
+	newConfig.Apply(cfgToWrite)
+	if err := newConfig.GetAuthInfo().Validate(); err != nil {
+		return err
+	}
 	inst.LocalConfig = cfgToWrite.Clone()
 
 	fmt.Printf("Writing config for instance '%s' to %s...\n", inst.Name, cfgFile)
@@ -111,6 +117,11 @@ func (c *initCmd) init(ctx context.Context) error {
 		}
 	}
 	fmt.Printf("Initialization for instance '%s' complete.\n", inst.Name)
+	if config.AuthType == instance.AuthTypeOIDC {
+		if _, err := os.Stat(config.LoginFile); errors.Is(err, fs.ErrNotExist) {
+			fmt.Printf("Run %q to log in.\n", inst.CommandLine("login"))
+		}
+	}
 	return nil
 }
 

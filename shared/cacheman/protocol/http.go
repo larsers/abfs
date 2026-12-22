@@ -20,6 +20,9 @@ import (
 	"github.com/google/abfs/shared/entities"
 )
 
+// LoginEndedHeader is set in an answer with the status Unauthorized if waiting does not help.
+const LoginEndedHeader = "Abfs-Login-Ended"
+
 type GetRefsReq struct {
 	Server  string
 	Project string
@@ -165,6 +168,11 @@ type PushBuildProgressResp struct {
 	Enabled bool
 }
 
+type PushBuildEvidenceReq struct {
+	// Objects are the logs and the responses of the failed steps.
+	Objects []entities.Hash
+}
+
 type HTTP interface {
 	GetRefs(server string, project string, refs []string) ([]entities.Hash, error)
 	PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error
@@ -185,4 +193,5 @@ type HTTP interface {
 	StartGC() error
 	Prefetch(blobs, objects []entities.Hash, priority float64) error
 	PushBuildMetrics(req *PushBuildMetricsReq) error
+	PushBuildEvidence(objects []entities.Hash) error
 }

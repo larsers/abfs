@@ -21,8 +21,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/google/abfs/shared/cmd"
+	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/systemd"
 )
+
+func TestInit_MissingLoginService(t *testing.T) {
+	authType, issuer, clientID, overwrite := instance.AuthTypeOIDC, "https://login.example.com", "abfs", true
+	for _, tt := range []struct {
+		name    string
+		config  string
+		flags   instance.ConfigOptional
+		wantErr string
+	}{
+		{name: "no issuer", flags: instance.ConfigOptional{AuthType: &authType, OIDCClientID: &clientID}, wantErr: "--oidc-issuer"},
+		{name: "no client ID", flags: instance.ConfigOptional{AuthType: &authType, OIDCIssuer: &issuer}, wantErr: "--oidc-client-id"},
+		{name: "overwrites the issuer", config: "oidc-issuer: https://login.example.com\noidc-client-id: abfs\n",
+			flags: instance.ConfigOptional{AuthType: &authType, WriteToConfig: &overwrite}, wantErr: "--oidc-issuer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			dir := t.TempDir()
+			configFile := filepath.Join(dir, "config")
+			if tt.config != "" {
+				require.NoError(os.WriteFile(configFile, []byte(tt.config), 0600))
+			}
+			inst := instance.NewInstance("test", dir, t.TempDir(), "abfs", &tt.flags, instance.ABFSFlavor)
+			c := NewInitCmd(&cachemanCmd{ConfigProvider: &cmd.ConfigProvider{Instance: inst, Config: inst.Config}})
+			require.ErrorContains(c.init(t.Context()), tt.wantErr)
+			b, _ := os.ReadFile(configFile)
+			require.Equal(tt.config, string(b))
+		})
+	}
+}
 
 func TestCheckUnitBaseDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())

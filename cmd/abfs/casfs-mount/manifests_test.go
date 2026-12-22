@@ -28,7 +28,7 @@ import (
 func TestNewMountDetails_ManifestHashes(t *testing.T) {
 	require := require.New(t)
 
-	c := &casfsMountCmd{ConfigProvider: &cmd.ConfigProvider{Config: &instance.Config{}}}
+	c := &casfsMountCmd{ConfigProvider: &cmd.ConfigProvider{Config: &instance.Config{}}, metaRefPrefix: "user/kim"}
 	details, err := c.newMountDetails()
 	require.NoError(err)
 	require.Empty(details.Links())

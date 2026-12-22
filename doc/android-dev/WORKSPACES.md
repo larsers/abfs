@@ -8,6 +8,10 @@ state, and repo state, are all saved in the workspace and persisted between
 sessions. A workspace could be mounted multiple times on the same machine or
 across different machines and the files will stay in sync.
 
+## Who owns a workspace
+
+Your workspaces belong to your user name on the machine. If your ABFS System Admin has given roles to users on the server, they belong to your email instead. You then see them on every machine where you use ABFS with that email, and nobody else but an admin can read them.
+
 ## Current limitations
 
 ### NOT FOR PERMANENT SOURCE CONTROL

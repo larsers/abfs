@@ -213,7 +213,7 @@ type XchgRefsRequest struct {
 }
 
 func (r *XchgRefsRequest) Key() entities.Hash {
-	return entities.Hash{}
+	return objects.HashBytes(fmt.Appendf(nil, "xchg-refs:%q,%q:%q", r.server, r.project, r.refs))
 }
 func (r *XchgRefsRequest) Links(accessor ObjectAccessor) ([]entities.Hash, error) {
 	links := make([]entities.Hash, 0, len(r.refs))

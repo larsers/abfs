@@ -25,6 +25,7 @@ import (
 
 type WorkspaceStatus struct {
 	Name          string
+	User          string // the name in the ref; empty if an older client attached the workspace
 	Path          string
 	Conflicts     []string
 	LastSyncError string

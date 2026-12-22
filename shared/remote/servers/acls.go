@@ -172,6 +172,9 @@ func LoadAndSetACLs(ctx context.Context, prov remote.RemoteCloser, aclFilePath s
 	for _, a := range acls {
 		// Load existing acl ref if it exists.
 		hashes, err := store.GetRefs(a.Server, a.Project, []string{remote.ACLRef})
+		if err != nil && !entities.IsNotExist(err) {
+			return fmt.Errorf("failed to read existing ACL ref for %s/%s: %w", a.Server, a.Project, err)
+		}
 		var rootNode *node
 		if err == nil && len(hashes) > 0 && hashes[0] != entities.ZeroHash {
 			rootNode, err = loadTree(ctx, store, hashes[0])

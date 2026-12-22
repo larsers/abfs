@@ -142,6 +142,11 @@ type ABFSClient interface {
 type NewARESFunc func(address string, authInfo instance.AuthInfo) (remote.ARESService, error)
 type CheckCredsFunc func(ctx context.Context) error
 
+type clientFailure struct {
+	config *instance.Config
+	err    error
+}
+
 type ARESClient interface {
 	remote.ARESService
 	// Support returns whether remote execution is available
@@ -186,6 +191,11 @@ type CacheMan struct {
 	healthStatusCode     atomic.Int32
 	remoteFailing        atomic.Bool
 	waitingForServer     atomic.Bool
+	serverReachable      atomic.Bool // whether the last health check reached the ABFS server, or is bypassed
+	lastRefUser          atomic.Pointer[refUserAnswer]
+	refUserGroup         singleflight.Group
+	refUserAsked         ABFSClient // was asked before a health check passed, see refUserOffline
+	misnamedMounts       sync.Map   // the refs that logMisnamedMount logged
 	healthCheckGroup     singleflight.Group
 	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
 	healthCheckTrigger   chan struct{}
@@ -224,6 +234,10 @@ type CacheMan struct {
 	lastIdleGC           time.Time
 	activeWorkers        sync.WaitGroup
 
+	evidenceLock sync.Mutex
+	// evidenceDone is closed when all accepted build evidence is handled.
+	evidenceDone chan struct{}
+
 	relFetchObjectReqs chan RelativeFetchReq
 	relFetchObjectStat *protocol.QueueStat
 	// closeChan is closed when cacheman is stopped
@@ -251,6 +265,8 @@ type CacheMan struct {
 	// and shutdown teardown (Stop). Lock order: maintenanceLock -> index.evictCh.
 	maintenanceLock sync.Mutex
 	remoteSetupLock sync.Mutex
+	// clientFailure is set while the ABFS client can't be created with the current config.
+	clientFailure atomic.Pointer[clientFailure]
 
 	provider       metrics.Provider
 	memGauge       metrics.Gauge
@@ -388,6 +404,7 @@ func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, 
 	// Initialize to local only clients and let setupRemote overwrite.
 	c.abfsClient = &localOnlyClient{}
 	c.aresClient = &emptyARES{}
+	c.setCheckCreds(c.checkLogin)
 
 	if err := c.applyLocalConfig(inst.Config, false); err != nil {
 		return nil, err
@@ -830,6 +847,36 @@ func (c *CacheMan) setupRemote(ctx context.Context, config *instance.Config, for
 	c.remoteSetupLock.Lock()
 	defer c.remoteSetupLock.Unlock()
 
+	return c.setupRemoteLocked(ctx, config, force)
+}
+
+// retryFailedClient sets up the remote again once the ABFS client can be created. A full setup replaces
+// dagsync and drops its uploads, so it does not run on every try.
+func (c *CacheMan) retryFailedClient(ctx context.Context) {
+	if c.clientFailure.Load() == nil {
+		return
+	}
+	c.remoteSetupLock.Lock()
+	defer c.remoteSetupLock.Unlock()
+
+	failure := c.clientFailure.Load()
+	if failure == nil {
+		return
+	}
+	abfsClient, err := c.newABFSClient(failure.config)
+	if err != nil {
+		c.clientFailure.Store(&clientFailure{config: failure.config, err: err})
+		return
+	}
+	if err := abfsClient.Close(); err != nil {
+		c.printer.Printf("Error closing abfs client: %v\n", err)
+	}
+	if err := c.setupRemoteLocked(ctx, failure.config, true); err != nil {
+		c.printer.Printf("Error during remote setup: %v\n", err)
+	}
+}
+
+func (c *CacheMan) setupRemoteLocked(ctx context.Context, config *instance.Config, force bool) error {
 	if !force && !c.isRemoteChanged(config) {
 		return nil
 	}
@@ -840,6 +887,9 @@ func (c *CacheMan) setupRemote(ctx context.Context, config *instance.Config, for
 
 	if err := c.setupABFSClient(config, force); err != nil {
 		c.printer.Printf("Warning: failed to setup ABFS client: %v\n", err)
+		c.clientFailure.Store(&clientFailure{config: config, err: err})
+	} else {
+		c.clientFailure.Store(nil)
 	}
 
 	if err := c.setupRemoteConfig(config, force); err != nil {
@@ -1117,13 +1167,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return nil
 	}
 
-	abfsClient, err := client.NewABFSClient(&client.ABFSClientOpts{
-		Servers:           abfsServers,
-		AuthInfo:          config.GetAuthInfo(),
-		SkipHealthCheck:   true,
-		ServerWaitTimeout: config.EffectiveServerWaitTimeout(),
-		StatsHandler:      c.clientHandler,
-	})
+	abfsClient, err := c.newABFSClient(config)
 	if err != nil {
 		return err
 	}
@@ -1131,6 +1175,16 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 	c.setABFSClient(c.trackServerRPCs(abfsClient))
 
 	return nil
+}
+
+func (c *CacheMan) newABFSClient(config *instance.Config) (*client.ABFSClient, error) {
+	return client.NewABFSClient(&client.ABFSClientOpts{
+		Servers:           config.EffectiveRemoteServers(),
+		AuthInfo:          config.GetAuthInfo(),
+		SkipHealthCheck:   true,
+		ServerWaitTimeout: config.EffectiveServerWaitTimeout(),
+		StatsHandler:      c.clientHandler,
+	})
 }
 
 func (c *CacheMan) setupRemoteConfig(config *instance.Config, force bool) error {
@@ -2084,9 +2138,11 @@ func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
 				default:
 				}
 			}
+			c.retryFailedClient(ctx)
 			_ = c.checkRemoteHealth(ctx)
 			timer.Reset(c.remoteHealthPeriod())
 		case <-timer.C:
+			c.retryFailedClient(ctx)
 			_ = c.checkRemoteHealth(ctx)
 			timer.Reset(c.remoteHealthPeriod())
 		}
@@ -2152,6 +2208,7 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 
 	if _, err := os.Stat(bypassFile); err == nil || c.config.LocalOnly {
 		c.remoteFailing.Store(false)
+		c.serverReachable.Store(true)
 		c.setHealthStatusCode(0, "")
 		removeErrFiles()
 		return nil
@@ -2176,11 +2233,19 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 	if c.abfsClient == nil {
 		errs = multierr.Append(errs, errors.New("remote client not initialized"))
 	} else if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		errs = multierr.Append(errs, errors.New("remote client not initialized (running with local-only fallback)"))
+		err := errors.New("remote client not initialized (running with local-only fallback)")
+		if failure := c.clientFailure.Load(); failure != nil {
+			err = fmt.Errorf("remote client not initialized: %w", failure.err)
+		}
+		errs = multierr.Append(errs, err)
 	} else {
-		if _, err := c.abfsClient.Version(abfsgrpc.WithoutServerWait(checkCtx)); err != nil {
+		_, err := c.abfsClient.Version(abfsgrpc.WithoutServerWait(checkCtx))
+		wasReachable := c.serverReachable.Swap(err == nil)
+		if err != nil {
 			errs = multierr.Append(errs, err)
 			versionFailed = true
+		} else if sync := c.getSync(); sync != nil && !wasReachable {
+			sync.RetryFailed()
 		}
 	}
 
@@ -2228,7 +2293,8 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		if writeErr := os.WriteFile(credsErrTmpFile, []byte(credsMsg), 0644); writeErr == nil {
 			_ = os.Rename(credsErrTmpFile, credsErrFile)
 		}
-		return multierr.Append(errs, credsErr)
+		// remote.err has the other errors, which mostly follow from this one.
+		return credsErr
 	} else {
 		// Calls wait for the server for a while, and reads in the mount with them. Keep the mount
 		// usable for that time; reporting the outage would make casfs refuse writes at once.
@@ -2263,6 +2329,14 @@ func (c *CacheMan) setHealthStatusCode(code int32, msg string) {
 
 func (c *CacheMan) setCheckCreds(f CheckCredsFunc) {
 	c.checkCredsFn = f
+}
+
+// checkLogin is the credentials check for the login at the ABFS server.
+func (c *CacheMan) checkLogin(ctx context.Context) error {
+	if abfsClient, ok := unwrapABFSClient(c.remoteClient()).(interface{ CheckLogin(context.Context) error }); ok {
+		return abfsClient.CheckLogin(ctx)
+	}
+	return nil
 }
 
 // checkCreds checks the validity of user credentials using the configured checker.
@@ -3001,16 +3075,17 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 		c.printer.Printf("PutRefs(server=%q, project=%q, refs=%v)\n", server, project, refHashes)
 	}
 
+	callbacks := c.refusedMountCallbacks(refHashes)
 	// Clients and pushers read a config right after it is written, so an update of the config ref
 	// returns only once the server has it and the clients overrides are read again.
 	updatesConfig := isConfigRefUpdate(server, project, refHashes)
 	if !blocking && !updatesConfig {
-		sync.PutRefs(server, project, refHashes)
+		sync.PutRefs(server, project, refHashes, callbacks...)
 		return nil
 	}
 
 	done := make(chan error, 1)
-	sync.PutRefs(server, project, refHashes, func(err error) {
+	sync.PutRefs(server, project, refHashes, append(callbacks, func(err error) {
 		// dagsync pushes the missing objects it has locally and then puts the refs again.
 		var linkErr *remote.ErrObjectLinkValidation
 		if errors.As(err, &linkErr) && c.hasLocally(context.Background(), linkErr.MissingLinks) {
@@ -3020,7 +3095,7 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 		case done <- err:
 		default:
 		}
-	})
+	})...)
 
 	csRefs := func() string {
 		refs := new(strings.Builder)

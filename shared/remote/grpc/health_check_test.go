@@ -15,8 +15,12 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net"
+	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,13 +28,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+
+	"github.com/google/abfs/shared/remote/servers/auth"
 )
 
 type mockTokenSource struct{}
 
-func (m mockTokenSource) Token() (*oauth2.Token, error) {
+func (m mockTokenSource) Token(ctx context.Context) (*oauth2.Token, error) {
 	return &oauth2.Token{
 		AccessToken: "mock-token",
 		TokenType:   "Bearer",
@@ -83,6 +91,64 @@ func TestGrpcDialHealthy_DisableTLS(t *testing.T) {
 
 	_, err = GrpcDialHealthy(optsFail)
 	require.Error(t, err)
+}
+
+type tokenSourceFunc func(ctx context.Context) (*oauth2.Token, error)
+
+func (f tokenSourceFunc) Token(ctx context.Context) (*oauth2.Token, error) {
+	return f(ctx)
+}
+
+func TestGrpcDialHealthy_TokenErrors(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := grpc.NewServer()
+	grpc_health_v1.RegisterHealthServer(s, health.NewServer())
+	go func() {
+		_ = s.Serve(lis)
+	}()
+	defer s.Stop()
+
+	for _, tt := range []struct {
+		name string
+		// errs are the results of the first calls for a token.
+		errs  []error
+		calls int
+		code  codes.Code
+	}{
+		{name: "outage", errs: []error{status.Error(codes.Unavailable, "no network"), status.Error(codes.Unavailable, "no network")}, calls: 3},
+		{name: "login ended", errs: []error{status.Error(codes.Unauthenticated, "login ended")}, calls: 1, code: codes.Unauthenticated},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			conn, err := GrpcDialHealthy(&GrpcDialOpts{
+				Address:          lis.Addr().String(),
+				BytesStatHandler: mockBytesStatHandler{},
+				TokenSource: tokenSourceFunc(func(ctx context.Context) (*oauth2.Token, error) {
+					calls++
+					if calls == 1 {
+						// The first token can take longer than the health check.
+						_, limited := ctx.Deadline()
+						require.False(t, limited)
+					}
+					if calls <= len(tt.errs) {
+						return nil, tt.errs[calls-1]
+					}
+					return &oauth2.Token{AccessToken: "mock-token"}, nil
+				}),
+				RetryPolicy: `{"methodConfig": [{"name": [{}], "retryPolicy": {"maxAttempts": 5, "initialBackoff": "0.001s",
+					"maxBackoff": "0.001s", "backoffMultiplier": 1, "retryableStatusCodes": ["UNAVAILABLE"]}}]}`,
+				DisableTLS: true,
+			})
+			require.Equal(t, tt.calls, calls)
+			require.Equal(t, tt.code, status.Code(err))
+			if tt.code != codes.OK {
+				require.ErrorContains(t, err, "login ended")
+				return
+			}
+			require.NoError(t, conn.Close())
+		})
+	}
 }
 
 func TestGrpcDialHealthy_TLSWithoutTokenSource(t *testing.T) {
@@ -175,4 +241,36 @@ func TestGrpcDialHealthy_NotServingPastTimeout(t *testing.T) {
 	require.ErrorContains(t, err, "not healthy, status was NOT_SERVING")
 	require.Less(t, time.Since(start), connectHealthTimeout+time.Second)
 	require.Greater(t, hs.checks.Load(), int32(1))
+}
+
+func TestGrpcDialHealthy_PlaintextTokenWarning(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	plaintextTokenWarning = sync.Once{}
+
+	dial := func(address string, ts auth.TokenSource, disableTLS bool) {
+		conn, err := GrpcDialHealthy(&GrpcDialOpts{
+			Address:          address,
+			BytesStatHandler: mockBytesStatHandler{},
+			TokenSource:      ts,
+			DisableTLS:       disableTLS,
+			SkipHealthCheck:  true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	}
+
+	dial("localhost:1", mockTokenSource{}, true)
+	dial("127.0.0.1:1", mockTokenSource{}, true)
+	dial("[::1]:1", mockTokenSource{}, true)
+	dial(":1", mockTokenSource{}, true)
+	dial("unix:///tmp/abfs.sock", mockTokenSource{}, true)
+	dial("abfs.example:1", nil, true)
+	dial("abfs.example:1", mockTokenSource{}, false)
+	require.Empty(t, buf.String())
+
+	dial("abfs.example:1", mockTokenSource{}, true)
+	dial("dns:///abfs.example:1", mockTokenSource{}, true)
+	require.Equal(t, 1, bytes.Count(buf.Bytes(), []byte("without TLS")), buf.String())
 }

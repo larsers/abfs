@@ -19,7 +19,7 @@ The GCP server is a CAS server that keeps its data in Google Cloud instead of a 
 * Some content is stored but never referenced. When an upload fails after the server tried to write the object row, the server cannot tell whether the row was written, so it keeps the content. Concurrent uploads of the same object keep the content of every upload, though only one is referenced. This content is left for a later orphan sweep, which ABFS does not have yet.
 * Bigtable must be read and written through single-cluster routing: an instance with one cluster, or an app profile with single-cluster routing (`--bt-app-profile`). With multi-cluster routing a server can report objects another server has just written as missing: uploads that link them fail until the client retries, objects can be stored again, and map results can be missed. Refs are in Spanner and are not affected.
 * Map results come back oldest first by the time each server added them, so with several servers the order of results added close together follows the servers' clock skew.
-* `who-am-i`, `SHA256` and the `/mark` endpoint are not implemented.
+* `SHA256` and the `/mark` endpoint are not implemented.
 
 ## Resources
 
@@ -82,14 +82,14 @@ abfs-server --port 50051 --project <project> --instance <spanner-instance> --buc
 | `--bucket` | | Cloud Storage bucket (required) |
 | `--headers-cache` | `100000000` | Object headers cached per server; about 180 bytes each |
 | `--contents-cache` | `1000000` | Object content entries cached per server; entries of objects up to 32 KiB hold the object, so they can take up to about 49 KB each |
-| `--links-content` | off | Return signed Cloud Storage URLs, valid for 10 minutes, for objects larger than `--links-content-threshold`, so that clients download them from Cloud Storage directly. Clients then need access to `storage.googleapis.com`, and the server signs one URL per Cloud Storage object on every read. Without it, the server streams every object. |
+| `--links-content` | off | Return signed Cloud Storage URLs, valid for 10 minutes, for objects larger than `--links-content-threshold`, so that clients download them from Cloud Storage directly. Clients then need access to `storage.googleapis.com`, and the server signs one URL per Cloud Storage object on every read. Whoever has such a URL can download with it until it expires, without a token or a role. Without the flag, the server streams every object. |
 | `--links-content-threshold` | `1048576` | Size in bytes above which `--links-content` returns URLs |
 | `--gcp-client-metrics` | off | Export the built-in metrics of the Spanner, Bigtable and Cloud Storage client libraries to Cloud Monitoring |
 | `--gc` | off | Run the server side of the garbage collector. It needs the resources of `abfs server gcp init --gc`. With it, the server writes a heartbeat every 5 minutes; see [Server flags](GCP_GC.md#server-flags) |
-| `--no-link-validation`, `--no-hash-validation` | off | As for the file-based server |
-| `--http-host` | `localhost` | Address of the HTTP server (`--http-port`). Its endpoints, such as `/debug` and `/server/status`, have no authentication. |
+| `--no-link-validation`, `--no-hash-validation` | off | As for the file-based server. `--no-hash-validation` can't be combined with `--roles-file` |
+| `--http-host` | `localhost` | Address of the HTTP server (`--http-port`). Its endpoints, such as `/debug` and `/server/status`, have no authentication, and [roles](#limit-who-can-use-the-server) do not cover them. |
 
-The other flags (`--port`, TLS, `--auth-enabled`, `--acl-enabled`, logging) are the same as for the file-based server.
+The other flags (`--port`, TLS, `--auth-enabled`, `--auth-audience`, `--auth-agent-trust-domain`, `--auth-oidc`, `--roles-file`, `--acl-enabled`, logging) are the same as for the file-based server.
 
 In builds that export metrics with OpenTelemetry, `OTEL_METRICS_EXPORTER` chooses where the server's metrics go, as described in [OBSERVABILITY.md](OBSERVABILITY.md). Builds without that doc serve Prometheus metrics on `/metrics` of the HTTP server.
 
@@ -100,6 +100,59 @@ When the server records metrics, the Spanner, Bigtable and Cloud Storage client 
 In builds that have `--health-probe-interval` (Health checks while serving in the [System Admin doc](README.md)), the server probes its three backends in each round: one query each on the Spanner tables `Projects` and `Refs`, one read of an absent row in each of the Bigtable tables `objects`, `maps` and `chunks`, and one listing of the bucket with a prefix that matches nothing (a Class A operation). A failure of any of the three counts, and `abfs_server_backend_up` names the backend (`spanner`, `bigtable` or `storage`). A fourth probe, `gc-heartbeat`, does no I/O: it always passes without `--gc`, and with `--gc` it fails while the server refuses calls because its last GC heartbeat is stale. The probe only reads: a lost write permission, an exhausted write quota or failing Spanner commits fail every upload while the probe passes. Servers that share a backend fail their probes together when it is down, so all of them report `NOT_SERVING` and a load balancer in front of them fails every request. A Google Cloud regional internal Application Load Balancer, for example, answers HTTP 503 to every call. A Cloud Storage outage alone does this too, although refs and objects up to 1 MiB would still work.
 
 Several servers can share the same database, tables and bucket. Put them behind one address, for example a load balancer, and give clients that address in `--remote-servers`.
+
+## Limit who can use the server
+
+By default, everyone who reaches the server can read and write everything. Two steps limit that. They work as for the file-based server:
+
+1. `--auth-enabled` with `--auth-audience` refuses calls without a valid Google ID token, see [Require authentication](README.md#require-authentication). `--auth-agent-trust-domain` also accepts [Google Cloud agents](README.md#accept-google-cloud-agents), and `--auth-oidc` the users of a [company login service](README.md#accept-a-company-login-service).
+2. `--roles-file` refuses users without a role and limits what the others can do, see [Give roles to users](README.md#give-roles-to-users). Follow its steps to try the roles first, because developers, CI jobs and git-pushers need different ones.
+
+```sh
+abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
+  --auth-enabled --auth-audience https://abfs.example.com --roles-file /etc/abfs/roles.yaml \
+  gcp --project <project> --instance <spanner-instance> --bucket <bucket>
+```
+
+`abfs-server` takes the same flags. Both check them and the roles file before they connect to Google Cloud.
+
+* Every server reads its own copy of the roles file. Give all servers behind one address the same file. While you roll it out, a server that doesn't have it yet still accepts every user with a valid token.
+* On Kubernetes, the roles file can come from a [ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically). Mount it as a directory, because a mount with `subPath` never gets a change. After a change, it can take two minutes until the kubelet has written the new file, and one more until the server reads it. Wait for four minutes before anyone mounts again after you turn roles on or off, because a mount keeps the user name that it started with.
+* Upgrade all servers before you add an `agent:` entry to the roles file. An older server does not start with it, and one that is running keeps its previous roles.
+* The servers fetch the keys that verify tokens from `www.googleapis.com`, from `sts.googleapis.com` for agents, and from the company login service. Private Google Access covers the first two. For a login service on the internet, servers without a public address need Cloud NAT, or a proxy in `HTTPS_PROXY`. With `HTTPS_PROXY`, set `NO_PROXY=.googleapis.com` too, so that Google Cloud calls don't go through the proxy.
+* Roles cover the gRPC port only. The endpoints on `--http-port` answer everyone who reaches them, and `/debug` shows internals of the server process. Keep `--http-host` at `localhost`, or use another address only on a trusted network.
+* Roles do not cover direct access to Spanner, Bigtable and the bucket. IAM decides who has that, see [IAM roles](#iam-roles). `abfs server gcp init` and the `abfs server gcp gc` commands work there directly and need no role in the file.
+* After a build, cacheman uploads its logs and its failed steps with their inputs and outputs, up to 1 GiB. This also happens without roles. `abfs cacheman wait` waits for it, so it can take longer after a failed build.
+* With garbage collection, a mount or snapshot whose record the server refuses is not known to the collector, see [Known limitations](GCP_GC.md#known-limitations).
+
+### Turn it on for a running system
+
+A server without `--auth-enabled` ignores tokens, so set up the clients and git-pushers first:
+
+1. If the clients connect without TLS, move them to TLS first. Without it, anyone on the network path can read their tokens. A server accepts either TLS or plaintext connections, so run two sets of servers during the move:
+
+   1. Start a second set of servers with TLS on another address or port. Give them the same database, tables, bucket and other flags, such as `--gc`, as the first set.
+   2. Do step 2 on the clients and git-pushers, and add `--remote-servers <new address>:<port> --disable-tls=false` to the settings, and `--root-ca-file` if you use a private CA.
+   3. Stop the servers without TLS.
+
+   With garbage collection, the collector refuses to condemn and delete while the number of server hosts differs from `--expected-replicas`. If the second set runs on other hosts, change `--expected-replicas` to the number of all hosts when you start them, and to the number of remaining hosts when you have stopped the first set. If you use `--max-replicas`, raise it for that time. See [Condemn mode](GCP_GC.md#condemn-mode).
+2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server. Run no builds on the client meanwhile, because cacheman uses the new settings at once and drops the uploads that are still in its queue:
+
+   ```sh
+   abfs cacheman wait -t 600 &&
+     abfs --auth-type gcpsa --auth-audience https://abfs.example.com config -w &&
+     abfs cacheman restart &&
+     abfs cacheman remote-ok
+   ```
+
+   If `abfs cacheman wait` times out, nothing has changed yet. Run the commands again.
+
+   For the login service of your company, use the commands in [Accept a company login service](README.md#accept-a-company-login-service) instead.
+
+   Git-pushers have no cacheman. Restart them with the same settings.
+3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server refuses its uploads, so `abfs cacheman wait` fails too. To keep these uploads, start the servers without `--auth-enabled` until you have done step 2 on the client. Otherwise do step 2 without `abfs cacheman wait`. The server then never gets the cache entries and records that the client queued since step 3. The files stay in the local cache.
+4. Run `abfs test-client who-am-i` on a few clients. It prints the user that the server sees, and the issuer of the token.
+5. Add `--roles-file` with `audit: true`, and go on with the [trial of the roles](README.md#give-roles-to-users).
 
 ## Garbage collection
 

@@ -24,11 +24,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -56,6 +59,7 @@ import (
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	pb "github.com/google/abfs/shared/remote/grpc/proto"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
 )
@@ -788,6 +792,80 @@ func TestPutObject_FailureBeforeAddObjectRemovesContent(t *testing.T) {
 	err := s.PutObject(ctx, key, remote.NewContentReader(io.NopCloser(bytes.NewReader(content)), remote.EncodingRaw))
 	require.ErrorContains(err, "expected hash")
 	require.Eventually(func() bool { return rec.removedCount() == 1 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestPutObject_RefusesEncoding(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	s, _ := createTestServerWithCASDB(t)
+	content := []byte("blob 11\x00hello again")
+	stored := objects.HashBlobBytes([]byte("hello again"))
+	require.NoError(s.PutObject(ctx, stored, remote.NewZStdContentReader(content)))
+
+	var requests atomic.Int32
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(content)
+	}))
+	defer web.Close()
+	links, err := json.Marshal(remote.LinksContent{Encoding: remote.EncodingRaw, Links: []remote.ContentLink{
+		{LinkType: remote.LinkTypeURL, Size: uint64(len(content)), Content: web.URL},
+	}})
+	require.NoError(err)
+
+	for _, encoding := range []string{remote.EncodingLinks, "gzip"} {
+		for _, key := range []entities.Hash{stored, objects.HashBlobBytes([]byte("new"))} {
+			body := bytes.NewReader(links)
+			err := s.PutObject(ctx, key, remote.NewContentReader(io.NopCloser(body), encoding))
+			require.Equal(codes.InvalidArgument, clientCode(err), "%s: %v", encoding, err)
+			require.ErrorContains(err, encoding)
+			require.Equal(len(links), body.Len(), "the content was read")
+		}
+	}
+	require.Zero(requests.Load())
+}
+
+func TestPutObject_KeepsFirstEncodingOfStream(t *testing.T) {
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	s, _ := createTestServerWithCASDB(t)
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(err)
+	srv := grpc.NewServer()
+	pb.RegisterABFSServer(srv, abfsgrpc.NewPBServer(s))
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(err)
+	defer func() { _ = conn.Close() }()
+
+	content := []byte("blob 11\x00hello again")
+	key := objects.HashBlobBytes([]byte("hello again"))
+	stream, err := pb.NewABFSClient(conn).PutObject(ctx)
+	require.NoError(err)
+	require.NoError(stream.Send(&pb.PutObjectRequest{Chunk: &pb.Chunk{
+		Key: abfsgrpc.HashToBytes(key), Encoding: remote.EncodingRaw, Data: content[:10],
+	}}))
+	require.NoError(stream.Send(&pb.PutObjectRequest{Chunk: &pb.Chunk{
+		Encoding: remote.EncodingLinks, Data: content[10:], IsLast: true,
+	}}))
+	_, err = stream.CloseAndRecv()
+	require.NoError(err)
+
+	// Read the row itself, not the cached copy.
+	row, err := s.casdb.GetContent(ctx, key)
+	require.NoError(err)
+	require.Equal(remote.EncodingRaw, row.Encoding)
+
+	reader, err := s.GetObject(ctx, key)
+	require.NoError(err)
+	reader, err = remote.DecodeToRaw(reader)
+	require.NoError(err)
+	defer func() { _ = reader.Close() }()
+	got, err := io.ReadAll(reader)
+	require.NoError(err)
+	require.Equal(content, got)
 }
 
 func TestSupportsLinksContent_OffUnlessEnabled(t *testing.T) {

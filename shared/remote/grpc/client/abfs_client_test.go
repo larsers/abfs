@@ -18,10 +18,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -595,4 +600,37 @@ func TestNewABFSClient_StatsHandler(t *testing.T) {
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	require.Contains(rec.methods, "/abfs.ABFS/PutRefs")
+}
+
+// The settings reach the connection from the config: the server is dialed as localhost, as with
+// tunnel-ports, and its certificate is for another name.
+func TestNewABFSClient_TLSConfig(t *testing.T) {
+	require := require.New(t)
+	// Only for its certificate, which is valid for example.com.
+	web := httptest.NewTLSServer(nil)
+	defer web.Close()
+	keyDER, err := x509.MarshalPKCS8PrivateKey(web.TLS.Certificates[0].PrivateKey)
+	require.NoError(err)
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	require.NoError(os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: web.Certificate().Raw}), 0600))
+	require.NoError(os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600))
+
+	s, err := server.NewGRPCServer(&server.GRPCServerOpts{Server: inmemory.New(), CertFile: certFile, KeyFile: keyFile})
+	require.NoError(err)
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(err)
+	go func() { _ = s.Serve(lis) }()
+	defer s.Stop()
+
+	config := &instance.Config{
+		RemoteServers: []string{"example.com:50051"},
+		TunnelPorts:   []int{lis.Addr().(*net.TCPAddr).Port},
+		AuthType:      instance.AuthTypeNone,
+		RootCAFile:    certFile,
+		TLSServerName: "example.com",
+	}
+	c, err := NewABFSClient(&ABFSClientOpts{Servers: config.EffectiveRemoteServers(), AuthInfo: config.GetAuthInfo()})
+	require.NoError(err)
+	require.NoError(c.Close())
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 )
 
 type ACLServer struct {
@@ -60,16 +61,26 @@ func (s *ACLServer) isMatchingUserRef(server, project, ref, email string) bool {
 	return false
 }
 
-func (s *ACLServer) hasAccess(server, project, ref, email string, accessType remote.AccessType) (bool, error) {
+func (s *ACLServer) hasAccess(ctx context.Context, server, project, ref string, user remote.User, accessType remote.AccessType) (bool, error) {
 	if s.evaluator == nil {
 		return true, nil
 	}
+	// ACL entries are for emails. An agent has none, and is not a member of group:ALL either.
+	if user.Email == "" {
+		return false, nil
+	}
 
-	if s.isMatchingUserRef(server, project, ref, email) {
+	ref = withoutEmptyParts(ref)
+	// With roles, a personal ref has the full email in its name. A trial of the roles changes nothing.
+	if caller, ok := authz.FromContext(ctx); ok && !caller.Audit {
+		if caller.OwnsRef(project, ref) {
+			return true, nil
+		}
+	} else if s.isMatchingUserRef(server, project, ref, user.Email) {
 		return true, nil
 	}
 
-	ent, err := remote.NewEntity(remote.UserPrefix + email)
+	ent, err := remote.NewEntity(remote.UserPrefix + user.Email)
 	if err != nil {
 		return false, err
 	}
@@ -82,6 +93,11 @@ func (s *ACLServer) hasAccess(server, project, ref, email string, accessType rem
 	}
 
 	return s.evaluator.Evaluate(query)
+}
+
+// withoutEmptyParts returns the name under which the file-based backend stores a ref.
+func withoutEmptyParts(ref string) string {
+	return strings.Join(strings.FieldsFunc(ref, func(r rune) bool { return r == '/' }), "/")
 }
 
 func (s *ACLServer) requireUser(ctx context.Context) (remote.User, error) {
@@ -101,12 +117,12 @@ func (s *ACLServer) GetRefs(ctx context.Context, server string, project string, 
 
 	filteredRefs := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		hasAccess, err := s.hasAccess(server, project, ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, project, ref, user, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
 		if !hasAccess {
-			log.Printf("Denied read access to (%v, %v, %v) for %v", server, project, ref, user.Email)
+			log.Printf("Denied read access to (%v, %v, %v) for %v", server, project, ref, user.Name())
 			// Insert empty ref to play nice with API contract.
 			filteredRefs = append(filteredRefs, "")
 		} else {
@@ -130,12 +146,12 @@ func (s *ACLServer) SearchRefs(ctx context.Context, server string, project strin
 
 	filteredRefs := make([]entities.ProjectRefHash, 0, len(result))
 	for _, rh := range result {
-		hasAccess, err := s.hasAccess(server, rh.Project, rh.Ref, user.Email, remote.AuthRead)
+		hasAccess, err := s.hasAccess(ctx, server, rh.Project, rh.Ref, user, remote.AuthRead)
 		if err != nil {
 			return nil, err
 		}
 		if !hasAccess {
-			log.Printf("Denied read access to (%v, %v, %v) for %v", server, rh.Project, rh.Ref, user.Email)
+			log.Printf("Denied read access to (%v, %v, %v) for %v", server, rh.Project, rh.Ref, user.Name())
 			continue
 		}
 
@@ -152,7 +168,7 @@ func (s *ACLServer) PutRefs(ctx context.Context, server string, project string, 
 	}
 
 	for _, rh := range refs {
-		hasAccess, err := s.hasAccess(server, project, rh.Ref, user.Email, remote.AuthWrite)
+		hasAccess, err := s.hasAccess(ctx, server, project, rh.Ref, user, remote.AuthWrite)
 		if err != nil {
 			return err
 		}
@@ -168,7 +184,7 @@ func (s *ACLServer) PutRefs(ctx context.Context, server string, project string, 
 	// Invalidate the ACL evaluation caches if any ACL reference is updated.
 	if s.evaluator != nil {
 		for _, rh := range refs {
-			if rh.Ref == remote.ACLRef {
+			if withoutEmptyParts(rh.Ref) == remote.ACLRef {
 				s.evaluator.DropCaches()
 				break
 			}
@@ -184,7 +200,7 @@ func (s *ACLServer) XchgRef(ctx context.Context, server string, project string, 
 		return err
 	}
 
-	hasAccess, err := s.hasAccess(server, project, ref, user.Email, remote.AuthWrite)
+	hasAccess, err := s.hasAccess(ctx, server, project, ref, user, remote.AuthWrite)
 	if err != nil {
 		return err
 	}
@@ -196,7 +212,7 @@ func (s *ACLServer) XchgRef(ctx context.Context, server string, project string, 
 		return err
 	}
 
-	if s.evaluator != nil && ref == remote.ACLRef {
+	if s.evaluator != nil && withoutEmptyParts(ref) == remote.ACLRef {
 		s.evaluator.DropCaches()
 	}
 
@@ -210,7 +226,7 @@ func (s *ACLServer) XchgRefs(ctx context.Context, server string, project string,
 	}
 
 	for _, rx := range refs {
-		hasAccess, err := s.hasAccess(server, project, rx.Ref, user.Email, remote.AuthWrite)
+		hasAccess, err := s.hasAccess(ctx, server, project, rx.Ref, user, remote.AuthWrite)
 		if err != nil {
 			return err
 		}
@@ -225,7 +241,7 @@ func (s *ACLServer) XchgRefs(ctx context.Context, server string, project string,
 
 	if s.evaluator != nil {
 		for _, rx := range refs {
-			if rx.Ref == remote.ACLRef {
+			if withoutEmptyParts(rx.Ref) == remote.ACLRef {
 				s.evaluator.DropCaches()
 				break
 			}
@@ -243,6 +259,9 @@ func (s *ACLServer) AddMapResult(ctx context.Context, from remote.Hash, to remot
 	user, err := s.requireUser(ctx)
 	if err != nil {
 		return err
+	}
+	if user.Email == "" {
+		return &remote.ErrPermissionDenied{Action: "writing map result"}
 	}
 	ent, err := remote.NewEntity(remote.UserPrefix + user.Email)
 	if err != nil {

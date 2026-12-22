@@ -16,12 +16,14 @@ package cacheman
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/spf13/pflag"
 
+	cachemanclient "github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/clierr"
 )
@@ -71,6 +73,9 @@ func (c *remoteOkCmd) remoteOk(ctx context.Context) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, cachemanclient.ErrLoginEnded) {
+			return err
 		}
 		if !time.Now().Before(timeoutTime) {
 			return fmt.Errorf("timeout waiting for a successful remote check: %w", err)

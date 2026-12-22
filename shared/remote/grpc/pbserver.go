@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
@@ -148,6 +149,9 @@ func (s *PBServer) AddMapResult(ctx context.Context, req *pb.AddMapResultRequest
 
 // GetRefs implements ABFSServer.
 func (s *PBServer) GetRefs(ctx context.Context, req *pb.GetRefsRequest) (*pb.GetRefsReply, error) {
+	if err := checkRefPath(req.Server, req.Project, req.Refs...); err != nil {
+		return nil, err
+	}
 	hashes, err := s.server.GetRefs(ctx, req.Server, req.Project, req.Refs)
 	if entities.IsNotExist(err) {
 		return nil, status.Errorf(codes.NotFound, "the server %q not found", req.Server)
@@ -160,6 +164,9 @@ func (s *PBServer) GetRefs(ctx context.Context, req *pb.GetRefsRequest) (*pb.Get
 
 // SearchRefs implements ABFSServer.
 func (s *PBServer) SearchRefs(ctx context.Context, req *pb.SearchRefsRequest) (*pb.SearchRefsReply, error) {
+	if err := checkRefPath(req.Server, req.Project, req.RefPrefix); err != nil {
+		return nil, err
+	}
 	result, err := s.server.SearchRefs(ctx, req.Server, req.Project, req.RefPrefix, int(req.Limit))
 	if entities.IsNotExist(err) {
 		return nil, status.Errorf(codes.NotFound, "the server %q not found", req.Server)
@@ -189,8 +196,14 @@ func (s *PBServer) SearchRefs(ctx context.Context, req *pb.SearchRefsRequest) (*
 
 // PutRefs implements ABFSServer.
 func (s *PBServer) PutRefs(ctx context.Context, req *pb.PutRefsRequest) (*pb.PutRefsReply, error) {
+	if err := checkRefPath(req.Server, req.Project); err != nil {
+		return nil, err
+	}
 	refs := make([]entities.RefHash, len(req.Refs))
 	for i, rh := range req.Refs {
+		if err := checkNewRef(req.Server, req.Project, rh.Ref); err != nil {
+			return nil, err
+		}
 		refs[i] = entities.RefHash{
 			Ref:  rh.Ref,
 			Hash: HashFromInputBytes(rh.Hash),
@@ -205,6 +218,9 @@ func (s *PBServer) PutRefs(ctx context.Context, req *pb.PutRefsRequest) (*pb.Put
 
 // XchgRef implements ABFSServer.
 func (s *PBServer) XchgRef(ctx context.Context, req *pb.XchgRefRequest) (*pb.XchgRefReply, error) {
+	if err := checkNewRef(req.Server, req.Project, req.Ref); err != nil {
+		return nil, err
+	}
 	desired := HashFromInputBytes(req.Desired)
 	current := HashFromInputBytes(req.Current)
 	if err := s.server.XchgRef(ctx, req.Server, req.Project, req.Ref, desired, current); err != nil {
@@ -215,8 +231,14 @@ func (s *PBServer) XchgRef(ctx context.Context, req *pb.XchgRefRequest) (*pb.Xch
 
 // XchgRefs implements ABFSServer.
 func (s *PBServer) XchgRefs(ctx context.Context, req *pb.XchgRefsRequest) (*pb.XchgRefsReply, error) {
+	if err := checkRefPath(req.Server, req.Project); err != nil {
+		return nil, err
+	}
 	refs := make([]entities.RefXchg, len(req.Refs))
 	for i, rx := range req.Refs {
+		if err := checkNewRef(req.Server, req.Project, rx.Ref); err != nil {
+			return nil, err
+		}
 		refs[i] = entities.RefXchg{
 			Ref:     rx.Ref,
 			Current: HashFromInputBytes(rx.Current),
@@ -251,9 +273,22 @@ func (s *PBServer) WhoAmI(ctx context.Context, req *pb.WhoAmIRequest) (*pb.WhoAm
 		}
 	}
 
+	caller, hasRoles := authz.FromContext(ctx)
+	// In audit mode, everybody keeps the names that they had without roles.
+	var refUser string
+	if hasRoles && !caller.Audit && caller.Has(authz.Writer|authz.CI) {
+		refUser = caller.PersonalName()
+		if refUser == "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "the email %q has characters that can't be in the name of a ref, so this user can't have workspaces and build records", caller.Email)
+		}
+	}
+
 	return &pb.WhoAmIReply{
 		Sub:           user.Subject,
 		Email:         user.Email,
-		EmailVerified: true,
+		EmailVerified: ok && user.Email != "",
+		RefUser:       refUser,
+		Issuer:        user.Issuer,
+		Roles:         caller.Roles.Names(),
 	}, nil
 }

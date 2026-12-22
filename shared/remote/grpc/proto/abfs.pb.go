@@ -123,10 +123,18 @@ func (*WhoAmIRequest) Descriptor() ([]byte, []int) {
 }
 
 type WhoAmIReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sub           string                 `protobuf:"bytes,1,opt,name=sub,proto3" json:"sub,omitempty"`
-	Email         string                 `protobuf:"bytes,2,opt,name=email,proto3" json:"email,omitempty"`
-	EmailVerified bool                   `protobuf:"varint,3,opt,name=email_verified,json=emailVerified,proto3" json:"email_verified,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// For an agent, this is its SPIFFE ID.
+	Sub string `protobuf:"bytes,1,opt,name=sub,proto3" json:"sub,omitempty"`
+	// Empty for an agent.
+	Email         string `protobuf:"bytes,2,opt,name=email,proto3" json:"email,omitempty"`
+	EmailVerified bool   `protobuf:"varint,3,opt,name=email_verified,json=emailVerified,proto3" json:"email_verified,omitempty"`
+	// The name of the user in refs/abfs/*/user/<name>/. Only a server with a roles file sets it.
+	RefUser string `protobuf:"bytes,4,opt,name=ref_user,json=refUser,proto3" json:"ref_user,omitempty"`
+	// The identity provider that signed the token.
+	Issuer string `protobuf:"bytes,5,opt,name=issuer,proto3" json:"issuer,omitempty"`
+	// The roles of the user. Only a server with a roles file sets them.
+	Roles         []string `protobuf:"bytes,6,rep,name=roles,proto3" json:"roles,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -180,6 +188,27 @@ func (x *WhoAmIReply) GetEmailVerified() bool {
 		return x.EmailVerified
 	}
 	return false
+}
+
+func (x *WhoAmIReply) GetRefUser() string {
+	if x != nil {
+		return x.RefUser
+	}
+	return ""
+}
+
+func (x *WhoAmIReply) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
+func (x *WhoAmIReply) GetRoles() []string {
+	if x != nil {
+		return x.Roles
+	}
+	return nil
 }
 
 type ObjectHeader struct {
@@ -1716,11 +1745,14 @@ const file_abfs_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
 	"abfs.proto\x12\x04abfs\"\x0f\n" +
-	"\rWhoAmIRequest\"\\\n" +
+	"\rWhoAmIRequest\"\xa5\x01\n" +
 	"\vWhoAmIReply\x12\x10\n" +
 	"\x03sub\x18\x01 \x01(\tR\x03sub\x12\x14\n" +
 	"\x05email\x18\x02 \x01(\tR\x05email\x12%\n" +
-	"\x0eemail_verified\x18\x03 \x01(\bR\remailVerified\"6\n" +
+	"\x0eemail_verified\x18\x03 \x01(\bR\remailVerified\x12\x19\n" +
+	"\bref_user\x18\x04 \x01(\tR\arefUser\x12\x16\n" +
+	"\x06issuer\x18\x05 \x01(\tR\x06issuer\x12\x14\n" +
+	"\x05roles\x18\x06 \x03(\tR\x05roles\"6\n" +
 	"\fObjectHeader\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x03R\x04size\"?\n" +

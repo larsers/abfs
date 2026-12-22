@@ -173,7 +173,46 @@ func (e *BuildInfo) Decode(hash Hash, content []byte) error {
 	return ObjectJSONDecode(e, ObjectTypeBuildInfo, hash, content)
 }
 
+// Links returns nothing on purpose. The server refuses an object until all its links are there, so one
+// lost output of a failed step would keep the whole record from the server. See Evidence.
 func (e *BuildInfo) Links() []Hash {
-	// TODO: Add links
 	return []Hash{}
+}
+
+// maxEvidenceFailures limits the uploads after a build with thousands of failed steps, which mostly
+// repeat the first errors.
+const maxEvidenceFailures = 1000
+
+// Evidence returns the objects that show how the build went and why it failed: the logs and the
+// responses of the first failed steps. It leaves out the root trees and the ninja files, which are too
+// big, and the requests, which the responses link to.
+func (e *BuildInfo) Evidence() []Hash {
+	var hashes []Hash
+	seen := make(map[Hash]bool)
+	add := func(s string) {
+		if !entities.IsHash(s) {
+			return
+		}
+		if h := entities.NewHash(s); !h.IsZero() && !seen[h] {
+			seen[h] = true
+			hashes = append(hashes, h)
+		}
+	}
+
+	for _, s := range []string{e.NinjaLog, e.WrapLog, e.CmdMapLog, e.MismatchesLog} {
+		add(s)
+	}
+	limit := len(hashes) + maxEvidenceFailures
+	for _, run := range e.NinjaRunInfo {
+		if run.NinjaStats == nil {
+			continue
+		}
+		for _, f := range run.Failures {
+			if len(hashes) == limit {
+				return hashes
+			}
+			add(f.Resp)
+		}
+	}
+	return hashes
 }

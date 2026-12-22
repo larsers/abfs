@@ -637,6 +637,11 @@ func (d *Doctor) checkCachemanRemoteOK() error {
 	client := cachemanclient.NewHTTPClient(d.Instance.Config.CacheDir)
 	if err := client.RemoteOK(); err != nil {
 		msg := NewDoctorMessage()
+		if errors.Is(err, cachemanclient.ErrLogin) {
+			msg.AppendError("%v\n", err).
+				AppendSuggestion("cacheman uses a new login within seconds. It needs no restart.")
+			return clierr.CLIErr("%s", strings.TrimRight(msg.String(), "\n"))
+		}
 		errStr := err.Error()
 
 		msg.AppendError("Cacheman reported a remote connection failure:\n%s\n", errStr).

@@ -153,11 +153,14 @@ func baseHash(store entities.CASStore, hp *HashPath, defaultServer, defaultProje
 		}
 		project = defaultProject
 	}
-	return resolveRef(store, hp.Ref, server, project)
+	return resolveRef(store, hp.Ref, server, project, hp.ExactRef)
 }
 
-func resolveRef(store entities.CASStore, ref, server, project string) (entities.Hash, string, error) {
-	lookupOrder := []string{ref, "refs/heads/" + ref, "refs/tags/" + ref, "refs/remotes/" + ref}
+func resolveRef(store entities.CASStore, ref, server, project string, exact bool) (entities.Hash, string, error) {
+	lookupOrder := []string{ref}
+	if !exact {
+		lookupOrder = append(lookupOrder, "refs/heads/"+ref, "refs/tags/"+ref, "refs/remotes/"+ref)
+	}
 	hashes, err := store.GetRefs(server, project, lookupOrder)
 	if err != nil {
 		return entities.Hash{}, "", nil

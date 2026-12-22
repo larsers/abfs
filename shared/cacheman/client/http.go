@@ -30,6 +30,17 @@ import (
 	"github.com/google/abfs/shared/instance"
 )
 
+var errNoRoute = errors.New("cacheman does not have this route")
+
+// ErrLogin is returned if the login that cacheman uses for the server has ended, is missing or can't be used.
+var ErrLogin = errors.New("cacheman can't log in to the server")
+
+// ErrLoginEnded is the ErrLogin that only a new login can fix.
+var ErrLoginEnded = fmt.Errorf("%w", ErrLogin)
+
+// ErrWaitTimeout is returned by WaitFor if the objects are not uploaded in time. Their upload goes on.
+var ErrWaitTimeout = errors.New("408 Request Timeout")
+
 type HttpClient struct {
 	http *http.Client
 }
@@ -130,6 +141,9 @@ func (c *HttpClient) doRequestContext(ctx context.Context, method, path string, 
 		}
 		var errString string
 		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
+			if resp.StatusCode == http.StatusRequestTimeout {
+				return fmt.Errorf("failed %s %s: %s: %w", method, path, errString, ErrWaitTimeout)
+			}
 			return &StatusError{Code: resp.StatusCode, msg: fmt.Sprintf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, errString)}
 		}
 		return &StatusError{Code: resp.StatusCode, msg: fmt.Sprintf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, string(body))}
@@ -156,10 +170,19 @@ func (c *HttpClient) getJSONContext(ctx context.Context, path string, result any
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("failed %s: %w", path, errNoRoute)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		var errString string
 		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
+			if resp.StatusCode == http.StatusUnauthorized && resp.Header.Get(protocol.LoginEndedHeader) != "" {
+				return fmt.Errorf("%w: %s", ErrLoginEnded, errString)
+			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				return fmt.Errorf("%w: %s", ErrLogin, errString)
+			}
 			return fmt.Errorf("failed %s: %d %s %s", path, resp.StatusCode, resp.Status, errString)
 		}
 		return fmt.Errorf("failed %s: %d %s %s", path, resp.StatusCode, resp.Status, string(body))
@@ -285,6 +308,18 @@ func (c *HttpClient) SearchRefs(server string, project string, refPrefix string,
 		result[i].Hash = entities.NewHash(ref.Hash)
 	}
 	return result, nil
+}
+
+// RefUser returns the name for the refs of this user below refs/abfs/*/user/, or an empty string if
+// the server has no roles. With offlineOK, cacheman waits for at most 2 seconds, and only once if the
+// server is away. It then returns an older answer, or an empty string if it has none.
+func (c *HttpClient) RefUser(offlineOK bool) (string, error) {
+	var name string
+	err := c.getJSON(fmt.Sprintf("/ref-user?offline-ok=%t", offlineOK), &name)
+	if errors.Is(err, errNoRoute) {
+		return "", nil
+	}
+	return name, err
 }
 
 func (c *HttpClient) WaitIdle(timeout time.Duration) error {
@@ -506,4 +541,9 @@ func (c *HttpClient) PushBuildProgress(req *protocol.PushBuildProgressReq) (*pro
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// PushBuildEvidence starts the upload of the objects in cacheman and returns at once.
+func (c *HttpClient) PushBuildEvidence(objects []entities.Hash) error {
+	return c.postJSON("/push-build-evidence", protocol.PushBuildEvidenceReq{Objects: objects}, nil)
 }

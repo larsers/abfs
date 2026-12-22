@@ -15,12 +15,34 @@
 package args
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/spf13/pflag"
 
 	"github.com/google/abfs/shared/cmd/clierr"
 )
 
 const usage = "Run the command with --help for the full usage information."
+
+const (
+	passwordFlag = "--manifest-server-password"
+	hiddenValue  = "***"
+)
+
+// HidePassword returns a copy of cmdArgs without the value of --manifest-server-password.
+// It hides what follows every match, even if the match is itself the value of another flag.
+func HidePassword(cmdArgs []string) []string {
+	result := slices.Clone(cmdArgs)
+	for i, arg := range cmdArgs {
+		if arg == passwordFlag && i+1 < len(cmdArgs) {
+			result[i+1] = hiddenValue
+		} else if strings.HasPrefix(arg, passwordFlag+"=") {
+			result[i] = passwordFlag + "=" + hiddenValue
+		}
+	}
+	return result
+}
 
 func EnsureNoArgs(fl *pflag.FlagSet) {
 	if fl.NArg() != 0 {

@@ -890,7 +890,6 @@ func TestCacheman_LocalWriteOfRemoteContent(t *testing.T) {
 			require.False(t, r.has(t, h))
 			requireUnconfirmed(t, c, h)
 		}
-		require.Zero(t, c.Stats().RemoteChecks.PhonyConfirmed)
 	})
 }
 

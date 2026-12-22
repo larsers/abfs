@@ -20,7 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
@@ -55,17 +57,23 @@ type ABFSClientOpts struct {
 	// ServerWaitTimeout is how long calls wait for an unreachable server before they fail. Zero means no wait.
 	ServerWaitTimeout time.Duration
 	StatsHandler      stats.Handler
+	// TokenSource replaces the token source of AuthInfo, for a token that is not saved yet.
+	TokenSource auth.TokenSource
 }
 
 func NewABFSClient(o *ABFSClientOpts) (*ABFSClient, error) {
 	if len(o.Servers) == 0 {
 		return nil, errors.New("empty server list provided")
 	}
-	tokenSource, err := auth.GenerateTokenSource(o.AuthInfo)
-	if err != nil {
-		return nil, err
+	tokenSource := o.TokenSource
+	if tokenSource == nil {
+		var err error
+		tokenSource, err = auth.GenerateTokenSource(o.AuthInfo)
+		if err != nil {
+			return nil, err
+		}
 	}
-	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.DisableTLS, o.SkipHealthCheck, o.ServerWaitTimeout, o.StatsHandler)
+	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.TLSServerName, o.AuthInfo.DisableTLS, o.SkipHealthCheck, o.ServerWaitTimeout, o.StatsHandler)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +100,31 @@ func (c *ABFSClient) Close() error {
 
 func (c *ABFSClient) HealthCheck(ctx context.Context, service string) error {
 	return c.cm.healthCheck(service)
+}
+
+// CheckLogin returns an error if the login has ended, is missing or can't be used. It returns nil if that can't
+// be found out now, for example without a network.
+func (c *ABFSClient) CheckLogin(ctx context.Context) error {
+	if c.cm.tokenSource == nil {
+		return nil
+	}
+	_, err := c.cm.tokenSource.Token(ctx)
+	if status.Code(err) != codes.Unauthenticated {
+		return nil
+	}
+	return err
+}
+
+// LoginSubject returns the subject of the login, or an empty string if there is no login or no token now.
+func (c *ABFSClient) LoginSubject(ctx context.Context) string {
+	if c.cm.tokenSource == nil {
+		return ""
+	}
+	token, err := c.cm.tokenSource.Token(ctx)
+	if err != nil {
+		return ""
+	}
+	return auth.Subject(token)
 }
 
 // Headers implements remote.RemoteProvider.

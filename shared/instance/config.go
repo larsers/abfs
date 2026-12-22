@@ -71,6 +71,9 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if err := c.GetAuthInfo().Validate(); err != nil {
+		return err
+	}
 	c.ManifestServer = MaybeRemoveScheme(c.ManifestServer)
 
 	if c.RBEAsCAS {
@@ -366,6 +369,8 @@ func (c *ConfigOptional) Checksum() string {
 func (c *Config) Clone() *Config {
 	c2 := new(Config)
 	c2.Update(c)
+	// It is not in the JSON.
+	c2.LoginFile = c.LoginFile
 	return c2
 }
 
@@ -398,7 +403,12 @@ func (c *Config) EffectiveServerWaitTimeout() time.Duration {
 }
 
 func (c *Config) GetAuthInfo() AuthInfo {
-	return CreateAuthInfo(c.AuthType, c.AuthAudience, c.RootCAFile, c.DisableTLS)
+	info := CreateAuthInfo(c.AuthType, c.AuthAudience, c.RootCAFile, c.DisableTLS)
+	info.TLSServerName = c.TLSServerName
+	info.OIDCIssuer = c.OIDCIssuer
+	info.OIDCClientID = c.OIDCClientID
+	info.LoginFile = c.LoginFile
+	return info
 }
 
 func ReadConfig[T configer](fileName string) (c T, retErr error) {

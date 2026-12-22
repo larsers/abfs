@@ -17,7 +17,9 @@ package servers_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,7 +27,9 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 	"github.com/google/abfs/shared/remote/servers"
+	"github.com/google/abfs/shared/remote/servers/filebased"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 	abfsstore "github.com/google/abfs/store"
 )
@@ -277,4 +281,166 @@ func TestACLServer_PutRefsCacheInvalidation(t *testing.T) {
 	hasAccess, err = evaluator.EvaluateMapACLs(adminEnt, remote.AuthWrite)
 	require.NoError(t, err)
 	require.True(t, hasAccess)
+}
+
+// failingRefsServer fails every read of refs, as a backend does during an outage.
+type failingRefsServer struct {
+	remote.RemoteCloser
+}
+
+func (s *failingRefsServer) GetRefs(context.Context, string, string, []string) ([]entities.Hash, error) {
+	return nil, errors.New("backend unavailable")
+}
+
+func TestLoadAndSetACLs_ReadError(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	writeFile := func(path, user string) string {
+		ent, err := remote.NewEntity(user)
+		require.NoError(err)
+		content, err := json.Marshal([]serverProjectACLs{{
+			Server:  "git.example",
+			Project: "platform/build",
+			ACLs:    []aclEntry{{Path: path, ACL: remote.ACL{Readers: []remote.Entity{ent}}}},
+		}})
+		require.NoError(err)
+		name := filepath.Join(t.TempDir(), "acls.json")
+		require.NoError(os.WriteFile(name, content, 0600))
+		return name
+	}
+	// A missing server is not an error, the first load creates it.
+	backend, err := filebased.New(t.TempDir())
+	require.NoError(err)
+	t.Cleanup(func() { _ = backend.Close() })
+	require.NoError(servers.LoadAndSetACLs(ctx, backend, writeFile("refs/heads/main.json", "user:kim@example.com")))
+	before, err := backend.GetRefs(ctx, "git.example", "platform/build", []string{remote.ACLRef})
+	require.NoError(err)
+
+	second := writeFile("refs/heads/dev.json", "user:sam@example.com")
+	require.ErrorContains(servers.LoadAndSetACLs(ctx, &failingRefsServer{backend}, second), "backend unavailable")
+	after, err := backend.GetRefs(ctx, "git.example", "platform/build", []string{remote.ACLRef})
+	require.NoError(err)
+	require.Equal(before, after, "the grant for main was overwritten")
+}
+
+func TestACLServer_BranchNamedACL(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	kim, err := remote.NewEntity("user:kim@example.com")
+	require.NoError(err)
+	content, err := json.Marshal([]serverProjectACLs{{
+		Server:  "git.example",
+		Project: "platform/other",
+		ACLs:    []aclEntry{{Path: "refs/heads/main", ACL: remote.ACL{Writers: []remote.Entity{kim}}}},
+	}})
+	require.NoError(err)
+	aclFile := filepath.Join(t.TempDir(), "acls.json")
+	require.NoError(os.WriteFile(aclFile, content, 0600))
+	backend := inmemory.New()
+	require.NoError(servers.LoadAndSetACLs(ctx, backend, aclFile))
+	hashes, err := backend.GetRefs(ctx, "git.example", "platform/other", []string{remote.ACLRef})
+	require.NoError(err)
+
+	for ref, allowed := range map[string]bool{"refs/heads/acl": false, "refs/tags/acl": false, "refs/remotes/acl": false, remote.ACLRef: true} {
+		project := "platform/" + ref
+		require.NoError(backend.PutRefs(ctx, "git.example", project, []entities.RefHash{{Ref: ref, Hash: hashes[0]}}))
+		store := remote.NewRemoteStore(remote.NewCompressingCloser(remote.NopCloser{RemoteProvider: backend}))
+		s := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
+		err := s.PutRefs(remote.NewContextWithUser(ctx, remote.User{Email: "kim@example.com"}), "git.example", project,
+			[]entities.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}})
+		if allowed {
+			require.NoError(err, ref)
+			continue
+		}
+		var denied *remote.ErrPermissionDenied
+		require.ErrorAs(err, &denied, ref)
+	}
+}
+
+func TestACLServer_XchgRefCacheInvalidation(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	backend, err := filebased.New(t.TempDir())
+	require.NoError(err)
+	t.Cleanup(func() { _ = backend.Close() })
+	setACLs := func(server, project, path, user string) remote.Hash {
+		ent, err := remote.NewEntity(remote.UserPrefix + user)
+		require.NoError(err)
+		content, err := json.Marshal([]serverProjectACLs{{Server: server, Project: project, ACLs: []aclEntry{{Path: path, ACL: remote.ACL{Writers: []remote.Entity{ent}}}}}})
+		require.NoError(err)
+		file := filepath.Join(t.TempDir(), "acls.json")
+		require.NoError(os.WriteFile(file, content, 0600))
+		require.NoError(servers.LoadAndSetACLs(ctx, backend, file))
+		hashes, err := backend.GetRefs(ctx, server, project, []string{remote.ACLRef})
+		require.NoError(err)
+		return hashes[0]
+	}
+	setACLs(entities.ABFSMetaServer, entities.ABFSMetaProject, remote.MetaACLFile, "admin@example.com")
+	forKim := setACLs("other", "p", "refs/heads/main", "kim@example.com")
+	forSam := setACLs("s", "p", "refs/heads/main", "sam@example.com")
+
+	store := remote.NewRemoteStore(remote.NewCompressingCloser(remote.NopCloser{RemoteProvider: backend}))
+	s := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
+	admin := remote.NewContextWithUser(ctx, remote.User{Email: "admin@example.com"})
+	kim := remote.NewContextWithUser(ctx, remote.User{Email: "kim@example.com"})
+	refs := []remote.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}}
+	var denied *remote.ErrPermissionDenied
+	require.ErrorAs(s.PutRefs(kim, "s", "p", refs), &denied)
+
+	// The backend stores these names as "acl" too.
+	require.NoError(s.XchgRef(admin, "s", "p", "acl/", forKim, forSam))
+	require.NoError(s.PutRefs(kim, "s", "p", refs))
+	require.NoError(s.XchgRefs(admin, "s", "p", []remote.RefXchg{{Ref: "acl//", Current: forKim, Desired: forSam}}))
+	require.ErrorAs(s.PutRefs(kim, "s", "p", refs), &denied)
+}
+
+func TestACLServer_Agent(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	const id = "spiffe://agents.global.org-123.system.id.goog/resources/x"
+	var everyone []remote.Entity
+	for _, name := range []string{remote.AllGroup, remote.UserPrefix, remote.UserPrefix + id} {
+		ent, err := remote.NewEntity(name)
+		require.NoError(err)
+		everyone = append(everyone, ent)
+	}
+	acl := remote.ACL{Readers: everyone, Writers: everyone}
+	content, err := json.Marshal([]serverProjectACLs{
+		{Server: "s", Project: "p", ACLs: []aclEntry{{Path: "refs/heads/main", ACL: acl}}},
+		{Server: entities.ABFSMetaServer, Project: entities.ABFSMetaProject, ACLs: []aclEntry{{Path: remote.MapsACLFile, ACL: acl}}},
+	})
+	require.NoError(err)
+	aclFile := filepath.Join(t.TempDir(), "acls.json")
+	require.NoError(os.WriteFile(aclFile, content, 0600))
+	backend := inmemory.New()
+	require.NoError(servers.LoadAndSetACLs(ctx, backend, aclFile))
+	store := remote.NewRemoteStore(remote.NewCompressingCloser(remote.NopCloser{RemoteProvider: backend}))
+	s := servers.NewACLServer(backend, remote.NewACLEvaluator(store))
+
+	refs := []remote.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyDirHash}}
+	kim := remote.NewContextWithUser(ctx, remote.User{Email: "kim@example.com"})
+	require.NoError(s.PutRefs(kim, "s", "p", refs))
+	hashes, err := s.GetRefs(kim, "s", "p", []string{"refs/heads/main"})
+	require.NoError(err)
+	require.Equal([]remote.Hash{entities.EmptyDirHash}, hashes)
+	var denied *remote.ErrPermissionDenied
+	require.NotErrorAs(s.AddMapResult(kim, entities.EmptyDirHash, entities.EmptyFileHash), &denied)
+
+	user := remote.User{SPIFFEID: id, Subject: id}
+	agent := remote.NewContextWithUser(ctx, user)
+	hashes, err = s.GetRefs(agent, "s", "p", []string{"refs/heads/main"})
+	require.NoError(err)
+	require.Equal([]remote.Hash{{}}, hashes)
+	found, err := s.SearchRefs(agent, "s", "p", "refs/heads/", 0)
+	require.NoError(err)
+	require.Empty(found)
+	require.ErrorAs(s.PutRefs(agent, "s", "p", refs), &denied)
+	require.ErrorAs(s.XchgRef(agent, "s", "p", "refs/heads/main", entities.EmptyDirHash, entities.EmptyDirHash), &denied)
+	require.ErrorAs(s.AddMapResult(agent, entities.EmptyDirHash, entities.EmptyFileHash), &denied)
+
+	// Not even its own refs, which a role alone would allow.
+	caller := authz.Caller{User: user, Roles: authz.Writer}
+	own := "refs/abfs/build/user/" + caller.PersonalName() + "/1"
+	require.ErrorAs(s.PutRefs(authz.NewContext(agent, caller), "s", entities.ABFSMetaProject,
+		[]remote.RefHash{{Ref: own, Hash: entities.EmptyDirHash}}), &denied)
 }

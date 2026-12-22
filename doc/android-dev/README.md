@@ -74,6 +74,22 @@ abfs --remote-servers $SERVER:50051 --disable-tls init
 
 If there are issues, you need to check `abfs cacheman tail` to debug and then can run `abfs cacheman restart` after attempting any fixes.
 
+If your server needs a Google login (`auth-type: gcpuser`), run `gcloud auth application-default login`. Your company can let this login end after some hours. `abfs cacheman remote-ok` then prints `Your Google login has ended` and the command to run. cacheman uses the new login by itself, without a restart. Until then, `abfs ws` shows that your workspace is not saved.
+
+If your server uses the login service of your company (`auth-type: oidc`), add the settings from your ABFS System Admin to the `init` command, then log in:
+
+```sh
+SERVER=
+ISSUER=     # for example https://login.example.com
+CLIENT_ID=
+abfs --remote-servers $SERVER:50051 --auth-type oidc --oidc-issuer $ISSUER --oidc-client-id $CLIENT_ID init
+abfs login
+```
+
+`abfs login` opens your browser, or prints an address to open. Over ssh or on a Cloud Workstation, the browser can't open the last page. Copy the whole address of that page, paste it into the terminal and press Enter. The command ends with `Logged in as` and your email address.
+
+The login is renewed by itself. When it ends, `abfs cacheman remote-ok`, `abfs doctor` and `abfs mount` tell you to run `abfs login` again. cacheman uses the new login without a restart. A build that runs when the login ends can fail, so log in again before a very long one. `abfs logout` deletes the login from the machine.
+
 ### Mount
 
 This will create a workspace named `dev` and mount it onto your machine. Any source changes you make will be persisted to the remote ABFS cache so you can unmount safely and remount at a later time. Replace `android-latest-release` with your branch name.

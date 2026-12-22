@@ -33,6 +33,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// maxLineLength is far above a gRPC message, because older servers stored a ref name of any length.
+const maxLineLength = 16 << 20
+
 type LogRefStore struct {
 	dir           string
 	mu            sync.RWMutex
@@ -133,6 +136,19 @@ func checkScheme(server string) error {
 	return nil
 }
 
+// checkProject refuses the projects whose refs the store would mix up or could not read again.
+func checkProject(project string) error {
+	if project == "" {
+		// The key of ref "a/b" in this project is the one of ref "a" in project "b".
+		return errors.New("cannot store refs of an empty project")
+	}
+	if strings.Contains(project, " ") {
+		// A line of the file has the project, the hash and the ref, with a space between them.
+		return fmt.Errorf("cannot store refs of the project %q with a space", project)
+	}
+	return nil
+}
+
 // Removes linux path separators.
 func cleanServerPath(server string) string {
 	return strings.ReplaceAll(server, string(os.PathSeparator), "_")
@@ -143,6 +159,9 @@ func (s *LogRefStore) Put(server string, project string, refs []entities.RefHash
 		return err
 	}
 	if err := checkScheme(server); err != nil {
+		return err
+	}
+	if err := checkProject(project); err != nil {
 		return err
 	}
 	cleaned := cleanServerPath(server)
@@ -170,6 +189,9 @@ func (s *LogRefStore) Xchg(server string, project string, refs []entities.RefXch
 	}
 	if len(refs) == 0 {
 		return nil
+	}
+	if err := checkProject(project); err != nil {
+		return err
 	}
 	cleaned := cleanServerPath(server)
 	project = strings.ReplaceAll(project, "/", "@")
@@ -294,10 +316,11 @@ func (s *serverRefs) open(fileName string) error {
 
 func (s *serverRefs) load(reader io.Reader) error {
 	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, maxLineLength)
 	for lineNum := 1; scanner.Scan(); lineNum++ {
-		line := strings.TrimSpace(scanner.Text())
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) < 3 || fields[2] == "" {
+		// A ref can end with a space, so the line must not be trimmed.
+		fields := strings.SplitN(scanner.Text(), " ", 3)
+		if len(fields) < 3 || fields[0] == "" || fields[2] == "" {
 			return fmt.Errorf("unexpected number of fields in line %d", lineNum)
 		}
 		project, hashHex, ref := fields[0], fields[1], fields[2]

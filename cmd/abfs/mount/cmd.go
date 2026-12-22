@@ -47,6 +47,7 @@ import (
 	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/user"
 	"github.com/google/abfs/shared/version"
+	"github.com/google/abfs/workspaces"
 )
 
 type daemonHolder interface {
@@ -119,7 +120,7 @@ func (c *mountCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringVarP(&c.manBranchFile, "branch-file", "", "default.xml", "Manifest file to use from the manifest branch")
 	fl.IntVarP(&c.port, "port", "p", 0, "HTTP port to listen")
 	fl.StringSliceVar(&c.changeIDs, "change", nil, "A gerrit change number to include in the checkout")
-	fl.StringVarP(&c.metaRefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER)")
+	fl.StringVarP(&c.metaRefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER, or the email if the server has roles)")
 	fl.BoolVar(&c.skipHealthCheck, "skip-health-check", false, "Skip ABFS health check")
 	fl.BoolVar(&c.force, "force", false, "Attempt to unmount an existing casfs mount")
 	fl.BoolVar(&c.list, "list", false, "List active mounts")
@@ -148,7 +149,11 @@ func (c *mountCmd) newMountDetails() (*binding.MountDetails, error) {
 
 	refPrefix := c.metaRefPrefix
 	if refPrefix == "" {
-		refPrefix = "user/" + currUser.Username
+		name, err := workspaces.RecordUserName(c.Config.LocalOnly, c.Cacheman)
+		if err != nil {
+			return nil, err
+		}
+		refPrefix = "user/" + name
 	}
 	refPrefix = path.Clean(refPrefix)
 	if refPrefix == "" || refPrefix == "." || refPrefix == ".." || strings.HasPrefix(refPrefix, "../") {
@@ -162,7 +167,7 @@ func (c *mountCmd) newMountDetails() (*binding.MountDetails, error) {
 		StartTime:         now,
 		StartTimestamp:    now.UnixNano(),
 		MetaRefPrefix:     refPrefix,
-		CmdArgs:           os.Args,
+		CmdArgs:           args.HidePassword(os.Args),
 		UserName:          currUser.Username,
 		HostName:          hostname,
 		ABFSVersion:       version.Version(),

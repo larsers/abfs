@@ -272,6 +272,25 @@ func TestCheckCachemanRemoteOK_RemoteConnectionFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "Check network connectivity")
 }
 
+func TestCheckCachemanRemoteOK_LoginEnded(t *testing.T) {
+	cacheDir := t.TempDir()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/remote-ok", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(`Your login has ended. Run "login".`)
+	})
+	startMockCachemanServer(t, cacheDir, mux)
+
+	doc := NewDoctor(&instance.Instance{
+		Config: &instance.Config{
+			CacheDir: cacheDir,
+		},
+	})
+	err := doc.checkCachemanRemoteOK()
+	require.ErrorContains(t, err, `Your login has ended. Run "login".`)
+	require.NotContains(t, err.Error(), "network")
+}
+
 func TestCheckCachemanRemoteOK_IncludesTailLog(t *testing.T) {
 	cacheDir := t.TempDir()
 	mux := http.NewServeMux()

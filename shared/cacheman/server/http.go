@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -34,6 +35,8 @@ import (
 	"github.com/google/abfs/shared/dagsync"
 	"github.com/google/abfs/shared/entities"
 	rbemodel "github.com/google/abfs/shared/rbe/model"
+	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/servers/auth"
 	"github.com/google/abfs/shared/version"
 )
 
@@ -65,6 +68,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/xchg-ref", c.handleXchgRef).Methods("POST")
 	r.HandleFunc("/xchg-refs", c.handleXchgRefs).Methods("POST")
 	r.HandleFunc("/search-refs", c.handleSearchRefs).Methods("POST")
+	r.HandleFunc("/ref-user", c.handleRefUser).Methods("GET")
 	r.HandleFunc("/sync/dump", c.handleSyncDump).Methods("GET")
 	r.HandleFunc("/sync/validate", c.handleSyncValidate).Methods("GET")
 	r.HandleFunc("/sync/wait", c.handleSyncWait).Methods("GET")
@@ -93,6 +97,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/prefetch", c.handlePrefetch).Methods("POST")
 	r.HandleFunc("/push-build-metrics", c.handlePushBuildMetrics).Methods("POST")
 	r.HandleFunc("/push-build-progress", c.handlePushBuildProgress).Methods("POST")
+	r.HandleFunc("/push-build-evidence", c.handlePushBuildEvidence).Methods("POST")
 	return r
 }
 
@@ -253,13 +258,25 @@ func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		c.ErrorJSON(w, r, errors.New("cacheman is running in local-only mode"), http.StatusServiceUnavailable)
+		err := errors.New("cacheman is running in local-only mode")
+		if failure := c.clientFailure.Load(); failure != nil {
+			err = fmt.Errorf("remote client not initialized: %w", failure.err)
+		}
+		c.ErrorJSON(w, r, err, http.StatusServiceUnavailable)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod)
+	// The check has the same limit. It must end first, because its error says what it waited for.
+	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod+time.Second)
 	defer cancel()
 
 	if err := c.checkRemoteHealth(ctx); err != nil {
+		if c.HealthStatus() == int32(syscall.ENOKEY) {
+			if auth.IsFinal(err) {
+				w.Header().Set(protocol.LoginEndedHeader, "true")
+			}
+			c.ErrorJSON(w, r, err, http.StatusUnauthorized)
+			return
+		}
 		c.ErrorJSON(w, r, fmt.Errorf("remote connection unhealthy: %w", err), http.StatusServiceUnavailable)
 		return
 	}
@@ -418,6 +435,15 @@ func (c *CacheMan) handleSearchRefs(w http.ResponseWriter, r *http.Request) {
 	c.WriteJSON(w, r, result)
 }
 
+func (c *CacheMan) handleRefUser(w http.ResponseWriter, r *http.Request) {
+	name, err := c.refUser(r.Context(), r.URL.Query().Get("offline-ok") == "true")
+	if err != nil {
+		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
+		return
+	}
+	c.WriteJSON(w, r, name)
+}
+
 func (c *CacheMan) handleSyncDump(w http.ResponseWriter, r *http.Request) {
 	if c.noRemotePush() {
 		c.ErrorJSON(w, r, errors.New("handleSyncDump unsupported in localOnly or remoteReadOnly mode"), http.StatusInternalServerError)
@@ -470,11 +496,13 @@ func (c *CacheMan) handleSyncWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	deadline := time.Now().Add(timeout)
 	err = sync.Wait(timeout)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusRequestTimeout)
 		return
 	}
+	c.waitForEvidence(time.Until(deadline))
 
 	c.WriteJSON(w, r, true)
 }
@@ -647,26 +675,30 @@ func (c *CacheMan) handleWaitFor(w http.ResponseWriter, r *http.Request) {
 
 	timeout := time.Duration(req.TimeoutSecs * float64(time.Second))
 
-	doneC := make(chan struct{})
+	doneC := make(chan error, 1)
 	c.Phony(dagsync.RequestPriority(req.Priority), req.Objects, func(err error) {
-		// Right now we are just returning success and dropping errors because we can't stream multiple results back to caller over HTTP.
-		// So caller should have a timeout.
-		if err != nil {
+		// Right now we are just returning success or a refusal and dropping other errors because we can't stream multiple results
+		// back to caller over HTTP. So caller should have a timeout.
+		if err != nil && !abfsgrpc.IsAccessRefusal(err) {
 			c.printer.Printf("WaitFor http handler is waiting for success for req %s, so dropping error: %v\n", req.Objects, err)
 			return
 		}
-		close(doneC)
+		doneC <- err
 	})
 
+	var timeoutC <-chan time.Time
 	if timeout > 0 {
-		select {
-		case <-doneC:
-		case <-time.After(timeout):
-			c.ErrorJSON(w, r, fmt.Errorf("wait for objects timed out after %v", timeout), http.StatusRequestTimeout)
+		timeoutC = time.After(timeout)
+	}
+	select {
+	case err := <-doneC:
+		if err != nil {
+			c.ErrorJSON(w, r, fmt.Errorf("the server refused the objects: %w", err), http.StatusForbidden)
 			return
 		}
-	} else {
-		<-doneC
+	case <-timeoutC:
+		c.ErrorJSON(w, r, fmt.Errorf("wait for objects timed out after %v", timeout), http.StatusRequestTimeout)
+		return
 	}
 
 	c.WriteJSON(w, r, true)

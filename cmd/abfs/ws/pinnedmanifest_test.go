@@ -286,7 +286,8 @@ func TestSnapshotPin(t *testing.T) {
 	require.NoError(t, s.PutObject(ctx, details.Hash, details.Encoded))
 	root := putTestObject(t, c, "tree", nil)
 	snap := &binding.WSSnapshot{Version: binding.CurrentWSSnapshotVersion, MountDetails: details.Hash, Snapshot: binding.Snapshot{Root: root}}
-	ws := &workspaces.Workspaces{User: "u", Store: s}
+	ws := &workspaces.Workspaces{Store: s}
+	require.NoError(t, ws.SetUserFromStatus(binding.WorkspaceStatus{User: "u"}))
 	require.NoError(t, snap.Encode())
 	require.NoError(t, s.PutObject(ctx, snap.Hash, snap.Encoded))
 	require.NoError(t, s.PutRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []entities.RefHash{{Ref: "refs/abfs/ws/user/u/w", Hash: snap.Hash}}))

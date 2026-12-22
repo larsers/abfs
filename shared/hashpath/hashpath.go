@@ -31,6 +31,9 @@ type HashPath struct {
 	Project string
 	Server  string
 	Path    string
+
+	// ExactRef is true if Ref can't be the short name of a branch or a tag.
+	ExactRef bool
 }
 
 func (hp *HashPath) IsSimpleHash() bool {

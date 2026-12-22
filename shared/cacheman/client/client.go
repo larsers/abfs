@@ -145,6 +145,11 @@ func (c *Client) SearchRefs(server string, project string, refPrefix string, lim
 	return c.httpClient.SearchRefs(server, project, refPrefix, limit)
 }
 
+// RefUser is like HttpClient.RefUser.
+func (c *Client) RefUser(offlineOK bool) (string, error) {
+	return c.httpClient.RefUser(offlineOK)
+}
+
 func (c *Client) WaitIdle(timeout time.Duration) error {
 	return c.httpClient.WaitIdle(timeout)
 }
@@ -299,6 +304,13 @@ func (c *Client) PushBuildMetrics(req *protocol.PushBuildMetricsReq) error {
 		return cacheman.ErrClosedClient
 	}
 	return c.httpClient.PushBuildMetrics(req)
+}
+
+func (c *Client) PushBuildEvidence(objects []entities.Hash) error {
+	if c.client.IsClosing() {
+		return cacheman.ErrClosedClient
+	}
+	return c.httpClient.PushBuildEvidence(objects)
 }
 
 func (c *Client) CheckStatusRequest() (protocol.ResultType, int32, error) {

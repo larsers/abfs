@@ -45,7 +45,6 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
-	"github.com/google/abfs/shared/remote/grpc/client"
 	"github.com/google/abfs/shared/user"
 	"github.com/google/abfs/workspaces"
 )
@@ -136,7 +135,7 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 		return err
 	}
 	mountPoint = resolvedMP
-	wss := workspaces.NewWorkspaces(c.Store, c.Cacheman)
+	wss := workspaces.NewWorkspaces(c.Store, c.Cacheman, c.Config.LocalOnly)
 
 	wsStatus, err := wss.StatusFromPath(mountPoint)
 	wsStatusNotExists := entities.IsNotExist(err)
@@ -175,6 +174,9 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 			}
 		}
 
+		if err := wss.SetUserFromStatus(wsStatus); err != nil {
+			return err
+		}
 		if err := wss.Remove(wsStatus.Name, entities.ZeroHash); err != nil {
 			return fmt.Errorf("failed to remove workspace %s: %v", wsStatus.Name, err)
 		}
@@ -305,7 +307,7 @@ func (c *unmountCmd) run(ctx context.Context, mountPoint string) error {
 			}
 
 			cmdline = bytes.Trim(cmdline, "\x00")
-			escaped := shellescape.QuoteCommand(strings.Split(string(cmdline), "\x00"))
+			escaped := shellescape.QuoteCommand(args.HidePassword(strings.Split(string(cmdline), "\x00")))
 			fmt.Printf("  %-10d %s\n", p, escaped)
 		}
 		fmt.Println("Try again with the `--kill` flag if you want to kill these processes.")
@@ -519,22 +521,6 @@ func (c *unmountCmd) saveUnmountDetails(ctx context.Context) error {
 	if conf.LocalOnly {
 		return nil
 	}
-
-	servers := conf.EffectiveRemoteServers()
-	cli, err := client.NewABFSClient(&client.ABFSClientOpts{
-		Servers:           servers,
-		AuthInfo:          conf.GetAuthInfo(),
-		ServerWaitTimeout: conf.EffectiveServerWaitTimeout(),
-		StatsHandler:      c.ClientHandler,
-	})
-	if err != nil {
-		return fmt.Errorf("error building ABFS client for servers %s: %w", servers, err)
-	}
-	defer func() {
-		if err := cli.Close(); err != nil {
-			log.Printf("Failed to close the client: %s", err)
-		}
-	}()
 
 	ref := fmt.Sprintf("refs/abfs/unmount/%s/%d", c.mountDetails.MetaRefPrefix, c.mountDetails.StartTimestamp)
 	refs := []entities.RefHash{{Ref: ref, Hash: details.Hash}}

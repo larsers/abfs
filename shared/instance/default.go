@@ -79,6 +79,7 @@ func DefaultConfig(instanceDir string) *Config {
 	defConfig := defaultConfig.Clone()
 
 	defConfig.CacheDir = filepath.Join(instanceDir, "cache")
+	defConfig.LoginFile = filepath.Join(instanceDir, "login.json")
 	defConfig.LogDir = filepath.Join(instanceDir, "logs")
 
 	rootCAFile := filepath.Join(instanceDir, "abfs_root_ca.crt")

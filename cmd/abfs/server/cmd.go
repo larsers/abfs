@@ -39,7 +39,9 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
+	"github.com/google/abfs/shared/remote/authz"
 	abfsgrpc "github.com/google/abfs/shared/remote/grpc"
+	"github.com/google/abfs/shared/remote/grpc/authn"
 	"github.com/google/abfs/shared/remote/grpc/server"
 	"github.com/google/abfs/shared/remote/servers"
 )
@@ -62,10 +64,18 @@ type serverCmd struct {
 	aresEnabled      bool
 	tlsCertFile      string
 	tlsKeyFile       string
+	authAudiences    []string
+	agentTrustDomain string
+	authOIDC         []string
+	rolesFile        string
 	aclEnabled       bool
 	aclFile          string
 	authEnabled      bool
 	logSampleRate    float64
+
+	authFlagsChecked bool
+	loginServices    []authn.LoginService
+	roles            *authz.RolesFile
 }
 
 func NewCmd(rootCmd *root.RootCmd) *serverCmd {
@@ -99,6 +109,17 @@ func (c *serverCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVar(&c.aresEnabled, "ares-enabled", false, fmt.Sprintf("Polls the hashpath %q for the list of ARES servers to proxy to", aresgrpc.ConfigARESServersHashPath))
 	fl.StringVar(&c.tlsCertFile, "tls-cert-file", "", "Path to the TLS certificate file")
 	fl.StringVar(&c.tlsKeyFile, "tls-key-file", "", "Path to the TLS key file")
+	fl.StringSliceVar(&c.authAudiences, "auth-audience", nil, "The comma-separated audiences of the ID tokens to accept with --auth-enabled: the auth-audience of clients with auth-type gcpsa, and the OAuth client ID of the application default credentials of clients with auth-type gcpuser. '*' accepts a token made for any service")
+	fl.StringVar(&c.agentTrustDomain, "auth-agent-trust-domain", "", "Also accept Google Cloud agents of this trust domain, for example agents.global.org-123456789012.system.id.goog, or agents.global.proj-<project number>.system.id.goog for a project without an organization. Used with --auth-enabled. Their tokens need an audience from --auth-audience")
+	fl.StringArrayVar(&c.authOIDC, "auth-oidc", nil, "Also accept the users of an OpenID Connect login service of your company, used with --auth-enabled: issuer=<https URL>,client-id=<ID of the ABFS application>,domain=<email domain>. Repeat domain= for more domains, and the flag for more login services")
+	fl.Func("roles-file", "The `path` of a YAML file that gives roles to users, used with --auth-enabled to limit what a user can do. The server reads a changed file within a minute", func(path string) error {
+		// An unset variable in a start script must not turn the checks off.
+		if path == "" {
+			return errors.New("the path is empty")
+		}
+		c.rolesFile = path
+		return nil
+	})
 	fl.BoolVar(&c.aclEnabled, "acl-enabled", false, "Enable reference authorization")
 	fl.StringVar(&c.aclFile, "acl-file", "", "Path to a JSON file containing initial ACLs to set on the server")
 	fl.BoolVar(&c.authEnabled, "auth-enabled", false, "Enable user authentication interceptors")
@@ -134,12 +155,19 @@ func (c *serverCmd) checkHealthProbeFlags() error {
 }
 
 func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) error {
+	if err := c.checkAuthFlags(); err != nil {
+		return err
+	}
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", c.port))
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 	if err := c.checkHealthProbeFlags(); err != nil {
 		_ = lis.Close()
+		return err
+	}
+
+	if err := c.openRoles(); err != nil {
 		return err
 	}
 
@@ -186,6 +214,10 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	}
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
+		AuthAudiences:            c.authAudiences,
+		AuthAgentTrustDomain:     c.agentTrustDomain,
+		AuthLoginServices:        c.loginServices,
+		Roles:                    c.roles,
 		ProxyPrefixToConnManager: proxyMap,
 		MaxConnectionAge:         c.maxConnectionAge,
 		CertFile:                 c.tlsCertFile,
@@ -302,4 +334,65 @@ func serveGRPC(ctx context.Context, s *grpc.Server, hs *health.Server, lis net.L
 	})
 
 	return g.Wait()
+}
+
+// checkAuthFlags runs before the server listens, so that a mistake shows up at once. The GCP server
+// calls it earlier, before it connects to its databases.
+func (c *serverCmd) checkAuthFlags() error {
+	if c.authFlagsChecked {
+		// The warnings are in the log already.
+		return nil
+	}
+	err := c.validateAuthFlags()
+	c.authFlagsChecked = err == nil
+	return err
+}
+
+func (c *serverCmd) validateAuthFlags() error {
+	switch {
+	case c.rolesFile != "" && !c.authEnabled:
+		return clierr.CLIErr("--roles-file needs --auth-enabled, because without it the server does not know its callers")
+	case c.agentTrustDomain != "" && !c.authEnabled:
+		return clierr.CLIErr("--auth-agent-trust-domain needs --auth-enabled, because without it the server accepts everyone")
+	case len(c.authOIDC) > 0 && !c.authEnabled:
+		return clierr.CLIErr("--auth-oidc needs --auth-enabled, because without it the server accepts everyone")
+	case c.rolesFile != "" && c.noHashValidation:
+		return clierr.CLIErr("--roles-file can't be combined with --no-hash-validation, because a caller could then store an object under the hash of another one")
+	case c.rolesFile == "" && c.aclEnabled:
+		log.Printf("WARNING: --acl-enabled checks only refs and cache entries, and takes users for the same one if their emails are equal up to the \"@\". Use --roles-file to check every call and the full email")
+	}
+	if !c.authEnabled {
+		if len(c.authAudiences) > 0 {
+			log.Printf("WARNING: --auth-audience has no effect without --auth-enabled, the server accepts calls without a token")
+		}
+		return nil
+	}
+	if err := authn.CheckAudiences(c.authAudiences); err != nil {
+		return clierr.CLIErr(`--auth-enabled needs a valid --auth-audience: %v.
+In an abfs command, put it after "server", because before it the flag is the one for clients. For example:
+  abfs server --auth-enabled --auth-audience https://abfs.example.com file-based`, err)
+	}
+	if c.agentTrustDomain != "" {
+		if err := authn.CheckAgentTrustDomain(c.agentTrustDomain); err != nil {
+			return clierr.CLIErr("--auth-agent-trust-domain: %v", err)
+		}
+	}
+	services, err := authn.ParseLoginServices(c.authOIDC)
+	if err != nil {
+		return clierr.CLIErr("--auth-oidc: %v", err)
+	}
+	c.loginServices = services
+	return nil
+}
+
+func (c *serverCmd) openRoles() error {
+	if c.rolesFile == "" || c.roles != nil {
+		return nil
+	}
+	roles, err := authz.OpenRolesFile(c.rolesFile)
+	if err != nil {
+		return fmt.Errorf("failed to load --roles-file %s: %w", c.rolesFile, err)
+	}
+	c.roles = roles
+	return nil
 }

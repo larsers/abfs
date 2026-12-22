@@ -24,9 +24,11 @@ import (
 	"github.com/google/abfs/gitpusher"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
+	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/dagsync"
 	"github.com/google/abfs/shared/hashpath"
+	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/telemetry"
 )
 
@@ -75,6 +77,9 @@ func (c *gitPusherCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 func (c *gitPusherCmd) run(ctx context.Context) error {
 	config := c.Config
 	defer dagsync.FlushFailureLog()
+	if config.AuthType == instance.AuthTypeOIDC {
+		return clierr.CLIErr("git-pusher can't use auth-type oidc, which is for the login of a person. Set auth-type to gcpsa.")
+	}
 
 	hp, err := hashpath.Parse(c.configHashPath)
 	if err != nil {

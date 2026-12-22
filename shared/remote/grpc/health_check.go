@@ -16,23 +16,25 @@ package grpc
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"log"
-	"os"
+	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/mod/semver"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 
+	"github.com/google/abfs/shared/remote/grpc/tlsconf"
 	"github.com/google/abfs/shared/remote/servers/auth"
 )
 
@@ -130,9 +132,11 @@ type GrpcDialOpts struct {
 	ServerMinVersion string
 	TokenSource      auth.TokenSource
 	RootCAFile       string
-	RetryPolicy      string
-	DisableTLS       bool
-	SkipHealthCheck  bool
+	// TLSServerName is the name to expect in the server certificate, by default the host in Address.
+	TLSServerName   string
+	RetryPolicy     string
+	DisableTLS      bool
+	SkipHealthCheck bool
 	// OutageClock, if set, makes calls to the ABFS service wait for an unreachable server.
 	OutageClock  *OutageClock
 	StatsHandler stats.Handler
@@ -144,7 +148,7 @@ type tokenSourceCreds struct {
 }
 
 func (t tokenSourceCreds) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
-	token, err := t.ts.Token()
+	token, err := t.ts.Token(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +159,21 @@ func (t tokenSourceCreds) GetRequestMetadata(ctx context.Context, uri ...string)
 
 func (t tokenSourceCreds) RequireTransportSecurity() bool {
 	return t.requireTLS
+}
+
+var plaintextTokenWarning sync.Once
+
+// isLoopback reports whether address is on this host, as with an ssh tunnel.
+func isLoopback(address string) bool {
+	if strings.HasPrefix(address, "unix:") {
+		return true
+	}
+	host, _, err := net.SplitHostPort(address[strings.LastIndex(address, "/")+1:])
+	if err != nil {
+		return false
+	}
+	// gRPC dials localhost if the host is empty.
+	return host == "" || host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
 // GrpcDialHealthy is like grpc.Dial but returns error on an unhealthy connection
@@ -194,27 +213,21 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	var creds credentials.TransportCredentials
 	if o.DisableTLS {
 		creds = insecure.NewCredentials()
-	} else if o.RootCAFile == "" {
-		// Use default system trust store
-		creds = credentials.NewClientTLSFromCert(nil, "")
 	} else {
-		// Use provided CA (useful for testing or internal CAs)
-		certBytes, err := os.ReadFile(o.RootCAFile)
+		var err error
+		creds, err = tlsconf.ClientCredentials(o.Address, o.RootCAFile, o.TLSServerName)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read root CA file: %v", err)
+			return nil, err
 		}
-		certPool := x509.NewCertPool()
-		if !certPool.AppendCertsFromPEM(certBytes) {
-			return nil, fmt.Errorf("failed to add root CA to pool")
-		}
-		creds = credentials.NewTLS(&tls.Config{
-			ServerName: strings.Split(o.Address, ":")[0], // Extract hostname from address
-			RootCAs:    certPool,
-		})
 	}
 	opts = append(opts, grpc.WithTransportCredentials(creds))
 
 	if o.TokenSource != nil {
+		if o.DisableTLS && !isLoopback(o.Address) {
+			plaintextTokenWarning.Do(func() {
+				log.Printf("WARNING: sending the auth token to %s without TLS, anyone on the network path can read it", o.Address)
+			})
+		}
 		perRPCAuth := tokenSourceCreds{
 			ts:         o.TokenSource,
 			requireTLS: !o.DisableTLS,
@@ -231,7 +244,11 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	}
 
 	if !o.SkipHealthCheck {
-		if err := connectHealthCheck(conn, o.ServiceName); err != nil {
+		err := waitForLogin(o.TokenSource)
+		if err == nil {
+			err = connectHealthCheck(conn, o.ServiceName)
+		}
+		if err != nil {
 			if err := conn.Close(); err != nil {
 				log.Printf("Failed to close connection manager: %v", err)
 			}
@@ -240,6 +257,19 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 	}
 
 	return conn, nil
+}
+
+// waitForLogin gets the first token before the health check, because a login with a credentials program can
+// take longer than that. After an outage it returns nil, and the health check tries again.
+func waitForLogin(ts auth.TokenSource) error {
+	if ts == nil {
+		return nil
+	}
+	_, err := ts.Token(context.Background())
+	if status.Code(err) == codes.Unavailable {
+		return nil
+	}
+	return err
 }
 
 // connectHealthTimeout bounds the health check at connect, including its repeats.

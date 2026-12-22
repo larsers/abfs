@@ -75,8 +75,9 @@ func (c *updateCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 func (c *updateCmd) memfsAndFileForPath(ctx context.Context) (bindcas.MemFS, []byte, error) {
 	hp := &hashpath.HashPath{
-		Ref:  remote.ACLRef,
-		Path: ".",
+		Ref:      remote.ACLRef,
+		Path:     ".",
+		ExactRef: true,
 	}
 
 	buf := new(bytes.Buffer)

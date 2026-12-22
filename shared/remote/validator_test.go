@@ -30,6 +30,14 @@ import (
 	"github.com/google/abfs/shared/zstd"
 )
 
+func TestValidatorRefusesEncoding(t *testing.T) {
+	for _, encoding := range []string{EncodingLinks, "gzip"} {
+		_, err := NewValidator(entities.EmptyDirHash, encoding)
+		var invalid *ErrInvalidArgument
+		require.ErrorAs(t, err, &invalid)
+	}
+}
+
 func TestValidatorEmptyDir(t *testing.T) {
 	validator, err := NewValidator(entities.EmptyDirHash, EncodingRaw)
 	require.NoError(t, err)

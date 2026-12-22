@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -49,7 +51,9 @@ import (
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
+	abfsclient "github.com/google/abfs/shared/remote/grpc/client"
 	abfsserver "github.com/google/abfs/shared/remote/grpc/server"
+	"github.com/google/abfs/shared/remote/servers/auth"
 	"github.com/google/abfs/shared/remote/servers/inmemory"
 )
 
@@ -1279,6 +1283,194 @@ func TestSingleflightDeduplicatesHealthChecks(t *testing.T) {
 
 	// All 5 concurrent calls should have been deduplicated into 1 underlying check
 	require.Equal(t, int32(1), callCount.Load())
+}
+
+// newRemoteCacheman returns a cacheman that is not in local-only mode and is not served.
+func newRemoteCacheman(t *testing.T, flags *instance.ConfigOptional) *CacheMan {
+	dir := t.TempDir()
+	cacheDir, logDir := filepath.Join(dir, "cache"), filepath.Join(dir, "log")
+	require.NoError(t, os.MkdirAll(filepath.Join(cacheDir, "tmp"), 0755))
+	require.NoError(t, os.MkdirAll(logDir, 0755))
+	localOnly := false
+	flags.CacheDir, flags.LogDir, flags.LocalOnly = &cacheDir, &logDir, &localOnly
+
+	inst := instance.NewInstance("default", dir, dir, "abfs", flags, instance.DefaultFlavor)
+	c, err := New(inst, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, c.Stop())
+		require.NoError(t, inst.Close())
+	})
+	return c
+}
+
+type mockLoginABFSClient struct {
+	mockFailingABFSClient
+	loginErr error
+}
+
+func (m *mockLoginABFSClient) CheckLogin(ctx context.Context) error {
+	return m.loginErr
+}
+
+func TestRemoteOk_LoginEnded(t *testing.T) {
+	require := require.New(t)
+	c := newRemoteCacheman(t, &instance.ConfigOptional{})
+	const msg = `Your login has ended. Run "login".`
+	mock := &mockLoginABFSClient{mockFailingABFSClient{err: errors.New("max retries exhausted: " + msg)}, errors.New(msg)}
+	c.abfsClient = mock
+	remoteOk := func() (int, string) {
+		w := httptest.NewRecorder()
+		c.httpHandler().ServeHTTP(w, httptest.NewRequest("GET", "/remote-ok", nil))
+		var got string
+		require.NoError(json.NewDecoder(w.Body).Decode(&got))
+		return w.Code, got
+	}
+
+	code, got := remoteOk()
+	require.Equal(http.StatusUnauthorized, code)
+	require.Equal(msg, got)
+	require.Equal(int32(syscall.ENOKEY), c.HealthStatus())
+	content, err := os.ReadFile(filepath.Join(c.config.CacheDir, StatusDirName, CredsErrFileName))
+	require.NoError(err)
+	require.Contains(string(content), msg)
+
+	// An outage says nothing about the login.
+	mock.err, mock.loginErr = errors.New("connection refused"), nil
+	code, got = remoteOk()
+	require.Equal(http.StatusServiceUnavailable, code)
+	require.Contains(got, "connection refused")
+	require.Equal(int32(syscall.ENOTCONN), c.HealthStatus())
+}
+
+func TestRemoteOk_SaysIfWaitingHelps(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	source, err := auth.GenerateTokenSource(instance.AuthInfo{Type: instance.AuthTypeGCPUser})
+	require.NoError(t, err)
+	_, noLogin := source.Token(t.Context())
+	require.Error(t, noLogin)
+	c := newRemoteCacheman(t, &instance.ConfigOptional{})
+	for _, tt := range []struct {
+		name  string
+		err   error
+		ended bool
+	}{
+		{name: "no login", err: noLogin, ended: true},
+		{name: "service account that is not ready", err: errors.New("no service account")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c.abfsClient = &mockLoginABFSClient{mockFailingABFSClient{err: tt.err}, tt.err}
+			w := httptest.NewRecorder()
+			c.httpHandler().ServeHTTP(w, httptest.NewRequest("GET", "/remote-ok", nil))
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			require.Equal(t, tt.ended, w.Header().Get(protocol.LoginEndedHeader) != "")
+		})
+	}
+}
+
+// slowLoginABFSClient waits for a token until the call ends.
+type slowLoginABFSClient struct {
+	mockFailingABFSClient
+}
+
+func (m *slowLoginABFSClient) Version(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	time.Sleep(time.Millisecond)
+	return "", m.err
+}
+
+func TestRemoteOk_SlowLogin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		require := require.New(t)
+		const msg = "context deadline exceeded while waiting for a login token"
+		c := newRefUserCacheman(&slowLoginABFSClient{mockFailingABFSClient{err: errors.New(msg)}})
+		c.config.CacheDir = t.TempDir()
+		c.setCheckCreds(func(context.Context) error { return errors.New("bad login") })
+		w := httptest.NewRecorder()
+		c.httpHandler().ServeHTTP(w, httptest.NewRequest("GET", "/remote-ok", nil))
+		require.Equal(http.StatusServiceUnavailable, w.Code)
+		require.Contains(w.Body.String(), msg)
+		require.NotContains(w.Body.String(), "bad login")
+		require.Equal(int32(syscall.ENOTCONN), c.HealthStatus())
+	})
+}
+
+func TestFailedClientIsRetried(t *testing.T) {
+	require := require.New(t)
+	ca := filepath.Join(t.TempDir(), "ca.crt")
+	c := newRemoteCacheman(t, &instance.ConfigOptional{RemoteServers: &[]string{"127.0.0.1:1"}, RootCAFile: &ca})
+	require.NoError(c.setupRemote(t.Context(), c.config, true))
+	require.IsType(&localOnlyClient{}, c.remoteClient())
+	require.ErrorContains(c.checkRemoteHealth(t.Context()), "root CA")
+
+	sync := c.getSync()
+	c.retryFailedClient(t.Context())
+	require.IsType(&localOnlyClient{}, c.remoteClient())
+	// The uploads that wait are kept.
+	require.Same(sync, c.getSync())
+
+	s := httptest.NewTLSServer(nil)
+	defer s.Close()
+	require.NoError(os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600))
+	c.retryFailedClient(t.Context())
+	abfsClient := c.remoteClient()
+	require.IsType(&abfsclient.ABFSClient{}, unwrapABFSClient(abfsClient))
+	require.NotSame(sync, c.getSync())
+
+	c.retryFailedClient(t.Context())
+	require.Same(abfsClient, c.remoteClient())
+}
+
+// downServer refuses all calls while it is down.
+type downServer struct {
+	*inmemory.InMemoryServer
+	down atomic.Bool
+}
+
+func (s *downServer) err() error {
+	if s.down.Load() {
+		return errors.New("down")
+	}
+	return nil
+}
+
+func (s *downServer) Version(ctx context.Context) (string, error) {
+	return "", s.err()
+}
+
+func (s *downServer) PutRefs(ctx context.Context, server, project string, refs []entities.RefHash) error {
+	if err := s.err(); err != nil {
+		return err
+	}
+	return s.InMemoryServer.PutRefs(ctx, server, project, refs)
+}
+
+func TestFailedUploadsStartWhenServerIsBack(t *testing.T) {
+	require := require.New(t)
+	c := newRemoteCacheman(t, &instance.ConfigOptional{})
+	server := &downServer{InMemoryServer: inmemory.New()}
+	server.down.Store(true)
+	c.abfsClient = server
+	sync := dagsync.New(&dagsync.DagSyncOpts{Updater: server, WorkersCount: 1})
+	sync.FailCooldown = time.Hour
+	c.sync.Store(sync)
+	go sync.Start(t.Context())
+
+	require.Error(c.checkRemoteHealth(t.Context()))
+	results := make(chan error, 1)
+	sync.PutRefs("s", "p", []entities.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyFileHash}}, func(err error) { results <- err })
+	require.Error(<-results)
+
+	server.down.Store(false)
+	require.NoError(c.checkRemoteHealth(t.Context()))
+	select {
+	case err := <-results:
+		require.NoError(err)
+	case <-time.After(5 * time.Second):
+		require.Fail("the upload was not retried")
+	}
 }
 
 type mockCountingABFSClient struct {
