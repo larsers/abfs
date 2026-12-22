@@ -913,6 +913,7 @@ Write `values-aaos.yaml`. The narrowed refspec also narrows the manifest project
 
 ```yaml
 pusher:
+  enabled: true
   phase: seed
   pool:
     manifest:
@@ -1055,7 +1056,7 @@ Report the seed time, build times, hit lines and spend. Then, as the human decid
 
 ### Seed your manifest
 
-A `helm upgrade` without `docs/examples/values-smoke.yaml` seeds the pool of `values.yaml`. Never seed a full tree with `values-smoke.yaml` or in `phase: steady`.
+With [Terraform](terraform.md), set `pusher.enabled: true` in `installs/<name>/values.yaml` first; that is the switch of the full seed. With the files of this page, a `helm upgrade` without `docs/examples/values-smoke.yaml` seeds the pool of `values.yaml`. Never seed a full tree with `values-smoke.yaml` or in `phase: steady`.
 
 **Creates:** one seed node per pusher (`abfs-pusher-seed`, 32 vCPU and 240 GB or more) during the seed, Cloud NAT traffic for hosts outside the VPC, and store growth that stays. Estimate the cost as in [Time, cost and approval](#time-cost-and-approval); get the human's approval first.
 
@@ -1077,7 +1078,23 @@ kubectl -n abfs logs job/abfs-bootstrap
 
 A CI node left from the tests still holds the smoke manifest's server: recycle its cacheman as in [Seed the release](#seed-the-release).
 
-Check: the bootstrap log shows `config:git-pusher/default written`. Watch the seed as in [Seed and readiness](#seed-and-readiness). Then `abfs -i ci ready -b <branch>` prints `Ready: N of N projects resolve` for each manifest branch.
+Check: the bootstrap log shows `config:git-pusher/default written`. Watch the seed as in [Seed and readiness](#seed-and-readiness). Then `abfs -i ci ready -b <branch>` prints `Ready: N of N projects resolve` for each manifest branch. The command needs a cacheman pod; when no CI node runs, go on with the mount, whose Job runs it first.
+
+### Mount the full tree
+
+The example Job with `ls` in place of a build. It creates a CI node when none runs, waits until the branch is ready, mounts it and lists it. `<branch>` is a manifest branch of `pusher.pool.branchFiles`:
+
+```sh
+helm template abfs chart/abfs -n abfs -f values.yaml -f values-images.yaml \
+  --set ci.exampleJob.enabled=true --set ci.exampleJob.image=<build image> \
+  --set ci.exampleJob.branch=<branch> --set-string ci.exampleJob.command='ls' \
+  --show-only templates/ci-example-job.yaml | kubectl create -f -
+kubectl -n abfs-ci wait --for=condition=complete job/abfs-example-build --timeout 3h
+kubectl -n abfs-ci logs job/abfs-example-build --all-containers &&
+  kubectl -n abfs-ci delete job abfs-example-build
+```
+
+Check: the log shows `Ready: N of N projects resolve` and the top directories of the tree, such as `build` and `frameworks`. For a real build, use your lunch target ([Example Job](ci-job.md#example-job)).
 
 ### Check CI access to the control plane
 

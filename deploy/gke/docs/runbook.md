@@ -502,13 +502,13 @@ kubectl -n abfs get pods -l app.kubernetes.io/component=pusher -o wide
 kubectl -n abfs logs abfs-pusher-0 --tail 50
 ```
 
-When every pusher has completed its initial push, move to the steady phase:
+When every pusher has completed its initial push, set `pusher.phase: steady` in the values file. Not with `--set`: the next upgrade would go back to the seed nodes. Then upgrade with all your values files ([Upgrades](#upgrades)):
 
 ```sh
-helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --set pusher.phase=steady --timeout 30m
+helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
 ```
 
-Put `pusher.phase: steady` into the values file too. The StatefulSet recreates each pusher, highest ordinal first, on a node of `abfs-pusher-steady` in its PVC's zone, with `pusher.steadyResources`. The chart creates the pusher VerticalPodAutoscaler in this phase only. The pusher container is `git-pusher-seed` in the seed phase and `git-pusher` in the steady phase; the VPA controls only `git-pusher`, so seed usage never sets the steady size ([Right-sizing](configuration.md#right-sizing)). The autoscaler deletes the empty seed nodes.
+The StatefulSet recreates each pusher, highest ordinal first, on a node of `abfs-pusher-steady` in its PVC's zone, with `pusher.steadyResources`. The chart creates the pusher VerticalPodAutoscaler in this phase only. The pusher container is `git-pusher-seed` in the seed phase and `git-pusher` in the steady phase; the VPA controls only `git-pusher`, so seed usage never sets the steady size ([Right-sizing](configuration.md#right-sizing)). The autoscaler deletes the empty seed nodes.
 
 Go back to `phase: seed` before a re-shard, after a lost PVC, or before adding a large new branch.
 
@@ -625,6 +625,8 @@ The pod runs as root (`privileged` level of `abfs-ci`). If the wait times out or
 
 ## Upgrades
 
+First see what runs: `helm get values abfs -n abfs`. The full seed has not started when `pusher.enabled` is `false` or `pusher.pool.manifest.url` names `abfs-smoke-manifest`. Then pass `-f docs/examples/values-smoke.yaml` last in every command here, also for a change of one value: without it, an install whose values file has the pushers on starts the full seed.
+
 With Terraform, copy `installs/<name>` into the directory of the new release. The plan must not delete or replace anything; read it before you apply:
 
 ```sh
@@ -651,7 +653,7 @@ Pass your complete values file every time. `--reuse-values` fails when a release
 The bootstrap Job rewrites the two configs when they changed. `helm rollback abfs <revision> -n abfs --timeout 30m`, without `--wait`, runs it too and writes the configs of that revision again.
 
 - Server: a rolling update with one extra replica. Each pod drains for 120 s before SIGTERM (`server.preStopSleepSeconds`) and gets 240 s in all (`server.terminationGracePeriodSeconds`), which includes up to 105 s for the server's stop with `server.gc.enabled`.
-- Pushers: a rolling update, one pod at a time; two releases run in the pool meanwhile. When the new release changes how pushers split the projects or read the pool config, stop the pool first: `helm upgrade` with `--set pusher.enabled=false`, then the upgrade with the new images and `pusher.enabled` true. The PVCs stay.
+- Pushers: a rolling update, one pod at a time; two releases run in the pool meanwhile. When the new release changes how pushers split the projects or read the pool config, stop the pool first: `helm upgrade` with `--set pusher.enabled=false`, then, if they were on before, the upgrade with the new images and `pusher.enabled` true. The PVCs stay.
 - casfs loader: a rolling update. A loaded module stays loaded, and `casfs_max_mounts` is read-only after load, so a new casfs version (node image, or loader image with `daemonset`) or `ci.casfs.maxMounts` takes effect on new nodes only.
 - CI node disk: a change of `ci.cacheman.cacheDisk` reaches new CI nodes only. A change of `computeClasses.ci.bootDiskGb` or `computeClasses.imageStreaming` reaches new CI node pools only, not new nodes of existing pools. To move at once, cordon the nodes of the old CI pools, wait until their builds end, and delete the pools.
 - Local SSD on, in two steps ([Local SSD](ci-job.md#local-ssd)). A build pod whose path differs from its node's cacheman fails only after `ci.waitForCasfsTimeout`.
@@ -893,7 +895,7 @@ The release bundle holds this folder's `AGENTS.md`, `README.md`, `Makefile`, `.g
 From the bundle root, these run as in `deploy/gke`:
 
 - every `kubectl` and `helm` command of this runbook, and `scripts/load-images.sh`;
-- `make check` (lint, template, upgrade, kustomize, examples, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
+- `make check` (lint, template, upgrade, kustomize, examples, agents, and `ddl-check` against the hash in the ddl file) and `scripts/check-ddl.sh` without a schema source.
 
 These need a clone of the ABFS repository at the deployed commit:
 
