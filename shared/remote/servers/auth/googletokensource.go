@@ -289,8 +289,13 @@ func serviceAccountError(file *credentialsFile, err error) *tokenError {
 		// A person logged in and impersonates the service account.
 		if strings.Contains(err.Error(), "invalid_grant") { //nolint:abfsstyle // the library gives it only as text
 			account, _, _ := strings.Cut(filepath.Base(file.ImpersonationURL), ":")
+			var loginConfig string
+			if file.SourceCredentials.Type == credentials.ExternalAccountAuthorizedUser {
+				// Without it, gcloud asks for a Google account.
+				loginConfig = " --login-config=<login configuration file>"
+			}
 			return &tokenError{code: codes.Unauthenticated, final: true, msg: fmt.Sprintf(
-				`Your Google login has ended. Run "gcloud auth application-default login --impersonate-service-account=%s".`, account)}
+				`Your Google login has ended. Run "gcloud auth application-default login%s --impersonate-service-account=%s".`, loginConfig, account)}
 		}
 	}
 	temporary := isNetworkError(err)

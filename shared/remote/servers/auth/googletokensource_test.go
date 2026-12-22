@@ -301,6 +301,8 @@ func TestServiceAccountFetcher_BadFile(t *testing.T) {
 func TestServiceAccountError(t *testing.T) {
 	impersonated := &credentialsFile{ImpersonationURL: "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/kim@example.iam.gserviceaccount.com:generateAccessToken"}
 	impersonated.SourceCredentials.Type = credentials.AuthorizedUser
+	workforce := &credentialsFile{ImpersonationURL: impersonated.ImpersonationURL}
+	workforce.SourceCredentials.Type = credentials.ExternalAccountAuthorizedUser
 	for _, tt := range []struct {
 		name  string
 		file  *credentialsFile
@@ -314,7 +316,9 @@ func TestServiceAccountError(t *testing.T) {
 		{name: "timeout", err: fmt.Errorf("impersonate: %w", context.DeadlineExceeded), code: codes.Unavailable},
 		{name: "program output", err: errors.New("credentials: unable to parse \"response\": Hello\n{secret}"), code: codes.Unauthenticated, msg: `unable to parse "response"`},
 		{name: "login of the source ended", file: impersonated, err: errors.New(`auth: "invalid_grant" "Bad Request"`), code: codes.Unauthenticated, final: true,
-			msg: "--impersonate-service-account=kim@example.iam.gserviceaccount.com"},
+			msg: "login --impersonate-service-account=kim@example.iam.gserviceaccount.com"},
+		{name: "workforce login of the source ended", file: workforce, err: errors.New(`auth: "invalid_grant" "Bad Request"`), code: codes.Unauthenticated, final: true,
+			msg: "login --login-config=<login configuration file> --impersonate-service-account=kim@example.iam.gserviceaccount.com"},
 		{name: "connection lost", err: fmt.Errorf("auth: cannot fetch token: %w", postError("http2: client connection lost")), code: codes.Unavailable},
 		{name: "program failed", err: fmt.Errorf("impersonate: unable to generate ID token: %w", postError("credentials: executable command failed with exit code 1")), code: codes.Unauthenticated, msg: "exit code 1"},
 		{name: "key refused", err: errors.New(`auth: "invalid_grant" "Invalid JWT"`), code: codes.Unauthenticated, msg: "Invalid JWT"},
