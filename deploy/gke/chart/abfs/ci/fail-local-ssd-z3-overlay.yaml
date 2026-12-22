@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Overlay on seed-values.yaml that must fail: a Z3 type, which attaches Local SSD, without
-# ci.localSsd.enabled.
-# expect-error: "z3-highmem-88-standardlssd" attaches Local SSD; the chart supports only
+# Overlay on seed-values.yaml that must fail: a Z3 type, a Local SSD series the chart does
+# not support, also with ci.localSsd.enabled.
+# expect-error: computeClasses.ci.machineTypes entry "z3-highmem-88-standardlssd": the chart supports only the x86 machine series n4, n4d, c4 and c4d
+ci:
+  hostCacheDir: /var/lib/kubelet/abfs
+  localSsd:
+    enabled: true
 computeClasses:
   ci:
-    machineTypes: [z3-highmem-88-standardlssd]
+    machineTypes: [c4d-standard-64-lssd, z3-highmem-88-standardlssd]

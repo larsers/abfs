@@ -273,7 +273,7 @@ The task fails when the build fails.
 
 casfs keeps per-workspace state in kernel slab memory, which kubelet does not reserve. Per node:
 
-1. **Build pods per node.** From the node's allocatable CPU and memory, subtract the DaemonSets: cacheman 2 CPU and 4Gi, the loader 100m and 256Mi, GKE system about 1 CPU. Divide the rest by the build pod request. One build pod per node: CPU request <= vCPUs - 3.3 (28 on 32 vCPU). GKE reserves about 2.6 GiB of memory on a 128 GB COS node in pools created on GKE 1.37.2-gke.1325000 or later, and about 9.8 GiB (128 GB) or 12.5 GiB (256 GB) in pools created earlier (possible with `ci.casfs.provider: daemonset`); `kubectl describe node` shows `Capacity` and `Allocatable`. The disk sets a further bound ([Node disk](#node-disk)).
+1. **Build pods per node.** From the node's allocatable CPU and memory, subtract the DaemonSets: cacheman 2 CPU and 12Gi, the loader 100m and 256Mi, GKE system about 1 CPU. Divide the rest by the build pod request. One build pod per node: CPU request <= vCPUs - 3.3 (28 on 32 vCPU). GKE reserves about 2.6 GiB of memory on a 128 GB COS node in pools created on GKE 1.37.2-gke.1325000 or later, and about 9.8 GiB (128 GB) or 12.5 GiB (256 GB) in pools created earlier (possible with `ci.casfs.provider: daemonset`); `kubectl describe node` shows `Capacity` and `Allocatable`. The disk sets a further bound ([Node disk](#node-disk)).
 2. **`ci.casfs.maxMounts`** = build pods per node + 2. The default is 4. It is fixed when the module loads, so a change applies to new nodes only.
 3. **Slab budget** = `maxMounts` x `ci.casfs.mountGbPerWorkspace` (6 GB by default). To measure casfs slab, boot with `slab_nomerge` or read the aliases under `/sys/kernel/slab`.
 4. **Rule:** build pod memory requests + slab budget + DaemonSet memory + GKE's memory reservation must fit the node's memory. The loader caps the slab budget at `ci.casfs.maxRamShare` (0.4) of `MemTotal`.
@@ -282,10 +282,10 @@ casfs keeps per-workspace state in kernel slab memory, which kubelet does not re
 
 | Build pods per node | Request each | Node shape | Memory sum |
 | --- | --- | --- | --- |
-| 1 | 28 CPU, 80Gi | 32 vCPU, 128 GB (for example n4-standard-32; the class floor is 32 vCPU and 120 GB, `computeClasses.ci.minCores`, `computeClasses.ci.minMemoryGb`) | 86 + 24 slab + 5 DaemonSets + 3 reserved = 118 GB (126 GB with the earlier reservation) |
-| 2 | 28 CPU, 80Gi | 64 vCPU, 256 GB (for example n4-standard-64) | 172 + 24 + 5 + 3 = 204 GB (215 GB earlier); 56 CPU + 3.1 fit 63.75 allocatable; also needs a larger boot disk ([Node disk](#node-disk)) |
+| 1 | 28 CPU, 80Gi | 32 vCPU, 128 GiB (for example n4-standard-32; the class floor, `computeClasses.ci.minCores`, `computeClasses.ci.minMemoryGb`) | 80 + 22 slab + 13 DaemonSets + 3 reserved = 118 GiB (125 GiB with the earlier reservation) |
+| 2 | 28 CPU, 80Gi | 64 vCPU, 256 GiB (for example n4-standard-64) | 160 + 22 + 13 + 3 = 198 GiB (208 GiB earlier); 56 CPU + 3.1 fit 63.75 allocatable; also needs a larger boot disk ([Node disk](#node-disk)) |
 
-A request of 30 CPU no longer fits a 32-vCPU node, and GKE creates a 48-vCPU node for each pod. With `optimize-utilization`, builds pack onto busy nodes and share one boot disk. For more disk speed, use the [IOPS fallback pool](prerequisites.md#iops-fallback-node-pool-for-ci).
+The sums use GiB, as Compute Engine does for machine memory, although it writes GB. With your own `computeClasses.ci.machineTypes` or a larger build pod, check the rule yourself: the class floor does not apply to exact types. A request of 30 CPU no longer fits a 32-vCPU node, and GKE creates a 48-vCPU node for each pod. With `optimize-utilization`, builds pack onto busy nodes and share one boot disk. For more disk speed, use the [IOPS fallback pool](prerequisites.md#iops-fallback-node-pool-for-ci).
 
 ## Node disk
 
@@ -337,7 +337,7 @@ The disk is fixed by the shape. `ci.cacheman.cacheDisk` and `ci.buildDisk` stay 
 | `c4d-*-96-lssd` | 8 | 2,522 | yes | yes |
 | `c4d-*-192-lssd`, `-384-lssd` | 16, 32 | 5,044, 10,088 | yes | yes |
 
-The render also fails for a Local SSD type without `ci.localSsd.enabled`, any Local SSD type outside this table (other series, Z3, Z4D, Z4M), `enabled` without a C4D `-lssd` type, `ci.hostCacheDir` outside `/var/lib/kubelet/`, and `ci.capacityBuffer.enabled`.
+The render also fails for a Local SSD type without `ci.localSsd.enabled`, any Local SSD type outside this table, `enabled` without a C4D `-lssd` type, `ci.hostCacheDir` outside `/var/lib/kubelet/`, and `ci.capacityBuffer.enabled`.
 
 A guest reboot keeps the cache. A new, upgraded, repaired or deleted node and a Spot preemption lose it; the node starts with an empty cache. GKE adds the node label `cloud.google.com/gke-ephemeral-storage-local-ssd=true`; `AbfsNodeDiskHigh` and the query above then read the Local SSD. ext4 there reserves 5 % of the blocks for root, which kubelet does not see, so it evicts at about 85 % of the total; with `ci.localSsd.enabled` the alert fires at 80 %. To turn it on in a running install, follow the [runbook](runbook.md#upgrades).
 

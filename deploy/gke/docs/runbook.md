@@ -344,6 +344,10 @@ The bootstrap Job rewrites the two configs when they changed. `helm rollback abf
 
 The default of `computeClasses.ci.consolidationDelayMinutes` is now 60 minutes, up from 30: an empty CI node stays an hour, so builds that come within the hour find a warm node cache. Each node idles up to 30 minutes longer before it goes away. To keep 30, set it in your values file.
 
+The memory request and limit of cacheman (`ci.cacheman.resources`) are now both 12Gi, up from 4Gi and 8Gi; a CI node gets them with its next cacheman pod (`OnDelete`, as above), so replace that pod only while no build runs on the node. The memory floor of new CI nodes (`computeClasses.ci.minMemoryGb`) is now 128, up from 120.
+
+`computeClasses.*.families` and `computeClasses.ci.machineTypes` accept only the machine series n4, n4d, c4 and c4d. With any other series, `helm upgrade` fails before it changes anything and names the entry; replace it in your values file.
+
 `ci.cacheman.evictThreshold` was removed; the threshold is now 90 % of `ci.cacheman.cacheDisk`, so remove it from your values files. With `alerts.enabled`, `alerts.clusterName` is required.
 
 `computeClasses.server.zone` was removed; set `computeClasses.zones.primary` instead (empty means `backend.zone`). The CI class now creates nodes in the primary zone only, unless `computeClasses.zones.fallback` lists more zones; CI nodes in other zones stay until consolidation removes them.

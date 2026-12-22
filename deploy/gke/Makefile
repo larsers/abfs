@@ -308,7 +308,19 @@ template:
 	    ! grep -qF '"c4d-standard-16-lssd" attaches Local SSD; the chart supports only' $(OUT)/template/fail.err; then \
 	  echo "FAIL: c4d-standard-16-lssd, outside the Local SSD table, does not fail as such: $$(cat $(OUT)/template/fail.err)" >&2; exit 1; \
 	fi; \
-	echo "OK: every C4D -lssd rule of the table has a 200 GiB boot disk and the shape's localSSDCount, and a C4D -lssd type outside it fails"
+	echo "OK: every C4D -lssd rule of the table has a 200 GiB boot disk and the shape's localSSDCount, and a C4D -lssd type outside it fails"; \
+	for pe in ci.families:c3 server.families:n2 pusherSeed.families:n4a pusherSteady.families:c4a \
+	    ci.machineTypes:c3-standard-44 ci.machineTypes:c4a-standard-32; do \
+	  if show computeclasses.yaml --set "computeClasses.$${pe%:*}={$${pe#*:}}" >/dev/null 2>$(OUT)/template/fail.err || \
+	      ! grep -qF "computeClasses.$${pe%:*} entry \"$${pe#*:}\": the chart supports only the x86 machine series n4, n4d, c4 and c4d" $(OUT)/template/fail.err; then \
+	    echo "FAIL: $${pe#*:} in computeClasses.$${pe%:*} does not fail as such: $$(cat $(OUT)/template/fail.err)" >&2; exit 1; \
+	  fi; \
+	done; \
+	show computeclasses.yaml --set ci.enabled=false --set 'computeClasses.ci.machineTypes={c3-standard-44}' >/dev/null || \
+	  { echo "FAIL: a machine type of a class that is not rendered fails" >&2; exit 1; }; \
+	want "$$(show computeclasses.yaml --set 'computeClasses.ci.machineTypes={n4-custom-32-131072}')" '    - machineType: n4-custom-32-131072' \
+	  "the CI ComputeClass with a custom type"; \
+	echo "OK: every families list and the CI machine types refuse a machine series other than n4, n4d, c4 and c4d, and accept a custom type"
 	@login() { helm template abfs $(CHART) -n abfs -f $(CI)/seed-values.yaml "$$@"; } ; \
 	diff <(login) <(login --set googleLogin.hostname=abfs.example.com --set googleLogin.audit=true \
 	  --set 'googleLogin.roles.writer={domain:example.com}') >/dev/null || \

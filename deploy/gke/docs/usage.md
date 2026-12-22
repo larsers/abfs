@@ -76,7 +76,7 @@ The defaults use generally available GKE features; [configuration](configuration
 
 | Part | Scales on | Range by default | Up | Down |
 | --- | --- | --- | --- | --- |
-| CI nodes | pending build pods | no cap by default; the project's Compute Engine quota is the bound, or an opt-in `CapacityQuota` ([configuration](configuration.md#ci-node-cap)) | a node per pending pod that fits nowhere, 32 vCPU and 120 GB at least | after 30 minutes under the threshold, when no build pod runs on it |
+| CI nodes | pending build pods | no cap by default; the project's Compute Engine quota is the bound, or an opt-in `CapacityQuota` ([configuration](configuration.md#ci-node-cap)) | a node per pending pod that fits nowhere, 32 vCPU and 128 GB at least | after 30 minutes under the threshold, when no build pod runs on it |
 | Server replicas | CPU, 60 % of the request | 3 to 10 | HPA adds replicas, GKE adds nodes | after 30 minutes of low load the HPA removes one replica per 5 minutes, GKE removes the empty nodes |
 | Bigtable (new backend) | CPU, 60 % | 1 to 3 nodes | autoscaling | autoscaling |
 | Spanner | none | 100 processing units | by hand | 100 is the smallest size |
