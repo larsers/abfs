@@ -450,8 +450,7 @@ larger disks. Arg: boot disk size in GiB.
 
 {{/*
 The C4D Local SSD types the chart supports, by type: the fixed count of 375 GiB disks
-and the allocatable ephemeral storage in GiB (values.yaml, ci.localSsd). The -64 figure
-is measured; the others are derived.
+and the allocatable ephemeral storage in GiB (values.yaml, ci.localSsd).
 */}}
 {{- define "abfs.ci.localSsdTypes" -}}
 {{- $shapes := dict "32" (list 2 588) "48" (list 4 1227) "64" (list 6 1891) "96" (list 8 2522) "192" (list 16 5044) "384" (list 32 10088) -}}
