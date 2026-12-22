@@ -50,6 +50,7 @@ type Instance struct {
 	configChangeCallbacks []ConfigChangeCallback
 	lock                  sync.RWMutex
 	watcher               *fsnotify.Watcher
+	localKeysWarning      sync.Once
 }
 
 type ConfigChangeCallback func(*Config)
@@ -169,8 +170,21 @@ func (i *Instance) readFileConfig(path string) *ConfigOptional {
 }
 
 func (i *Instance) NewRemoteConfig(remoteConfig *ConfigOptional) {
+	i.dropLocalKeys(remoteConfig)
 	i.RemoteConfig = remoteConfig
 	i.setConfig()
+}
+
+// dropLocalKeys removes the keys that only the user of this machine can set. With them, someone who can
+// write the central config could send users to a false login page.
+func (i *Instance) dropLocalKeys(remoteConfig *ConfigOptional) {
+	if remoteConfig.OIDCIssuer == nil && remoteConfig.OIDCClientID == nil {
+		return
+	}
+	remoteConfig.OIDCIssuer, remoteConfig.OIDCClientID = nil, nil
+	i.localKeysWarning.Do(func() {
+		log.Printf("Warning: ignoring oidc-issuer and oidc-client-id in the central config %s. Set them on this machine.", ClientsConfigsHashPath)
+	})
 }
 
 func (i *Instance) RegisterConfigChange(callback ConfigChangeCallback) {
@@ -201,6 +215,7 @@ func (i *Instance) readLocalConfigFile() {
 
 func (i *Instance) readRemoteConfigFile() {
 	config := i.readFileConfig(i.RemoteConfigFile)
+	i.dropLocalKeys(config)
 	checksum := config.Checksum()
 	if i.RemoteConfigChecksum == checksum {
 		return
@@ -211,6 +226,7 @@ func (i *Instance) readRemoteConfigFile() {
 }
 
 func (i *Instance) SetNewRemoteConfig(remoteConfig *ConfigOptional) {
+	i.dropLocalKeys(remoteConfig)
 	checksum := remoteConfig.Checksum()
 	if i.RemoteConfigChecksum == checksum {
 		return

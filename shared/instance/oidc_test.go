@@ -15,6 +15,10 @@
 package instance
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,4 +45,46 @@ func TestAuthInfoValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The login page must come from this machine, whatever the central config says.
+func TestCentralConfigCannotSetLoginService(t *testing.T) {
+	require := require.New(t)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	falseIssuer, clientID, authType := "https://false.example.com", "false", AuthTypeOIDC
+	remote := func(cacheDir string) *ConfigOptional {
+		return &ConfigOptional{OIDCIssuer: &falseIssuer, OIDCClientID: &clientID, AuthType: &authType, CacheDir: &cacheDir}
+	}
+	requireFiltered := func(i *Instance, cacheDir string) {
+		t.Helper()
+		require.Equal(cacheDir, i.Config.CacheDir)
+		require.Equal(AuthTypeOIDC, i.Config.AuthType)
+		require.Empty(i.Config.OIDCIssuer)
+		require.Empty(i.Config.OIDCClientID)
+	}
+
+	dir := t.TempDir()
+	require.NoError(WriteConfig(filepath.Join(dir, ".remote-config"), remote("/local-copy"), true))
+	i := NewInstance("test", dir, t.TempDir(), "abfs", &ConfigOptional{}, ABFSFlavor)
+	requireFiltered(i, "/local-copy")
+
+	i.SetNewRemoteConfig(remote("/from-server"))
+	i.setConfig()
+	requireFiltered(i, "/from-server")
+	b, err := os.ReadFile(i.RemoteConfigFile)
+	require.NoError(err)
+	require.Contains(string(b), "/from-server")
+	require.NotContains(string(b), "oidc-")
+
+	i.NewRemoteConfig(remote("/new"))
+	requireFiltered(i, "/new")
+	require.Equal(1, bytes.Count(buf.Bytes(), []byte("\n")), buf.String())
+	require.Contains(buf.String(), "ignoring oidc-issuer")
+
+	issuer := "https://login.example.com"
+	i.LocalConfig = &ConfigOptional{OIDCIssuer: &issuer}
+	i.setConfig()
+	require.Equal(issuer, i.Config.OIDCIssuer)
 }
