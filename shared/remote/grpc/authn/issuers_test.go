@@ -444,7 +444,7 @@ func TestLogRefusals(t *testing.T) {
 	logs.Reset()
 	_, err = a.authenticate(withToken(newToken(t, loginKey, loginClaims(claims{"iss": strings.Repeat("x", maxTokenSize/2)}))))
 	require.Error(err)
-	require.Less(logs.Len(), 2*maxLoggedReason)
+	require.Less(logs.Len(), 2*maxReasonSize)
 
 	// A stranger can make up as many reasons as they like.
 	logs.Reset()

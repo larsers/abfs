@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/jellydator/ttlcache/v3"
@@ -66,9 +67,10 @@ const (
 
 	// maxLoggedAudiences bounds the memory and the log, because clients can choose the audience.
 	maxLoggedAudiences = 100
-	// maxLoggedRefusals and maxLoggedReason do the same for refused logins.
+	// maxLoggedRefusals and maxReasonSize do the same for refused logins. The reason can have parts of
+	// the token, and the cache keeps it.
 	maxLoggedRefusals = 100
-	maxLoggedReason   = 500
+	maxReasonSize     = 500
 )
 
 // CheckAudiences returns an error if a server can't be started with this list of audiences.
@@ -287,7 +289,7 @@ func (a *authenticator) check(ctx context.Context, token string) checkResult {
 		return checkResult{err: status.Error(codes.Unavailable, "identity provider unavailable: the server can't fetch the keys to check the token")}
 	}
 
-	res, ttl := checkResult{err: err}, invalidCacheTime
+	res, ttl := checkResult{err: shortenReason(err)}, invalidCacheTime
 	if err == nil {
 		res.user = user
 		ttl = min(time.Until(idToken.Expiry), maxCacheTime)
@@ -332,6 +334,22 @@ func (a *authenticator) verify(ctx context.Context, token string) (*oidc.IDToken
 	return idToken, user, nil
 }
 
+// shortenReason limits the message of a gRPC status, and keeps its code and details.
+func shortenReason(err error) error {
+	s := status.Convert(err)
+	message := s.Message()
+	if len(message) <= maxReasonSize {
+		return err
+	}
+	end := maxReasonSize
+	for end > 0 && !utf8.RuneStart(message[end]) {
+		end--
+	}
+	p := s.Proto()
+	p.Message = message[:end] + "..."
+	return status.ErrorProto(p)
+}
+
 // logRefusal logs why a login was refused. The reason has parts of the token that anyone can make up,
 // but never a signature.
 func (a *authenticator) logRefusal(ctx context.Context, err error) {
@@ -343,9 +361,6 @@ func (a *authenticator) logRefusal(ctx context.Context, err error) {
 		}
 	}
 	reason := status.Convert(err).Message()
-	if len(reason) > maxLoggedReason {
-		reason = reason[:maxLoggedReason] + "..."
-	}
 	reason = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '

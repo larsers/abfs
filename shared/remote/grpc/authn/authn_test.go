@@ -43,6 +43,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/google/abfs/shared/remote"
 )
@@ -279,6 +280,35 @@ func TestTokenSize(t *testing.T) {
 	requireAccepted(t, a, newToken(t, key1, claims{"x": strings.Repeat("x", maxTokenSize/2)}))
 	requireRefused(t, a, newToken(t, key1, claims{"x": strings.Repeat("x", maxTokenSize)}), codes.Unauthenticated, "larger than")
 	require.Equal(t, 1, a.cache.Len(), "cached the result for a token that is too large")
+}
+
+func TestLongReasonIsCut(t *testing.T) {
+	captureLog(t)
+	a := newAuthenticator([]string{testAudience}, &fakeProvider{keys: []signingKey{key1}})
+	// Quoting makes four bytes of each of these.
+	token := newToken(t, key1, claims{"iss": strings.Repeat("\x7f", maxTokenSize/2)})
+	// The second result is from the cache.
+	for range 2 {
+		_, err := a.authenticate(withToken(token))
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.ErrorContains(t, err, "the server does not accept the issuer")
+		require.Len(t, status.Convert(err).Message(), maxReasonSize+len("..."))
+	}
+	require.Len(t, status.Convert(a.cache.Get(cacheKey(token)).Value().err).Message(), maxReasonSize+len("..."))
+}
+
+func TestShortenReason(t *testing.T) {
+	require := require.New(t)
+	require.NoError(shortenReason(nil))
+	short := status.Error(codes.Unauthenticated, strings.Repeat("x", maxReasonSize))
+	require.Equal(short, shortenReason(short))
+
+	long, err := status.New(codes.Unauthenticated, "x"+strings.Repeat("\u00e9", maxReasonSize)).WithDetails(&emptypb.Empty{})
+	require.NoError(err)
+	got := status.Convert(shortenReason(long.Err()))
+	require.Equal(codes.Unauthenticated, got.Code())
+	require.Equal("x"+strings.Repeat("\u00e9", (maxReasonSize-1)/2)+"...", got.Message())
+	require.Len(got.Details(), 1)
 }
 
 func TestOnlyRS256(t *testing.T) {
