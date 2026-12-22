@@ -562,3 +562,30 @@ func TestREAPI_LargeBlobsSkipBigtable(t *testing.T) {
 	_, err = io.ReadAll(reader)
 	require.ErrorIs(err, storage.ErrObjectNotExist)
 }
+
+// The server stores the chunks of a large file for itself, so a reader can read it in chunks too.
+func TestRoles_ReaderReadsChunks(t *testing.T) {
+	require := require.New(t)
+	s := newEmulatorServer(t, nil)
+	client := newRoleClient(t, s)
+	content := make([]byte, 5<<20)
+	_, err := rand.Read(content)
+	require.NoError(err)
+	file := digestOf(string(content))
+	require.NoError(s.PutObject(context.Background(), objects.HashBlobBytes(content), remote.NewBlobReaderFromBytes(content)))
+
+	cas := re.NewContentAddressableStorageClient(client.conn)
+	stream, err := cas.GetChunkMapping(client.as("reader@example.com"), &re.GetChunkMappingRequest{BlobDigest: file, DigestFunction: gitSHA1})
+	require.NoError(err)
+	mapping, err := stream.Recv()
+	require.NoError(err)
+	require.Len(mapping.ChunkDigests, 2)
+	var joined []byte
+	for _, d := range mapping.ChunkDigests {
+		resp, err := cas.BatchReadBlobs(client.as("reader@example.com"), &re.BatchReadBlobsRequest{Digests: []*re.Digest{d}, DigestFunction: gitSHA1})
+		require.NoError(err)
+		require.Zero(resp.Responses[0].Status.Code, resp.Responses[0].Status.Message)
+		joined = append(joined, resp.Responses[0].Data...)
+	}
+	require.True(bytes.Equal(content, joined))
+}

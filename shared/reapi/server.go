@@ -64,8 +64,8 @@ type Server struct {
 	cuts       singleflight.Group
 }
 
-// New creates a Server on top of server, which should be the provider that the ABFS service uses, so that the same
-// access checks apply. Both indexes can be nil: without index the server supports only Git SHA-1, and without chunks it
+// New creates a Server on top of server, which should be the provider that the ABFS service uses, so that the same ACLs
+// and logging apply. Roles are checked before a call, with MethodRoles. Both indexes can be nil: without index the server supports only Git SHA-1, and without chunks it
 // does not cut large blobs.
 func New(server remote.RemoteProvider, index SHA256Index, chunks ChunkIndex) *Server {
 	return &Server{
@@ -98,7 +98,7 @@ func (s *Server) GetCapabilities(ctx context.Context, req *re.GetCapabilitiesReq
 	caps := &re.ServerCapabilities{
 		CacheCapabilities: &re.CacheCapabilities{
 			DigestFunctions:               s.digestFunctions(),
-			ActionCacheUpdateCapabilities: &re.ActionCacheUpdateCapabilities{UpdateEnabled: true},
+			ActionCacheUpdateCapabilities: &re.ActionCacheUpdateCapabilities{UpdateEnabled: mayStoreResults(ctx)},
 			MaxBatchTotalSizeBytes:        maxBatchSize,
 			SymlinkAbsolutePathStrategy:   re.SymlinkAbsolutePathStrategy_ALLOWED,
 		},

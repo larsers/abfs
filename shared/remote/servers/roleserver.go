@@ -141,7 +141,7 @@ func (s *roleServer) requireBuildRequest(ctx context.Context, caller authz.Calle
 		return err
 	}
 	switch objType := headers[0].Type; objType {
-	case binding.ObjectTypeEvalRequest, binding.ObjectTypeBuildRequest:
+	case binding.ObjectTypeEvalRequest, binding.ObjectTypeBuildRequest, binding.ObjectTypeREAPILookupKey:
 		return nil
 	case "":
 		// Clients send the entry first, and the objects that are missing after this error. The server

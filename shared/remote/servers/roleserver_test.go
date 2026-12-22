@@ -41,6 +41,8 @@ var (
 	evalRequest  = objects.HashBlobBytes([]byte("eval request"))
 	buildRequest = objects.HashBlobBytes([]byte("build request"))
 	treeRequest  = objects.HashBlobBytes([]byte("deeptree request"))
+	lookupKey    = objects.HashBlobBytes([]byte("reapi lookup key"))
+	actionKey    = objects.HashBlobBytes([]byte("reapi action key"))
 	missing      = objects.HashBlobBytes([]byte("missing"))
 	someHash     = objects.HashBlobBytes([]byte("something"))
 )
@@ -59,6 +61,8 @@ func (s *recordingStore) Headers(_ context.Context, keys []remote.Hash) ([]entit
 		evalRequest:  binding.ObjectTypeEvalRequest,
 		buildRequest: binding.ObjectTypeBuildRequest,
 		treeRequest:  objects.ObjectTypeDeepTreeRequest,
+		lookupKey:    binding.ObjectTypeREAPILookupKey,
+		actionKey:    binding.ObjectTypeREAPIActionKey,
 	}
 	headers := make([]entities.ObjectHeader, len(keys))
 	for i, key := range keys {
@@ -225,6 +229,9 @@ func roleTestCases() []roleTestCase {
 		{"AddMapResult eval-request", "AddMapResult", results, false, addMapResult(evalRequest)},
 		{"AddMapResult build-request", "AddMapResult", results, false, addMapResult(buildRequest)},
 		{"AddMapResult deeptree-request", "AddMapResult", authz.Pusher, false, addMapResult(treeRequest)},
+		{"AddMapResult reapi-lookup-key", "AddMapResult", results, false, addMapResult(lookupKey)},
+		// Only the Remote Execution API service writes these for others, after its own checks.
+		{"AddMapResult reapi-action-key", "AddMapResult", authz.Pusher, false, addMapResult(actionKey)},
 		{"Mark", "Mark", 0, false, func(ctx context.Context, s server, _ string) error {
 			_, err := s.Mark(ctx, someHash, "k", "v")
 			return err

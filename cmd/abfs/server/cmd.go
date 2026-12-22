@@ -183,12 +183,17 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if !c.noLogging {
 		composedServer = servers.NewLoggingServer(composedServer, log.Default(), 3, c.logSampleRate)
 	}
+	var methodRoles map[string]authz.Roles
+	if c.reapiEnabled {
+		methodRoles = reapi.MethodRoles
+	}
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
 		AuthAudiences:            c.authAudiences,
 		AuthAgentTrustDomain:     c.agentTrustDomain,
 		AuthLoginServices:        c.loginServices,
 		Roles:                    c.roles,
+		MethodRoles:              methodRoles,
 		ProxyPrefixToConnManager: proxyMap,
 		MaxConnectionAge:         c.maxConnectionAge,
 		CertFile:                 c.tlsCertFile,
@@ -203,7 +208,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	}
 
 	if c.reapiEnabled {
-		// The composed server applies the same access checks and logging as for ABFS clients.
+		// The composed server applies the same ACLs and logging as for ABFS clients.
 		index, _ := abfsServer.(reapi.SHA256Index)
 		chunks, _ := abfsServer.(reapi.ChunkIndex)
 		reapi.New(composedServer, index, chunks).Register(s)
