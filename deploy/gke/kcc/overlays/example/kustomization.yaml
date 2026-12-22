@@ -23,6 +23,8 @@
 #     (docs/runbook.md, Garbage collection). Off by default.
 #   - links-content with the chart value server.linksContent.enabled: the
 #     server may sign Cloud Storage URLs as itself. Either backend mode.
+#   - google-login with the chart value googleLogin.enabled: the accounts that
+#     the clients log in with (docs/google-login.md). Either backend mode.
 #   - settings, always.
 # Render with `kubectl kustomize`, apply with `kubectl apply -k`.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -36,5 +38,6 @@ components:
   # - ../../components/network/proxy-subnet
   # - ../../components/gc
   # - ../../components/links-content
+  # - ../../components/google-login
   - ../../components/settings
 # The Bigtable bounds and the Spanner size are settings in settings.yaml.
