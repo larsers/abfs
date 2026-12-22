@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"strings"
@@ -75,7 +76,22 @@ func statFile(path string) fileVersion {
 	if err != nil {
 		return fileVersion{}
 	}
+	return versionOf(path, fi)
+}
+
+func versionOf(path string, fi fs.FileInfo) fileVersion {
 	return fileVersion{path: path, modTime: fi.ModTime().UnixNano(), size: fi.Size()}
+}
+
+// fetchedToken is the result of a fetch.
+type fetchedToken struct {
+	// token is nil if there is none that can be used now. With an error, it is an older one.
+	token     *oauth2.Token
+	refreshAt time.Time
+	// file is the credentials file that the fetch wrote, if it did. That is no new login for the cache.
+	file fileVersion
+	// pause is the wait after an error, if that is longer than retryPause.
+	pause time.Duration
 }
 
 // tokenCache keeps the last ID token of a login. It refreshes the token in the background from half of
@@ -83,7 +99,7 @@ func statFile(path string) fileVersion {
 // for the new token, because it can be for another user.
 type tokenCache struct {
 	// fetch gets a new ID token and limits its own time. Its errors are of type *tokenError.
-	fetch func(ctx context.Context) (string, error)
+	fetch func(ctx context.Context) (fetchedToken, error)
 	// file returns the path of the credentials file.
 	file func() string
 	now  func() time.Time
@@ -118,12 +134,30 @@ type refresh struct {
 }
 
 func newTokenCache(file func() string, fetch func(ctx context.Context) (string, error)) *tokenCache {
-	return &tokenCache{
-		fetch: fetch,
-		file:  file,
-		// Without the monotonic clock, which stands still while a laptop sleeps.
-		now: func() time.Time { return time.Now().Round(0) },
+	c := &tokenCache{file: file, now: wallClock}
+	c.fetch = func(ctx context.Context) (fetchedToken, error) {
+		idToken, err := fetch(ctx)
+		if err != nil {
+			return fetchedToken{}, err
+		}
+		now := c.now()
+		lifetime, subject, err := readIDToken(idToken, now)
+		if err != nil {
+			return fetchedToken{}, err
+		}
+		return fetchedToken{token: newToken(idToken, subject, now.Add(lifetime)), refreshAt: now.Add(lifetime / 2)}, nil
 	}
+	return c
+}
+
+// wallClock has no monotonic clock, because that stands still while a laptop sleeps.
+func wallClock() time.Time {
+	return time.Now().Round(0)
+}
+
+func newToken(idToken, subject string, expiry time.Time) *oauth2.Token {
+	token := &oauth2.Token{AccessToken: idToken, TokenType: "Bearer", Expiry: expiry}
+	return token.WithExtra(map[string]any{subjectClaim: subject})
 }
 
 // Token implements TokenSource.
@@ -173,11 +207,11 @@ func (c *tokenCache) Token(ctx context.Context) (*oauth2.Token, error) {
 func (r *refresh) result(old *oauth2.Token) (*oauth2.Token, error) {
 	select {
 	case <-r.done:
-		if r.err != nil && (old == nil || IsFinal(r.err)) {
-			return nil, r.err
-		}
-		if r.err == nil {
+		if r.token != nil {
 			return r.token, nil
+		}
+		if old == nil || IsFinal(r.err) {
+			return nil, r.err
 		}
 	default:
 	}
@@ -226,7 +260,7 @@ func (c *tokenCache) start(file fileVersion) {
 
 func (c *tokenCache) refresh(r *refresh) {
 	defer r.cancel()
-	idToken, err := c.fetch(context.Background())
+	got, err := c.fetch(context.Background())
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -235,25 +269,25 @@ func (c *tokenCache) refresh(r *refresh) {
 	now := c.now()
 	c.checkClock(now)
 	c.refreshed = now
-	var lifetime time.Duration
-	var subject string
-	if err == nil {
-		lifetime, subject, err = readIDToken(idToken, now)
+	file := r.file
+	if got.file != (fileVersion{}) {
+		file = got.file
+		c.fetched = file
+	}
+	if got.token != nil {
+		c.token = got.token
+		c.tokenFile = file
+		c.refreshAt = got.refreshAt
+		r.token = got.token
 	}
 	c.err = err
 	if err != nil {
-		c.retryAt = now.Add(retryPause)
+		c.retryAt = now.Add(max(retryPause, got.pause))
 		r.err = err
 		if IsFinal(err) {
-			c.loginEnded(r.file, now)
+			c.loginEnded(file, now)
 		}
-		return
 	}
-	token := &oauth2.Token{AccessToken: idToken, TokenType: "Bearer", Expiry: now.Add(lifetime)}
-	c.token = token.WithExtra(map[string]any{subjectClaim: subject})
-	c.tokenFile = r.file
-	c.refreshAt = now.Add(lifetime / 2)
-	r.token = c.token
 }
 
 // loginEnded is called once for each login that has ended, because only a new file starts another refresh.
@@ -275,24 +309,34 @@ func Subject(token *oauth2.Token) string {
 	return subject
 }
 
-// readIDToken returns for how long a new ID token can be used, and its subject. The access token that can
-// come with it has a lifetime of its own.
-func readIDToken(idToken string, now time.Time) (lifetime time.Duration, subject string, err error) {
-	var claims struct {
-		Subject  string  `json:"sub"`
-		IssuedAt float64 `json:"iat"`
-		Expiry   float64 `json:"exp"`
-	}
+type idTokenClaims struct {
+	Subject  string  `json:"sub"`
+	IssuedAt float64 `json:"iat"`
+	Expiry   float64 `json:"exp"`
+}
+
+func parseIDToken(idToken string) (idTokenClaims, error) {
+	var claims idTokenClaims
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 {
-		return 0, "", &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
+		return claims, &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err == nil {
 		err = json.Unmarshal(payload, &claims)
 	}
 	if err != nil || claims.Expiry == 0 {
-		return 0, "", &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
+		return claims, &tokenError{code: codes.Unauthenticated, msg: "the login gave no valid ID token"}
+	}
+	return claims, nil
+}
+
+// readIDToken returns for how long a new ID token can be used, and its subject. The access token that can
+// come with it has a lifetime of its own.
+func readIDToken(idToken string, now time.Time) (lifetime time.Duration, subject string, err error) {
+	claims, err := parseIDToken(idToken)
+	if err != nil {
+		return 0, "", err
 	}
 	// If the local clock is slow, the token would seem to live longer than it does.
 	start := time.Unix(int64(claims.IssuedAt), 0)

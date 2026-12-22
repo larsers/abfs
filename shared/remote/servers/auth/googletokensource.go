@@ -70,6 +70,11 @@ func GenerateTokenSource(authInfo instance.AuthInfo) (TokenSource, error) {
 		}
 		f := &serviceAccountFetcher{audience: authInfo.Audience, onGoogleCloud: onGoogleCloud, timeout: refreshTimeout}
 		return newTokenCache(credentialsPath, f.fetch), nil
+	case instance.AuthTypeOIDC:
+		if err := authInfo.Validate(); err != nil {
+			return nil, err
+		}
+		return newLoginCache(authInfo), nil
 	default:
 		return nil, fmt.Errorf("invalid auth type: %v", authInfo.Type)
 	}
