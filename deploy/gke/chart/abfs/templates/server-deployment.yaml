@@ -71,6 +71,10 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+        {{- if $s.reapi.enabled }}
+        # Makes the upload disk writable for the server.
+        fsGroup: 65532
+        {{- end }}
       containers:
         - name: abfs-server
           image: {{ include "abfs.image" (dict "root" . "image" "server") }}
@@ -102,6 +106,9 @@ spec:
             - --links-content
             - --links-content-threshold={{ int64 $s.linksContent.thresholdBytes }}
             {{- end }}
+            {{- if $s.reapi.enabled }}
+            - --reapi-enabled
+            {{- end }}
             {{- if .Values.googleLogin.required }}
             - --auth-enabled
             - --auth-audience={{ include "abfs.login.audience" . }}{{ with .Values.googleLogin.gcloudClientId }},{{ . }}{{ end }}
@@ -119,6 +126,10 @@ spec:
             # abfs needs a user name; the image has no passwd entry for 65532.
             - name: USER
               value: abfs-server
+            {{- if $s.reapi.enabled }}
+            - name: TMPDIR
+              value: /uploads
+            {{- end }}
             {{- include "abfs.otelEnv" (dict "root" . "queue" 32768 "traces" true) | trim | nindent 12 }}
           ports:
             - name: grpc
@@ -149,6 +160,10 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $s.reapi.enabled }}
+            - name: uploads
+              mountPath: /uploads
+            {{- end }}
             {{- if .Values.googleLogin.required }}
             # The directory, because a subPath mount never gets a change.
             - name: roles
@@ -158,6 +173,17 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $s.reapi.enabled }}
+        - name: uploads
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                storageClassName: {{ $s.reapi.uploadDisk.storageClass | default .Values.pusher.dataDisk.storageClass }}
+                resources:
+                  requests:
+                    storage: {{ $s.reapi.uploadDisk.size }}
+        {{- end }}
         {{- if .Values.googleLogin.required }}
         - name: roles
           configMap:

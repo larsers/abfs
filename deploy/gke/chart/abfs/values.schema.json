@@ -115,6 +115,21 @@
             "thresholdBytes": {"type": "integer"}
           }
         },
+        "reapi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "uploadDisk": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "size": {"$ref": "#/definitions/quantity"},
+                "storageClass": {"type": "string"}
+              }
+            }
+          }
+        },
         "extraArgs": {"type": "array", "items": {"type": "string"}},
         "preStopSleepSeconds": {"type": "integer", "minimum": 0},
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
@@ -129,7 +144,7 @@
         "mode": {"enum": ["dry-run", "condemn", "delete"]},
         "schedule": {"type": "string", "minLength": 1},
         "suspend": {"type": "boolean"},
-        "deleteTypes": {"type": "array", "items": {"enum": ["blob", "build-info", "build-request", "build-result", "build-start", "commit", "deeptree", "deeptree-request", "digestmap", "digestmap-request", "env-vars", "eval-request", "eval-response", "index-snap-object", "lfs-request", "lfs-result", "mount-details", "pack-files", "patch", "project-status", "symref", "tag", "tree", "unmount-details", "ws-snapshot"]}},
+        "deleteTypes": {"type": "array", "items": {"enum": ["blob", "build-info", "build-request", "build-result", "build-start", "commit", "deeptree", "deeptree-request", "digestmap", "digestmap-request", "env-vars", "eval-request", "eval-response", "index-snap-object", "lfs-request", "lfs-result", "mount-details", "pack-files", "patch", "project-status", "reapi-action-key", "reapi-action-result", "reapi-lookup-key", "reapi-lookup-result", "symref", "tag", "tree", "unmount-details", "ws-snapshot"]}},
         "memoryLimit": {"$ref": "#/definitions/quantity"},
         "cpuRequest": {"type": ["integer", "string"]},
         "deadlineSeconds": {"type": "integer", "minimum": 3600},

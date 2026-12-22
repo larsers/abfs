@@ -82,8 +82,8 @@ server:
     scaleDownStabilizationSeconds: 1800
     scaleDownPeriodSeconds: 300
   # Entry counts, not bytes: headers about 180 B each, contents up to about 49 KB each.
-  # The render fails when both bounds plus 6 GiB (7 GiB with gc.enabled) exceed
-  # memoryLimit.
+  # The render fails when both bounds plus 6 GiB (1 GiB more with gc.enabled, 4 GiB more
+  # with reapi.enabled) exceed memoryLimit.
   caches:
     headers: 100000000
     contents: 400000
@@ -117,6 +117,19 @@ server:
   linksContent:
     enabled: false
     thresholdBytes: 1048576
+  # --reapi-enabled: the server is also a remote cache for clients of the Remote Execution
+  # API (doc/sysadmin/REAPI.md), on the same port. Without googleLogin.required everyone who
+  # reaches the Gateway can store results that other builds use. Adds up to 4 GiB of memory,
+  # which the memory check counts.
+  reapi:
+    enabled: false
+    # Disk of each replica for uploads above 1 MiB until they are complete, up to 128 at
+    # once. It is a volume of its own that comes and goes with the pod: when it is full, only
+    # uploads fail, while a full node disk would evict the server.
+    uploadDisk:
+      size: 100Gi
+      # Empty uses pusher.dataDisk.storageClass.
+      storageClass: ""
   extraArgs: []
   preStopSleepSeconds: 120
   # preStop, then the server's longest stop after SIGTERM, then a margin: 120 s +
@@ -228,7 +241,9 @@ pusher:
   dataDisk:
     size: 1Ti
     storageClass: abfs-hyperdisk-balanced
-    # Create the StorageClass above (Hyperdisk Balanced, WaitForFirstConsumer).
+    # Create the StorageClass above (Hyperdisk Balanced, WaitForFirstConsumer). The upload
+    # disks of server.reapi use it too, so with server and pushers in two releases set it to
+    # false in one of them.
     createStorageClass: true
   # seed: class abfs-pusher-seed with seedResources. steady: class abfs-pusher-steady with
   # steadyResources and the memory VPA. Switch back to seed for a re-shard, a lost PVC or a

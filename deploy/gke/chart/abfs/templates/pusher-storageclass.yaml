@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if and .Values.pusher.enabled .Values.pusher.dataDisk.createStorageClass }}
-# Hyperdisk Balanced for the pusher PVCs; it attaches to all four families. The disk is
-# created in the zone of the pod's first node.
+{{- $uploads := and .Values.server.enabled .Values.server.reapi.enabled (not .Values.server.reapi.uploadDisk.storageClass) }}
+{{- if and .Values.pusher.dataDisk.createStorageClass (or .Values.pusher.enabled $uploads) }}
+# Hyperdisk Balanced for the pusher PVCs and the upload disks of the servers; it attaches to
+# all four families. A disk is created in the zone of the pod's first node.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:

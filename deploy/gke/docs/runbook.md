@@ -18,7 +18,7 @@ The release namespace must be `abfs`: the KCC base binds Workload Identity to `a
 
 The overlay lists one of:
 
-- `backend-new`: Config Connector creates the Spanner instance and database with the schema, the Bigtable instance with one cluster, the tables `objects`, `maps` and `chunks` with their Bigtable garbage collection policies, the bucket, and the server's roles. Use it only for resources that do not exist yet. It creates no resource of the ABFS garbage collector ([Garbage collection](#garbage-collection)).
+- `backend-new`: Config Connector creates the Spanner instance and database with the schema, the Bigtable instance with one cluster, the tables `objects`, `maps`, `chunks`, `sha256` and `chunkmappings` with their Bigtable garbage collection policies, the bucket, and the server's roles. Use it only for resources that do not exist yet. It creates no resource of the ABFS garbage collector ([Garbage collection](#garbage-collection)).
 - `backend-existing`: Config Connector creates no object for the backend and only grants the server's roles on the named resources. Never put an existing backend into `backend-new`: adopting a live Bigtable instance or table can delete clusters and column families.
 
 ### What an existing backend must have
@@ -31,6 +31,7 @@ What `abfs server gcp init` creates:
 | Bigtable table `objects` | families `meta`, `data` |
 | Bigtable table `maps` | family `cf` |
 | Bigtable table `chunks` | family `data` |
+| Bigtable tables `sha256`, `chunkmappings` | families `blob`, `mapping`. Used only with `server.reapi.enabled` |
 | Bigtable instance | one cluster, or an app profile with single-cluster routing (`backend.bigtableAppProfile`) |
 | Cloud Storage bucket | in the region |
 
@@ -57,7 +58,7 @@ abfs_admin() {
 }
 GC=                 # GC=--gc when garbage collection is on
 gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P >ddl-before.sql
-for t in objects maps chunks ${GC:+abfsgc}; do
+for t in objects maps chunks sha256 chunkmappings ${GC:+abfsgc}; do
   gcloud bigtable instances tables describe $t --instance $BT --project $P \
     --format 'yaml(columnFamilies)'
 done >families-before.yaml
@@ -66,7 +67,7 @@ abfs_admin server gcp init $GC --project $P --instance $SPANNER --db $DB \
   --bt-instance $BT --bucket $BUCKET
 
 gcloud spanner databases ddl describe $DB --instance $SPANNER --project $P >ddl-after.sql
-for t in objects maps chunks ${GC:+abfsgc}; do
+for t in objects maps chunks sha256 chunkmappings ${GC:+abfsgc}; do
   gcloud bigtable instances tables describe $t --instance $BT --project $P \
     --format 'yaml(columnFamilies)'
 done >families-after.yaml
