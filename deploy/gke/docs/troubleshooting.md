@@ -202,7 +202,7 @@ gcloud compute backend-services get-health <backend service> --project example-p
 
 - No firewall rule for the health checks and proxies. In a plain VPC the Gateway controller creates `gkegw1-<id>-l7-<network>-<region>`; check it with the filter in the [prerequisites](prerequisites.md#firewall). In a Shared VPC the host-project owner must create it.
 - `networkPolicy.proxyOnlySubnetCidr` is not the range of the proxy-only subnet: `gcloud compute networks subnets list --filter purpose=REGIONAL_MANAGED_PROXY`.
-- Every server reports `NOT_SERVING`: Spanner, Bigtable or the bucket fails. The server log names it: a missing role, a `backend.*` name that differs from the KCC name, or a missing table or family.
+- Every server reports `NOT_SERVING`: Spanner, Bigtable or the bucket fails. The server log names it: a missing role, a `backend.*` name that differs from the real one, or a missing table or family.
 - Pods not Ready: `kubectl -n abfs describe pod <server pod>`.
 
 ## Proxy-only subnet fails with "conflicts with"
@@ -215,7 +215,7 @@ gcloud compute networks subnets list --project $NET_P --network $NET \
 gcloud network-connectivity internal-ranges list --project $NET_P
 ```
 
-Pick a free `/23` (`/22` for thousands of CI nodes) outside them and set it as `proxySubnetRange` in `settings.yaml`, then run `kubectl apply -k kcc/overlays/<name>` again. Set the same range as `networkPolicy.proxyOnlySubnetCidr` in step 13; if the chart is already installed, run `helm upgrade` with the files of step 14.
+Pick a free `/23` (`/22` for thousands of CI nodes) outside them and set it as `proxySubnetRange` in `settings.yaml`, then run `kubectl apply -k kcc/overlays/<name>` again. With Terraform, the apply shows the same message: set `proxy_only_range` in `platform.tfvars`, plan and apply, then `make tf-values`, which sets the chart value. Without Terraform, set the same range as `networkPolicy.proxyOnlySubnetCidr` in step 13; if the chart is already installed, run `helm upgrade` with the files of step 14.
 
 ## StatefulSet update forbidden on a volumeClaimTemplate change
 

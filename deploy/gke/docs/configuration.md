@@ -4,7 +4,9 @@ The chart's defaults are in `chart/abfs/values.yaml`; `values.schema.json` check
 
 ## KCC names and chart values
 
-Set each pair together; the chart cannot read the KCC objects.
+With Terraform, skip this table: `make tf-values` writes these values to `values-infra.yaml` ([Terraform](terraform.md)). The switches that belong to a chart value are `google_login` (`googleLogin.enabled`) and `links_content` (`server.linksContent.enabled`) in `platform.tfvars`.
+
+With Config Connector, set each pair together; the chart cannot read the KCC objects.
 
 | KCC setting or object | Example | Chart value |
 | --- | --- | --- |
@@ -84,7 +86,7 @@ The chart never creates the release namespace: the KCC base creates `abfs` (leve
 | `server.shutdownTimeout` | `25s` | `--shutdown-timeout` |
 | `server.logSampleRate` | `0.01` | `--log-sample-rate` |
 | `server.gc.enabled` | `false` | `--gc`; needs the garbage collector resources, which no backend mode creates by default. With `backend-new`: `components/gc`, then `init --gc`. Otherwise `init --gc` creates them, which the Job of `server.init.enabled` runs, except the collector's app profile ([runbook](runbook.md#garbage-collection)). Adds up to about 1 GiB of server memory, which the memory check counts. The collector is [`gcCollector`](#gccollector). Also sets the clients' `gc-keepalive`, `true` or `false`, in `config:clients/configs` and in the local config that cacheman writes on each CI node, which the mounts there read before cacheman has the remote config and which wins over it. cacheman updates `OnDelete`, so a change reaches a node with a new cacheman pod ([runbook](runbook.md#turn-it-on)). A release with `server.enabled: false` writes `gc-keepalive` nowhere: its CI nodes take it from the client config of the server release, which cacheman reads after it starts. A mount that starts on a new node before then runs without keep-alive until it ends, and delete cycles refuse while it counts as live (exit 4). Check a node with `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config \| grep '^gc-keepalive:'`, which prints `gc-keepalive: true` once cacheman has the client config. |
-| `server.linksContent.enabled` | `false` | `--links-content`: objects above the threshold go to the clients as signed Cloud Storage URLs, outside the Gateway. Needs the KCC component `links-content` ([sizing](sizing.md#gateway)). |
+| `server.linksContent.enabled` | `false` | `--links-content`: objects above the threshold go to the clients as signed Cloud Storage URLs, outside the Gateway. Needs `links_content` of Terraform or the KCC component `links-content` ([sizing](sizing.md#gateway)). |
 | `server.linksContent.thresholdBytes` | `1048576` | `--links-content-threshold`; the render fails below 1 with links on |
 | `server.extraArgs` | `[]` | More server flags. `--gc` fails the render; set `server.gc.enabled`, which also sets the clients' `gc-keepalive`. |
 | `server.init.enabled` | `false` | Run `abfs server gcp init` as the Job `abfs-init` before every install and upgrade ([The init Job](#the-init-job)). Leave it off while Config Connector manages the tables (`backend-new`); [Move the tables to init](runbook.md#move-the-tables-to-init) has the way out. |

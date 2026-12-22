@@ -4,6 +4,8 @@ Run all commands from `deploy/gke` (or the bundle root) on the admin workstation
 
 ## Install
 
+A new install uses [Terraform](terraform.md). The rest of this section is the install with Config Connector; `--wait`, the namespace and the bootstrap Job are the same in both.
+
 Every install command and check is in [install](install.md). Install Config Connector by hand, at a pinned version, before the KCC apply. Run no cluster operation while the KCC objects and the chart are installed ([Wait for cluster operations](prerequisites.md#wait-for-cluster-operations)). The order:
 
 1. Apply the KCC overlay.
@@ -16,7 +18,7 @@ The release namespace must be `abfs`: the KCC base binds Workload Identity to `a
 
 ## Backend modes
 
-A new overlay lists one of the first two. The third is for an install that has left `backend-new`:
+An install with Terraform has no overlay: Terraform owns the instances and the bucket, `init` the tables and the schema. A new overlay lists one of the first two. The third is for an install that has left `backend-new`:
 
 - `backend-new`: Config Connector creates the Spanner instance and database with the schema, the Bigtable instance with one cluster, the tables `objects`, `maps` and `chunks` with their Bigtable garbage collection policies, the bucket, and the server's roles. Use it only for resources that do not exist yet. It creates no resource of the ABFS garbage collector ([Garbage collection](#garbage-collection)).
 - `backend-existing`: Config Connector creates no object for the backend and only grants the server's roles on the named resources. Never put an existing backend into `backend-new`: adopting a live Bigtable instance or table can delete clusters and column families.
@@ -98,7 +100,7 @@ Off by default (`server.gc.enabled`, `gcCollector.enabled`). No backend mode cre
 | Resource | Created by |
 | --- | --- |
 | Bigtable table `abfsgc` (families `e`, `t`) and the family `abfsgc` of `objects` | `components/gc` with `backend-new`, otherwise `init --gc` |
-| Bigtable app profile `abfs-gc`: single-cluster routing, single-row transactions, priority low | `components/gc` with `backend-new`, `components/gc-app-profile` with `backend-instances`, `gcloud` with `backend-existing` (below) |
+| Bigtable app profile `abfs-gc`: single-cluster routing, single-row transactions, priority low | `components/gc` with `backend-new`, `components/gc-app-profile` with `backend-instances`, Terraform with a new backend, `gcloud` with `backend-existing` or an existing backend in Terraform (below) |
 | Spanner tables `AbfsGcState`, `AbfsGcLists`, `AbfsGcServers` | `init --gc`, in every mode |
 | objects under `abfsgc/` in the bucket | the collector |
 | `roles/storage.legacyBucketReader` of the server on the bucket | every backend component |
@@ -109,7 +111,7 @@ Never add these Spanner tables to the Config Connector `ddl` list.
 
 Steps of `doc/sysadmin/GCP_GC.md`, "Enable garbage collection":
 
-1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates. With `backend-instances`, list `components/gc-app-profile` instead and apply.
+1. With `backend-new`, list `components/gc` after `backend-new`, apply, and wait until every object is Ready before `init --gc`; otherwise Config Connector deletes the family `abfsgc` that `init` creates. With `backend-instances`, list `components/gc-app-profile` instead and apply. With Terraform there is nothing to do here for a new backend.
 2. Run `init --gc` as in [Conformance check](#conformance-check), with `GC=--gc`; the first run finds a difference (with `backend-existing` the first describe of `abfsgc` fails). Rerun it; it must print `conformant`. With `server.init.enabled`, skip this step: the upgrade of step 3 runs `init --gc` first.
 3. `helm upgrade` with `server.gc.enabled=true`. A server with `--gc` stops at startup and names a missing resource. The same upgrade turns keep-alive on for the clients (`GCP_GC.md` step 4): the chart writes `gc-keepalive: true` into the client config and into the local config of cacheman. Recycle each CI node's cacheman pod as in [Upgrades](#upgrades), since cacheman updates `OnDelete`. Check a node: `kubectl -n abfs-ci exec <cacheman pod> -- abfs -i ci config | grep '^gc-keepalive:'` prints `gc-keepalive: true`.
 4. `abfs_admin server gcp gc backfill` with the backend flags of `init` and `--bt-app-profile abfs-gc` (`GCP_GC.md` step 3).
@@ -118,7 +120,7 @@ Steps of `doc/sysadmin/GCP_GC.md`, "Enable garbage collection":
 7. Check the last condemn reports as `GCP_GC.md` step 8 lists.
 8. `gcCollector.mode=delete` with `gcCollector.deleteTypes`, widened from the top of the graph down after clean cycles of each step in the three stages that `GCP_GC.md` "Delete type stages" lists by type name: the commit, build and other metadata types, then add the tree, eval and patch types, then `blob`.
 
-With `backend-existing`, create the app profile once; `<cluster>` is the cluster in `backend.zone`:
+With `backend-existing`, or `create = false` in `backend.tfvars`, create the app profile once; `<cluster>` is the cluster in `backend.zone`:
 
 ```sh
 gcloud bigtable clusters list --instances <bt-instance> --project <project>
@@ -623,7 +625,18 @@ The pod runs as root (`privileged` level of `abfs-ci`). If the wait times out or
 
 ## Upgrades
 
-Apply the KCC overlay of the new release and wait until every object is Ready, so APIs and roles exist before new pods and nodes start. Then upgrade the chart, without `--wait`:
+With Terraform, copy `installs/<name>` into the directory of the new release. The plan must not delete or replace anything; read it before you apply:
+
+```sh
+make tf-plan INSTALL=<name>
+make tf-apply INSTALL=<name> && make tf-values INSTALL=<name>
+helm upgrade abfs chart/abfs -n abfs -f installs/<name>/values.yaml -f installs/<name>/values-infra.yaml \
+  -f installs/<name>/values-images.yaml --timeout 30m
+```
+
+Write `values-images.yaml` again first, from the images of the new release ([Terraform](terraform.md#5-cluster-access-images-and-the-namespace)).
+
+With Config Connector, apply the KCC overlay of the new release and wait until every object is Ready, so APIs and roles exist before new pods and nodes start. Then upgrade the chart, without `--wait`:
 
 ```sh
 kubectl apply -k kcc/overlays/<name>
@@ -706,6 +719,8 @@ A later `kubectl apply -k` keeps the patched value. Remove it with `-p '{"spec":
 Never delete the `ConfigConnectorContext` while KCC objects exist in the namespace. Delete the objects first, as in [Teardown](#teardown).
 
 ## Teardown
+
+With Terraform, do step 1, then follow [Remove a throwaway install](terraform.md#remove-a-throwaway-install); it also removes the data. The other steps here are for Config Connector.
 
 1. Uninstall the release, and wait until the ABFS nodes are gone (about 5 minutes):
 

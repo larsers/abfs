@@ -31,16 +31,16 @@ This folder deploys the open-source ABFS GCP server, the git-pushers and the CI 
 
 ## Prerequisites
 
-Details in [prerequisites.md](docs/prerequisites.md); the install order in [install.md](docs/install.md).
+Details in [prerequisites.md](docs/prerequisites.md); the install order in [terraform.md](docs/terraform.md) or [install.md](docs/install.md).
 
 - GKE Standard with a regional control plane. By default, Autopilot blocks the privileged CI pods; Google can let an eligible organization allowlist its own privileged workloads, which these guides do not cover.
 - GKE 1.37.3-gke.1303000 or later for a new cluster, with a COS image that ships casfs 0.1.24 or later ([prerequisites](docs/prerequisites.md#gke-version-for-the-ci-nodes)). `ci.casfs.provider: daemonset` instead runs Ubuntu CI nodes that build casfs on each node; it does not build on kernel series 6.14 and 6.19, and cannot run under `constraints/compute.requireShieldedVm` ([prerequisites](docs/prerequisites.md#secure-boot-on-the-ci-nodes)).
-- Config Connector installed by hand from its operator bundle, 1.130.1 or later, not the GKE add-on.
-- Private nodes only. A VPC with a proxy-only subnet, a Private Service Connect endpoint for Google APIs with its DNS zones, Private Google Access and Cloud NAT.
+- Terraform 1.9 or later for a new install. An install that uses Config Connector needs it installed by hand from its operator bundle, 1.130.1 or later, not the GKE add-on.
+- Private nodes only. Terraform creates the network, or uses an existing one; a Shared VPC works but is not needed. Without Terraform: a VPC with a proxy-only subnet, a Private Service Connect endpoint for Google APIs with its DNS zones, Private Google Access and Cloud NAT.
 - Control plane access through the DNS-based endpoint only.
 - Spanner, Bigtable and Cloud Storage, new or existing; an Artifact Registry repository for the four images.
 - Tools: `gcloud`, `kubectl` with kustomize, Helm 4, `skopeo`, `jq`, `make`; `docker` for the backend check and image builds.
-- Garbage collection is off by default ([runbook](docs/runbook.md#garbage-collection)). Terraform for Compute Engine VMs, Cloud Workstations and local SSD caches are not part of this folder.
+- Garbage collection is off by default ([runbook](docs/runbook.md#garbage-collection)). ABFS on Compute Engine VMs and on Cloud Workstations is not part of this folder.
 
 ## Checks
 

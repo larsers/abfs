@@ -38,7 +38,7 @@ Check: `ACTIVE`, after minutes, sometimes hours. Google does not retry after `FA
 
 **2. DNS for people.** Create an A record for `$H` with the address in `gateway.vip`. Pods don't need it. Check on a laptop: `getent hosts abfs.example.com` prints it.
 
-**3. Google accounts of the pods.** List `components/google-login` in your overlay. Then:
+**3. Google accounts of the pods.** With Terraform, set `google_login = true` in `platform.tfvars`, then `make tf-plan` and `make tf-apply` ([Later changes](terraform.md#later-changes)). With Config Connector, list `components/google-login` in your overlay. Then:
 
 ```sh
 kubectl apply -k kcc/overlays/<name> && kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
