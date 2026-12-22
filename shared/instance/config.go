@@ -367,6 +367,8 @@ func (c *ConfigOptional) Checksum() string {
 func (c *Config) Clone() *Config {
 	c2 := new(Config)
 	c2.Update(c)
+	// It is not in the JSON.
+	c2.LoginFile = c.LoginFile
 	return c2
 }
 

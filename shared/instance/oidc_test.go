@@ -16,6 +16,7 @@ package instance
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -87,4 +88,14 @@ func TestCentralConfigCannotSetLoginService(t *testing.T) {
 	i.LocalConfig = &ConfigOptional{OIDCIssuer: &issuer}
 	i.setConfig()
 	require.Equal(issuer, i.Config.OIDCIssuer)
+}
+
+func TestLoginFileStaysLocal(t *testing.T) {
+	require := require.New(t)
+	dir := t.TempDir()
+	c := DefaultConfig(dir)
+	require.Equal(filepath.Join(dir, "login.json"), c.Clone().GetAuthInfo().LoginFile)
+	b, err := json.Marshal(c)
+	require.NoError(err)
+	require.NotContains(string(b), "login.json")
 }

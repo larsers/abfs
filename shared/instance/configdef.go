@@ -71,8 +71,9 @@ type Config struct {
 
 	GCKeepAlive              bool          `yaml:"gc-keepalive,omitempty" json:",omitempty" desc:"Keep live mounts and workspace snapshots visible to the server GC: refresh the mount ref, touch the mount's objects, give each ws snapshot a ref, and keep local writes in the cache until the server confirms them"`
 	GCKeepAliveTouchInterval time.Duration `yaml:"gc-keepalive-touch-interval,omitempty" json:",omitempty" desc:"With gc-keepalive, interval between Headers touches of a live mount's objects for the server GC; zero disables"`
-	// LoginFile is where "abfs login" keeps the login of this instance. It cannot be configured.
-	LoginFile string `yaml:"-" json:",omitempty"`
+	// LoginFile is where "abfs login" keeps the login of this instance. It cannot be configured, and it is
+	// not in the JSON because the mount details with the config go to the server.
+	LoginFile string `yaml:"-" json:"-"`
 	// GCKeepAliveRefInterval is always GCKeepAliveRefInterval and cannot be
 	// configured; the mount details record it for the server GC.
 	GCKeepAliveRefInterval time.Duration `yaml:"-" json:",omitempty"`
