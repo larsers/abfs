@@ -373,7 +373,7 @@ If it fails: [Pods Pending with Cluster is running incompatible operation](troub
 
 **Creates:** the Config Connector operator, the service account `kcc-abfs` with eight project roles, and a Workload Identity binding. In a Shared VPC also a binding on `$SUBNET` in the host project, and with `network/proxy-subnet` one on the host project.
 
-Install from the release bundle, 1.130.1 or later (checked against 1.160.0), in namespaced mode, not the GKE add-on ([Config Connector](prerequisites.md#config-connector)). Keep the bundle; the uninstall needs it.
+Install from the release bundle, 1.130.1 or later (for example 1.160.0), in namespaced mode, not the GKE add-on ([Config Connector](prerequisites.md#config-connector)). Keep the bundle; the uninstall needs it.
 
 ```sh
 V=1.160.0
@@ -843,7 +843,7 @@ Optional, level 3 of the [tests](#15-tests). It seeds an AAOS release, builds a 
 | --- | --- |
 | Time | seed about 2 hours (3 pushers); cold build 80 to 90 minutes on 64 vCPU, longer on 32; warm rebuild minutes |
 | Hourly | one seed node per pusher (`abfs-pusher-seed`, 32 vCPU and 240 GB or more; `pusher.seedResources` 200Gi), the build node, Bigtable nodes up to the cap, Cloud NAT per GiB (about 400 GB of clones) |
-| Store growth | up to about 1 TiB that stays (about 521 GiB Bigtable, 525 GiB Cloud Storage); garbage collection is off |
+| Store growth | up to about 1 TiB that stays (about half in Bigtable and half in Cloud Storage); garbage collection is off |
 | Monthly cost of the store | about USD 105 at the lowest list prices on 2026-11-16; check [Bigtable pricing](https://cloud.google.com/bigtable/pricing) and [Cloud Storage pricing](https://cloud.google.com/storage/pricing) for your region |
 
 Get the human's approval of the time, store growth and monthly cost, with a cost cap and a stop time, before you start; report the spend at each sub-step.
