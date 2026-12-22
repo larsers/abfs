@@ -141,6 +141,8 @@ A server without `--auth-enabled` ignores tokens, so set up the clients and git-
 
    If `abfs cacheman wait` times out, nothing has changed yet. Run the commands again.
 
+   For the login service of your company, use the commands in [Accept a company login service](README.md#accept-a-company-login-service) instead.
+
    Git-pushers have no cacheman. Restart them with the same settings.
 3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server refuses its uploads, so `abfs cacheman wait` fails too. To keep these uploads, start the servers without `--auth-enabled` until you have done step 2 on the client. Otherwise do step 2 without `abfs cacheman wait`. The server then never gets the cache entries and records that the client queued since step 3. The files stay in the local cache.
 4. Run `abfs test-client who-am-i` on a few clients. It prints the user that the server sees, and the issuer of the token.

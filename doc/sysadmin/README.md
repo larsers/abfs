@@ -173,14 +173,44 @@ The server can accept people who have no Google account, if they log in at an Op
 
 You can repeat the flag, for example while you move from one service to another. The same email address is the same user in all of them and in Google.
 
-The client of this version can't log in at such a service yet.
-
 At the login service, register an application for ABFS:
 
 * Use a registration of its own, for a public client (a native or desktop application without a secret). Give it no permission for other services.
+* Register the redirect address `http://localhost:8917/`, with the slash at the end. `abfs login` receives the login there. If users need another port, register that address too, and they run `abfs login --port <port>`.
+* Allow the authorization code flow, the scopes `openid`, `email` and `offline_access`, and refresh tokens. Without a refresh token, users have to log in again when their ID token expires.
 * The ID token must have the `email` claim. The server refuses a token whose `email_verified` claim is false.
 * The ID token must be signed with a key pair, for example with RS256. The server doesn't accept a shared secret (HS256).
 * Someone who leaves the company keeps access until their token expires, so let ID tokens expire after about an hour.
+
+| | Entra ID | Okta | Keycloak |
+| --- | --- | --- | --- |
+| Application | Single tenant, platform "Mobile and desktop applications" | OIDC, "Native Application" | OpenID Connect, "Client authentication" off, "Standard flow" on |
+| Redirect address | Entra ignores the port | Must match exactly | Must match |
+| Refresh token | Nothing to set | Turn on the grant type "Refresh Token" | Users need the realm role `offline_access`, which they have by default |
+| Login ends without use | After about 90 days | After 7 days by default | After 30 days by default |
+| Email | An account without an email address can't log in | | "Email verified" must be on for the user |
+| `issuer` | `https://login.microsoftonline.com/<tenant ID>/v2.0` | `https://<Okta domain>`, or `https://<Okta domain>/oauth2/<server ID>` | `https://<host>/realms/<realm>` |
+
+To move clients to the login service:
+
+1. Register ABFS at the service.
+2. If the servers already run with `--auth-enabled`, add `--auth-oidc` to all of them. Google logins keep working.
+3. Upgrade the clients first, because an older version can't read the new settings and then runs with defaults. Then run on each client:
+
+   ```sh
+   ISSUER=     # for example https://login.example.com
+   CLIENT_ID=
+   abfs cacheman wait -t 600 &&
+     abfs --auth-type oidc --oidc-issuer $ISSUER --oidc-client-id $CLIENT_ID config -w &&
+     abfs login &&
+     abfs cacheman restart &&
+     abfs cacheman remote-ok
+   ```
+
+   A user whose email address changes with this must unmount their workspaces first, because the names of workspaces on the server can follow the email address.
+4. If the servers run without `--auth-enabled`, turn it on now, together with `--auth-oidc`. Until then, `abfs login` says that the server doesn't ask for a login.
+
+Git-pushers and other machines can't use `auth-type: oidc`. They stay with `gcpsa`.
 
 Whoever can change email addresses in the login service can act as any user with an email in the listed domains, including an ABFS admin.
 
@@ -188,14 +218,15 @@ Google accounts keep working. For an email in one of the listed domains, the ser
 
 The server needs outbound HTTPS access to the issuer and to the host in `jwks_uri` of its configuration. On machines without a public address, use Cloud NAT, or set `HTTPS_PROXY` in the environment of the server. The server starts without the service and asks it when the first token comes. While the service is away, only its users are affected. If the settings are wrong, the server refuses the logins and logs the reason.
 
-Clients read the login from the application default credentials:
+Where clients get their login from:
 
+* **oidc**: each user runs `abfs login`, see [Accept a company login service](#accept-a-company-login-service). The login is in `login.json` next to the client config of the instance. Everyone who can read the files of the user can use it.
 * **gcpuser**: each user runs `gcloud auth application-default login`. Signing in to Cloud Workstations in the browser is not enough, because it gives no ID token.
 * **gcpsa on a VM**: the service account of the VM.
 * **gcpsa on GKE**: link the Kubernetes service account of the pod to a Google service account with the annotation `iam.gke.io/gcp-service-account`. Without the link there is no ID token.
 * **gcpsa outside Google Cloud**: a service account key, or a Workload Identity Federation file that was made with `--service-account`. Save it as `~/.config/gcloud/application_default_credentials.json` of the user who runs cacheman.
 
-cacheman and the git-pusher read a changed credentials file by themselves and need no restart. When a login has ended, `abfs cacheman remote-ok`, `abfs doctor` and `abfs mount` say which command to run.
+The other types read the application default credentials. cacheman and the git-pusher read a changed login by themselves and need no restart. When a login has ended, `abfs cacheman remote-ok`, `abfs doctor` and `abfs mount` say which command to run.
 
 #### Give roles to users
 
@@ -452,7 +483,7 @@ This is run on the client you set up above.
 
 Every client running abfs has their own configuration file. This is written by their initial `abfs init` and can be viewed and edited with `abfs config` flags and subcommands. However, most clients connected to your CAS server should be using the same configuration, so we have this feature to manage most of the configuration centrally.
 
-Don't put `disable-tls`, `root-ca-file`, `tls-server-name`, `auth-type` or `auth-audience` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config.
+Don't put `disable-tls`, `root-ca-file`, `tls-server-name`, `auth-type`, `auth-audience`, `oidc-issuer` or `oidc-client-id` into this central configuration. Clients must already set these flags with correct values locally to be able to connect to the server and download this config. Clients ignore `oidc-issuer` and `oidc-client-id` from it, so that nobody can send users to a false login page.
 
 Replace the `manifest-server:` and any other needed values below for your setup. On your client machine, run the following:
 
