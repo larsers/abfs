@@ -166,6 +166,8 @@ TC=(kubectl -n abfs-ci exec -i <cacheman pod> -- abfs -i ci test-client)
 echo "<hash> refs/abfs/unmount/<name>" | "${TC[@]}" put-ref -p abfs-meta
 ```
 
+With the [Google login](google-login.md), this works for a `<name>` such as `ci/<job>/...`. For one that starts with `user/`, someone with the role `admin` runs it on their own client, without `-i ci`.
+
 For `gc undo` and `gc backfill`, `helm upgrade` with `gcCollector.suspend=true`, then wait for or delete the active Job. Undo reads the delete records (7 days), not backups. Run `gc undo` as the collector, under the server's service account: it writes Bigtable rows and the metadata of bucket objects, which the admin credentials of the [conformance check](#conformance-check) cannot. `<n>` and `<m>` are the first and last cycle to undo (`GCP_GC.md`, "Undo"):
 
 ```sh
@@ -324,6 +326,8 @@ kubectl -n abfs wait --for=condition=Ready --all gcp --timeout=30m
 helm upgrade abfs chart/abfs -n abfs -f <values.yaml> --timeout 30m
 ```
 
+Pass your complete values file every time. `--reuse-values` fails when a release adds values, as `googleLogin` did; use `--reset-then-reuse-values` if you must.
+
 The bootstrap Job rewrites the two configs when they changed. `helm rollback abfs <revision> -n abfs --timeout 30m`, without `--wait`, runs it too and writes the configs of that revision again.
 
 - Server: a rolling update with one extra replica. Each pod drains for 120 s before SIGTERM (`server.preStopSleepSeconds`) and gets 240 s in all (`server.terminationGracePeriodSeconds`), which includes up to 105 s for the server's stop with `server.gc.enabled`.
@@ -408,7 +412,7 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
 
    The namespace `abfs` then stays `Terminating` for about a minute.
 
-   Every data resource and the Gateway address carry `cnrm.cloud.google.com/deletion-policy: abandon`: the Spanner instance and database, the Bigtable instance, tables, policies and the collector's app profile, the bucket, the proxy-only subnet, the Gateway address and the enabled APIs stay, with their data. [Remove the rest of the install](#remove-the-rest-of-the-install) removes the proxy-only subnet. The namespace delete also deletes the pusher PVCs and their disks. The two IAM service accounts and every IAM grant are deleted; workloads that still run with them lose their roles at once.
+   Every data resource and the Gateway address carry `cnrm.cloud.google.com/deletion-policy: abandon`: the Spanner instance and database, the Bigtable instance, tables, policies and the collector's app profile, the bucket, the proxy-only subnet, the Gateway address and the enabled APIs stay, with their data. [Remove the rest of the install](#remove-the-rest-of-the-install) removes the proxy-only subnet. The namespace delete also deletes the pusher PVCs and their disks. The two IAM service accounts (six with `google-login`) and every IAM grant are deleted; workloads that still run with them lose their roles at once.
 
 3. Delete the CI namespace:
 
@@ -425,6 +429,13 @@ Never delete the `ConfigConnectorContext` while KCC objects exist in the namespa
    gcloud bigtable instances delete abfs-objects --project example-project --quiet
    gcloud storage rm --recursive gs://example-project-abfs-blobs
    gcloud compute addresses delete abfs-gateway --region europe-west4 --project example-project --quiet
+   ```
+
+5. With the [Google login](google-login.md), after step 1, delete the certificate and its DNS authorization, then their DNS records:
+
+   ```sh
+   gcloud certificate-manager certificates delete abfs --location europe-west4 --project example-project --quiet
+   gcloud certificate-manager dns-authorizations delete abfs --location europe-west4 --project example-project --quiet
    ```
 
 ### Remove the rest of the install
@@ -521,9 +532,9 @@ Check:
 gcloud container clusters list --project example-project
 gcloud artifacts repositories list --project example-project --location europe-west4
 gcloud iam service-accounts list --project example-project \
-  --filter 'email~^(abfs-server|abfs-nodes|abfs-system-nodes|kcc-abfs)@'
+  --filter 'email~^(abfs-server|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@'
 gcloud projects get-iam-policy example-project --flatten 'bindings[].members' \
-  --filter 'bindings.members~"(abfs-server|abfs-nodes|abfs-system-nodes|kcc-abfs)@"' \
+  --filter 'bindings.members~"(abfs-server|abfs-nodes|abfs-cacheman|abfs-build|abfs-pusher|abfs-bootstrap|abfs-system-nodes|kcc-abfs)@"' \
   --format 'value(bindings.role, bindings.members)'
 gcloud compute addresses list --project example-project --filter 'name=(abfs-gateway abfs-apis-psc)'
 gcloud compute networks subnets list --project example-project --filter 'name=abfs-proxy-only'
@@ -580,9 +591,10 @@ The OSS server has no authentication and no TLS by default: any host reaching th
 - The Gateway address is internal and regional, and `gateway.allowGlobalAccess` is false.
 - The NetworkPolicy lets only the proxy-only subnet, the health check range, the bootstrap Job and the Helm test pod reach the server pods. It needs Dataplane V2.
 - Keep the VPC's firewall rules and routes so only the CI nodes and admin hosts reach the address.
+- With a domain of your own, `googleLogin` adds TLS and a login with roles: [Google login](google-login.md).
 
 - Only the server's Google service account holds Google roles: `roles/spanner.databaseUser`, `roles/bigtable.user`, and `roles/storage.objectUser` and `roles/storage.legacyBucketReader` on the bucket. `init` runs with the admin's own credentials.
 - The Gerrit credentials live in one Secret, mounted only into the pushers.
 - In `abfs-ci`, the casfs loader (host root, and the host network with `ci.casfs.provider: daemonset` only) and the build pods run privileged; cacheman runs unprivileged, with a root init container for its directories. The server, the pushers and the bootstrap Job run without privileges in `abfs`; the pushers run as root, which the `baseline` level allows.
-- All builds on a CI node read the same cache, and the kernel trusts cached content by name. Give each tenant its own CI class and node pools.
+- All builds on a CI node read the same cache, and the kernel trusts cached content by name. The chart has one CI class, so builds that must not trust each other need a deployment of their own.
 - The server's HTTP debug port listens on 127.0.0.1 only, and the pushers' `/info` port is not behind the Gateway.

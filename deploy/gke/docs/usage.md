@@ -116,7 +116,7 @@ Upgrade from the store outward:
 3. **Pushers.** They roll in the same `helm upgrade`, one pod at a time. Pushers of one pool must run the same release, and they are not checked against each other. When the new release changes how pushers split the projects or read the pool config, stop the pool first (`pusher.enabled=false`, then the upgrade with `true`), so two releases never run in one pool.
 4. **CI nodes.** Each cacheman keeps its old release until its pod is deleted (`updateStrategy: OnDelete`), because a stopped cacheman stops every mount on its node. Recycle the nodes: cordon the old nodes and let them empty, or drain them one by one ([runbook](runbook.md#upgrades)). A new casfs version takes effect on new nodes only.
 
-Upgrade the server before the clients. A server refuses a client older than it supports, so a release that raises the protocol fails builds on nodes with the old cacheman. Recycle the CI nodes soon after a server upgrade. A build pod's tools come from its node, so old and new nodes can run builds side by side.
+Upgrade the server before the clients. Only turning on the [Google login](google-login.md) goes the other way. A server refuses a client older than it supports, so a release that raises the protocol fails builds on nodes with the old cacheman. Recycle the CI nodes soon after a server upgrade. A build pod's tools come from its node, so old and new nodes can run builds side by side.
 
 ### What a new release can change
 
@@ -148,7 +148,7 @@ Every workload sends OpenTelemetry metrics to `otel.endpoint`. Only the server a
 
 ## Not covered
 
-- **Developer workstations.** A workstation can use the same store through the Gateway address when the network lets it in, but its builds use another mount path and share no build cache entries with CI. This deployment does not set such clients up.
+- **Developer workstations.** A workstation can use the same store through the Gateway address when the network lets it in, but its builds use another mount path and share no build cache entries with CI. This deployment does not set such clients up; [Google login](google-login.md) has the commands for clients that log in.
 - **Builds of unmerged changes.** The pool pushes branch heads and tags (`pusher.pool.fetchRefSpec`). How a presubmit build brings in a change that is not merged is not covered here.
 - **Garbage collection.** It is off by default, so the store only grows.
-- **Authentication and TLS.** The network is the only boundary ([runbook](runbook.md#security)).
+- **Authentication and TLS by default.** The network is the only boundary ([runbook](runbook.md#security)), unless you turn on the [Google login](google-login.md).

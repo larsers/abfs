@@ -102,6 +102,11 @@ spec:
             - --links-content
             - --links-content-threshold={{ int64 $s.linksContent.thresholdBytes }}
             {{- end }}
+            {{- if .Values.googleLogin.required }}
+            - --auth-enabled
+            - --auth-audience={{ include "abfs.login.audience" . }}{{ with .Values.googleLogin.gcloudClientId }},{{ . }}{{ end }}
+            - --roles-file=/etc/abfs/roles.yaml
+            {{- end }}
             {{- range $s.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -144,7 +149,18 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.googleLogin.required }}
+            # The directory, because a subPath mount never gets a change.
+            - name: roles
+              mountPath: /etc/abfs
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.googleLogin.required }}
+        - name: roles
+          configMap:
+            name: abfs-roles
+        {{- end }}
 {{- end }}

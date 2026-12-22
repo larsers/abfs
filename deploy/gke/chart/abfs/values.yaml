@@ -192,6 +192,31 @@ gateway:
     sampleRate: 1000
   allowGlobalAccess: false
 
+# Optional: TLS with a certificate of Certificate Manager, and a login with Google accounts
+# (docs/google-login.md). Needs images of a release with the login, a domain, and the KCC
+# component google-login. The hostname, the roles and the rest have no effect without enabled.
+googleLogin:
+  # The Gateway also listens on 443 with TLS, and every client of the chart uses that and
+  # sends its login. The server still accepts everyone, also on 50051.
+  enabled: false
+  # The server refuses calls without a login or a role, and the Gateway closes 50051. On a
+  # running install set it only after every cacheman pod is new.
+  required: false
+  # DNS name in the certificate, such as abfs.example.com, without scheme and port.
+  hostname: ""
+  # Name of the certificate in Certificate Manager, in the project and region of the cluster.
+  certificate: abfs
+  # OAuth client ID of `gcloud auth application-default login`, the same for all its users.
+  gcloudClientId: 764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com
+  # With required: only log what the roles would refuse. Every Google account then has full
+  # access, so use it for a short trial.
+  audit: false
+  # People and agents by role: reader, writer, ci, pusher or admin, for example
+  #   writer: ["domain:example.com"]
+  #   admin: ["user:kim@example.com"]
+  # The chart adds its own accounts.
+  roles: {}
+
 pusher:
   enabled: true
   # Fixed after the seed. A change re-shards the pool (hours of re-clone). Never scale

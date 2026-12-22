@@ -41,10 +41,23 @@ spec:
         - -c
         - |
           set -e
-          for a in {{ $srv }} {{ $vip }}; do
+          for a in {{ $srv }}{{ if not .Values.googleLogin.required }} {{ .Values.gateway.vip }}:{{ include "abfs.server.port" . }}{{ end }}; do
             abfs --remote-servers "$a" --tunnel-ports 0 --disable-tls --auth-type none test-client health-check
             echo "OK: $a"
           done
+          {{- if .Values.googleLogin.enabled }}
+          # Without a login: this pod has no linked account, and health checks need none.
+          tls="--remote-servers {{ $vip }} --tunnel-ports 0 {{ include "abfs.login.tlsFlags" . }} --auth-type none"
+          abfs $tls test-client health-check
+          echo "OK: {{ $vip }} with a certificate for {{ .Values.googleLogin.hostname }}"
+          {{- end }}
+          {{- if .Values.googleLogin.required }}
+          out=$(abfs $tls test-client who-am-i 2>&1) || true
+          case "$out" in
+            *"missing authorization header"*) echo "OK: a call without a login is refused" ;;
+            *) echo "FAIL: a call without a login is not refused: $out" >&2; exit 1 ;;
+          esac
+          {{- end }}
       env:
         - name: HOME
           value: /tmp

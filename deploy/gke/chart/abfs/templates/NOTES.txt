@@ -16,7 +16,7 @@
 ABFS {{ .Chart.AppVersion }} ({{ include "abfs.chart" . }}) in namespace {{ .Release.Namespace }}.
 {{- if .Values.server.enabled }}
 
-Server:   {{ include "abfs.server.service" . }} (in-cluster), {{ .Values.gateway.vip }}:50051 (Gateway VIP)
+Server:   {{ include "abfs.server.service" . }} (in-cluster), {{ include "abfs.vip" . }} (Gateway VIP)
   kubectl -n {{ .Release.Namespace }} get deploy,hpa,pods -l app.kubernetes.io/component=server
   kubectl -n {{ .Release.Namespace }} get gateway abfs
 {{- $vpa := .Values.server.vpa }}
@@ -52,6 +52,22 @@ Build pods request ephemeral-storage {{ .Values.ci.buildDisk }} each (ci.buildDi
 Checks:
   helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 {{- end }}
+{{- with .Values.googleLogin }}
+{{- if .required }}
+
+Google login: every call needs a login and a role{{ if .audit }}, but googleLogin.audit is true, so any Google
+account has full access and the server log only names what the roles would refuse{{ end }}. Developers use {{ .hostname }}:443.
+  kubectl -n {{ $.Release.Namespace }} logs deploy/abfs-server | grep -i refuse
+{{- else if .enabled }}
+
+Google login: port 443 has TLS, but the server still accepts every call, also on port 50051.
+Before googleLogin.required=true, every cacheman pod must show the account abfs-cacheman
+(docs/google-login.md); the others stop working then, and builds on their nodes fail.
+  kubectl -n {{ $.Values.ci.namespace }} get pods -l app.kubernetes.io/component=cacheman \
+    -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName,ACCOUNT:.spec.serviceAccountName
+{{- else }}
 
 The server has no authentication or TLS: any host that reaches the VIP can read and write
 the store.
+{{- end }}
+{{- end }}

@@ -43,6 +43,9 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/bootstrap-configmap.yaml") . | sha256sum }}
     spec:
       restartPolicy: Never
+      {{- if .Values.googleLogin.enabled }}
+      serviceAccountName: abfs-bootstrap
+      {{- end }}
       automountServiceAccountToken: false
       {{- with include "abfs.placement" (dict "root" . "cfg" $b "what" "bootstrap") | trim }}
       {{- . | nindent 6 }}
@@ -67,7 +70,12 @@ spec:
                 fi
                 sleep 5
               done
+              {{- if .Values.googleLogin.enabled }}
+              # The one place that sends a token without TLS: the Service is inside the cluster.
+              "${A[@]}" --remote-servers {{ $srv }} --tunnel-ports 0 --disable-tls {{ include "abfs.login.authFlags" . }} config -w
+              {{- else }}
               "${A[@]}" {{ include "abfs.clientFlags" $srv }} config -w
+              {{- end }}
               "${A[@]}" init
               abfs --instance admin cacheman run &
               "${A[@]}" cacheman remote-ok -t 120s

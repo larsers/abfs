@@ -468,7 +468,7 @@ cp -r kcc/overlays/example kcc/overlays/<name>
 - `spannerInstance`, `spannerDatabase`, `bigtableInstance`, `bigtableCluster`, `bucket`: backend names (bucket names are global; with `backend-existing`, the existing names).
 - `bigtableMinNodes`, `bigtableMaxNodes`, `bigtableCpuTarget`, `spannerProcessingUnits`: the backend size, `backend-new` only (defaults 1, 3, 60, 100; [sizing](sizing.md#backend)).
 
-In `kustomization.yaml`, list exactly one of `backend-new` and `backend-existing` ([Backend modes](runbook.md#backend-modes)), `network/proxy-subnet` when 4.3 found none, and `settings`; `links-content` only with `server.linksContent.enabled`. Leave `gc` out ([Garbage collection](runbook.md#garbage-collection)).
+In `kustomization.yaml`, list exactly one of `backend-new` and `backend-existing` ([Backend modes](runbook.md#backend-modes)), `network/proxy-subnet` when 4.3 found none, and `settings`; `links-content` only with `server.linksContent.enabled`, `google-login` only with [`googleLogin`](google-login.md). Leave `gc` out ([Garbage collection](runbook.md#garbage-collection)).
 
 ```sh
 kubectl kustomize kcc/overlays/<name> | less     # review
@@ -581,6 +581,7 @@ Set in `values.yaml` ([configuration](configuration.md)):
 - `pusher.pool`: below.
 - `alerts.enabled: true` and `alerts.clusterName: <cluster name>` (optional).
 - `computeClasses.zones.fallback`: below.
+- `googleLogin`, only if you want TLS and a login: follow [Google login](google-login.md), which has the values and what must exist first.
 - For a large farm: `server.replicas.max`, `server.linksContent` and `ci.capacityBuffer` ([sizing](sizing.md)).
 
 **Fallback zones.** Without fallback zones, CI and server nodes start only in the primary zone (`backend.zone` unless `computeClasses.zones.primary` is set). A stockout there leaves build pods pending until the zone has capacity again. In a regional cluster, list the other zones of the region that are in the cluster's `locations` (step 6):
@@ -739,7 +740,7 @@ echo "<commit printed by repo-setup> refs/heads/stable-abfs" |
   abfs -i ci test-client put-ref -s gerrit.googlesource.com -p git-repo
 ```
 
-The Job never replaces an existing ref; update the tool later with the same commands.
+The Job never replaces an existing ref; update the tool later with the same commands. With `googleLogin.required`, a cacheman pod may not write these refs: someone with the role `admin` runs the three `abfs` commands on their own client, without `-i ci`.
 
 Level 1 is done when both checks pass. Tell the human the cost so far, and offer levels 2 and 3.
 

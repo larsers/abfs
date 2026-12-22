@@ -8,6 +8,7 @@ The values assume the chart defaults (`ci.uid` and `ci.gid` 1000, `ci.hostCacheD
 
 - [ ] **Namespace `abfs-ci`**, with Pod Security level `privileged`.
 - [ ] **`nodeSelector: cloud.google.com/compute-class: abfs-ci`.** GKE adds the class toleration. Do not select a node label of your own: the autoscaler cannot scale up from zero for it.
+- [ ] **`serviceAccountName: abfs-build`**, only with the [Google login](google-login.md): `abfs ready` asks the server itself, not through cacheman. A build pod that already has an account linked to a Google account keeps it; give that Google account the role `reader`. The build image then also needs CA certificates (`ca-certificates`).
 - [ ] **`securityContext.privileged: true`** on the build container.
 - [ ] **`runAsUser: 1000` and `runAsGroup: 1000`**, the same pair as cacheman. With another uid the mount preflight fails with "permission denied". Without `runAsGroup` the group comes from the image's passwd entry, or 0.
 - [ ] **`HOME` set**, to a directory the build user can write.

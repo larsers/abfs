@@ -50,12 +50,15 @@ app.kubernetes.io/component: {{ . }}
 {{ include "abfs.server.name" . }}.{{ .Release.Namespace }}.svc:{{ include "abfs.server.port" . }}
 {{- end -}}
 
-{{/* Gateway VIP address, used by pushers, cacheman and build pods. */}}
+{{/*
+Gateway VIP address, used by pushers, cacheman and build pods: the TLS port with
+googleLogin.enabled.
+*/}}
 {{- define "abfs.vip" -}}
 {{- if not .Values.gateway.vip -}}
 {{- fail "gateway.vip is required: the IP of the KCC ComputeAddress named by gateway.addressName" -}}
 {{- end -}}
-{{ .Values.gateway.vip }}:{{ include "abfs.server.port" . }}
+{{ .Values.gateway.vip }}:{{ if .Values.googleLogin.enabled }}443{{ else }}{{ include "abfs.server.port" . }}{{ end }}
 {{- end -}}
 
 {{/* Plaintext client flags for a server address. Arg: address. */}}
@@ -63,15 +66,43 @@ app.kubernetes.io/component: {{ . }}
 --remote-servers {{ . }} --tunnel-ports 0 --disable-tls --auth-type none
 {{- end -}}
 
+{{/* Audience of the ID tokens of the chart's own accounts. */}}
+{{- define "abfs.login.audience" -}}
+https://{{ .Values.googleLogin.hostname }}
+{{- end -}}
+
+{{/* Client flags for the login of a pod with its Google service account. */}}
+{{- define "abfs.login.authFlags" -}}
+--auth-type gcpsa --auth-audience {{ include "abfs.login.audience" . }}
+{{- end -}}
+
 {{/*
-Plaintext client flags for the Gateway VIP, listed gateway.connections times. The client
+TLS flags for the Gateway VIP. The pods connect to the IP, so the name to expect in the
+certificate is a flag of its own. --disable-tls=false is explicit: config -w keeps the keys
+of the file on a CI node, and one written without login has disable-tls: true.
+*/}}
+{{- define "abfs.login.tlsFlags" -}}
+--disable-tls=false --tls-server-name {{ .Values.googleLogin.hostname }}
+{{- end -}}
+
+{{/*
+Email of a Google service account of the KCC component google-login.
+Arg: dict "root" . "name" <name>.
+*/}}
+{{- define "abfs.login.account" -}}
+{{ .name }}@{{ .root.Values.backend.project }}.iam.gserviceaccount.com
+{{- end -}}
+
+{{/*
+Client flags for the Gateway VIP, listed gateway.connections times: plaintext without a
+login, or with googleLogin.enabled TLS and a login, never a token in plaintext. The client
 opens one connection per entry and spreads object keys over them; each connection lands on
 one Gateway proxy. One tunnel port per entry, 0 for none.
 */}}
 {{- define "abfs.gatewayClientFlags" -}}
 {{- $vip := include "abfs.vip" . -}}
 {{- $n := int .Values.gateway.connections -}}
---remote-servers {{ join "," (repeat $n (printf "%s " $vip) | trim | splitList " ") }} --tunnel-ports {{ join "," (repeat $n "0 " | trim | splitList " ") }} --disable-tls --auth-type none
+--remote-servers {{ join "," (repeat $n (printf "%s " $vip) | trim | splitList " ") }} --tunnel-ports {{ join "," (repeat $n "0 " | trim | splitList " ") }} {{ if .Values.googleLogin.enabled }}{{ include "abfs.login.tlsFlags" . }} {{ include "abfs.login.authFlags" . }}{{ else }}--disable-tls --auth-type none{{ end }}
 {{- end -}}
 
 {{/*
@@ -447,10 +478,70 @@ names need not say so. Arg: machine type.
 {{- end -}}
 
 {{/*
+Content of the roles file: the chart's own accounts, and googleLogin.roles on top. The
+accounts are always all listed, since the CI nodes or the pushers can be another release.
+*/}}
+{{- define "abfs.login.rolesFile" -}}
+{{- $l := .Values.googleLogin -}}
+{{- $own := dict "reader" "abfs-build" "ci" "abfs-cacheman" "pusher" "abfs-pusher" "admin" "abfs-bootstrap" -}}
+{{- $out := dict -}}
+{{- if $l.audit -}}
+{{- $_ := set $out "audit" true -}}
+{{- end -}}
+{{- range $role := list "reader" "writer" "ci" "pusher" "admin" -}}
+{{- $entries := list -}}
+{{- with get $own $role -}}
+{{- $entries = list (printf "user:%s" (include "abfs.login.account" (dict "root" $ "name" .))) -}}
+{{- end -}}
+{{- with concat $entries (get ($l.roles | default dict) $role | default list) -}}
+{{- $_ := set $out $role (uniq .) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{/*
+Checks of googleLogin. A mistake in a role would otherwise show only in the server log: a
+starting server refuses the file, and a running one keeps the previous roles.
+*/}}
+{{- define "abfs.login.validate" -}}
+{{- $l := .Values.googleLogin -}}
+{{- if and $l.required (not $l.enabled) -}}
+{{- fail "googleLogin.required needs googleLogin.enabled: the server would refuse every client of the chart (docs/google-login.md)" -}}
+{{- end -}}
+{{- if and $l.enabled (not $l.hostname) -}}
+{{- fail "googleLogin.enabled needs googleLogin.hostname: the DNS name in the certificate, such as abfs.example.com (docs/google-login.md)" -}}
+{{- end -}}
+{{- if and $l.enabled (not .Values.backend.project) -}}
+{{- fail "googleLogin.enabled needs backend.project, also without server.enabled: the Google service accounts of the pods are in that project" -}}
+{{- end -}}
+{{- if $l.enabled -}}
+{{- range $k := list "auth-type" "auth-audience" "tls-server-name" -}}
+{{- if hasKey ($.Values.bootstrap.clientConfig | default dict) $k -}}
+{{- fail (printf "bootstrap.clientConfig has %s, which a client needs before it can read that config; remove it (docs/google-login.md)" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $role, $entries := $l.roles -}}
+{{- if not (has $role (list "reader" "writer" "ci" "pusher" "admin")) -}}
+{{- fail (printf "googleLogin.roles has the unknown role %q; the roles are reader, writer, ci, pusher and admin" $role) -}}
+{{- end -}}
+{{- range $entries -}}
+{{- /* The patterns of the server, which refuses the whole file for one bad entry. */ -}}
+{{- $domain := "[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+" -}}
+{{- if not (regexMatch (printf "^(user:[!-?A-~]+@%s|domain:%s|agent:spiffe://[^/ ]+/[^ ]+)$" $domain $domain) (toString .)) -}}
+{{- fail (printf "googleLogin.roles.%s has the entry %q; write user:<email>, domain:<domain, such as example.com> or agent:<SPIFFE ID>" $role (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Checks that do not belong to one object: the backend names, the server memory bound and
 the CI node disk.
 */}}
 {{- define "abfs.validate" -}}
+{{- include "abfs.login.validate" . -}}
 {{- $b := .Values.backend -}}
 {{- if .Values.server.enabled -}}
 {{- range $k := list "project" "spannerInstance" "spannerDatabase" "bigtableInstance" "bucket" "zone" -}}
