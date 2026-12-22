@@ -25,7 +25,10 @@ server:
     enabled: true
 
 pusher:
-  # seed starts the full push of the tree on one large node per pusher (32 vCPU, 240 GB).
+  # The switch of the full seed. true pushes the whole tree below, for hours, on one large
+  # node per pusher (32 vCPU, 240 GB). Leave it false until the smoke test has passed; the
+  # smoke test turns the pushers on for its own two projects.
+  enabled: false
   # Change to steady when every project is pushed; the pushers then move to small nodes.
   phase: seed
   pool:

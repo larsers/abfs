@@ -65,7 +65,13 @@ gcloud storage buckets create gs://$STATE --project $P --location $REGION \
 gcloud storage buckets update gs://$STATE --versioning
 ```
 
-Then the [quota check](install.md#check-the-quota).
+Then the [quota check](install.md#check-the-quota), and see that the GKE version of the release is still offered; Rapid drops versions within weeks. If it is not listed, set `gke_version` in `platform.tfvars` as [install step 3](install.md#3-gke-version-for-the-ci-nodes) says:
+
+```sh
+gcloud container get-server-config --location $REGION --project $P --flatten channels \
+  --filter channels.channel=RAPID --format 'value(channels.validVersions)' | tr ';' '\n' |
+  grep -x "$(sed -n '/"gke_version"/,/default/s/.*default *= "\(.*\)"/\1/p' terraform/platform/variables.tf)"
+```
 
 ## 4. Plan and apply
 
@@ -73,7 +79,7 @@ Then the [quota check](install.md#check-the-quota).
 make tf-plan INSTALL=$NAME
 ```
 
-Read both plans: resources, roles, hourly cost. A new install only creates; stop at anything else. Then:
+Read both plans: resources and roles. They show no prices: estimate the cost per hour from the pricing pages. By default run 3 system nodes, one Bigtable node and 100 Spanner processing units after this step, and after the chart 3 servers on 16-vCPU nodes and the pushers. A new install only creates; stop at anything else. Then:
 
 ```sh
 make tf-apply INSTALL=$NAME      # applies exactly these plans
@@ -97,12 +103,12 @@ Check: `make tf-plan INSTALL=$NAME` again reports no changes for both roots.
 gcloud container clusters get-credentials $CLUSTER --project $P --region $REGION --dns-endpoint
 gcloud container clusters describe $CLUSTER --project $P --region $REGION --format 'value(locations)' | grep -w $ZONE
 gcloud auth configure-docker $REGION-docker.pkg.dev
-scripts/load-images.sh $REG >installs/$NAME/values-images.yaml
+scripts/load-images.sh $REG >installs/$NAME/values-images.yaml    # from a bundle
 kubectl apply -f manifests/namespace.yaml
 kubectl -n abfs create secret generic gerrit-credentials --from-file=.netrc=<path to netrc>
 ```
 
-The second command must print the cluster's zones. If it prints nothing, set `node_locations` in `platform.tfvars` with `$ZONE` in it, then plan and apply. For anonymous reads, create the Secret from an empty file.
+The second command must print the cluster's zones. If it prints nothing, set `node_locations` in `platform.tfvars` with `$ZONE` in it, then plan and apply. For anonymous reads, create the Secret from an empty file. A source tree has no images: build and push them ([Bundle and source tree](runbook.md#bundle-and-source-tree)) and write the digests to `values-images.yaml` by hand.
 
 For a farm of several hundred CI nodes, cap the kube-dns replicas now ([DNS at scale](prerequisites.md#dns-at-scale)).
 
@@ -114,7 +120,7 @@ Go on with [install step 14](install.md#14-install-the-chart), the tests and the
 VALUES="-f installs/$NAME/values.yaml -f installs/$NAME/values-infra.yaml -f installs/$NAME/values-images.yaml"
 ```
 
-In zsh write `${=VALUES}`. Keep `docs/examples/values-smoke.yaml` last until you [seed your manifest](install.md#seed-your-manifest); without it the full seed starts.
+In zsh write `${=VALUES}`. Keep `docs/examples/values-smoke.yaml` last until you [seed your manifest](install.md#seed-your-manifest). The full seed starts only with `pusher.enabled: true` in `values.yaml`.
 
 If the Job `abfs-init` fails, Helm stops before the servers start. Its log names the cause: `kubectl -n abfs logs job/abfs-init`.
 

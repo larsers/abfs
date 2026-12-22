@@ -47,7 +47,7 @@ Details in [prerequisites.md](docs/prerequisites.md); the install order in [terr
 The offline checks need `helm`, `kubectl` and `jq`; a schema source given as a commit also needs `git`:
 
 ```sh
-make check        # lint, template, upgrade, kustomize, examples, ddl-check against the hash in the ddl file
+make check        # lint, template, upgrade, kustomize, examples, agents, ddl-check against the hash in the ddl file
 make check DDL_REPO=<abfs repo> DDL_SOURCE=<commit>   # ddl-check also against the GCP server schema
 make ddl DDL_REPO=<abfs repo> DDL_SOURCE=<commit>     # regenerate the ddl list into out/ and compare it
 make terraform    # fmt, validate and tests of terraform/ with mocked providers; needs terraform, the first run downloads the providers

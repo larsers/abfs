@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Checks and builds of the GKE deployment. Run from deploy/gke or the root of the
-# release bundle. lint, template, upgrade, kustomize, examples and ddl-check need helm and
+# release bundle. lint, template, upgrade, kustomize, examples, agents and ddl-check need helm and
 # kubectl, upgrade also jq, and no network. ddl, and ddl-check with DDL_SOURCE, read the
 # GCP server schema from a source tree or a commit of DDL_REPO. terraform needs Terraform
 # and, for the providers, the network; the tf- targets also Google credentials. images and
@@ -51,12 +51,12 @@ COMMIT ?= HEAD
 CASFS ?=
 IMAGES_TXT ?= $(OUT)/images/images.txt
 
-.PHONY: all check lint template upgrade kustomize examples ddl ddl-check images bundle clean
+.PHONY: all check lint template upgrade kustomize examples agents ddl ddl-check images bundle clean
 .PHONY: terraform tf-plan tf-apply tf-values tf-install
 
 all: check
 
-check: lint template upgrade kustomize examples ddl-check
+check: lint template upgrade kustomize examples agents ddl-check
 
 lint:
 	@for v in $(CI_VALUES); do \
@@ -462,6 +462,25 @@ upgrade:
 	  echo "OK: an upgrade from $$n, phase $$phase, keeps its $$c objects and their fixed fields"; \
 	done; done
 
+# AGENTS.md stays short, and what it names exists: files, make targets, and the sections
+# it quotes after a page.
+agents:
+	@n=$$(wc -w <AGENTS.md); \
+	[[ $$n -le 740 ]] || { echo "FAIL: AGENTS.md has $$n words, more than 740" >&2; exit 1; }; \
+	while read -r f; do \
+	  [[ -e $$f ]] || { echo "FAIL: AGENTS.md names $$f, which does not exist" >&2; exit 1; }; \
+	done < <(grep -oE '`(docs|scripts|chart|kcc|terraform|manifests)/[^`<> ]*`' AGENTS.md | tr -d '`' | sort -u); \
+	while read -r t; do \
+	  grep -qE "^([a-z-]+ )*$$t( [a-z-]+)*:" Makefile || { echo "FAIL: AGENTS.md names make $$t, which does not exist" >&2; exit 1; }; \
+	done < <(grep -oE '`make [a-z-]+' AGENTS.md | sed 's/.* //' | sort -u); \
+	c=0; \
+	while IFS='|' read -r f h; do \
+	  c=$$((c + 1)); \
+	  grep -qE "^#+ ([0-9]+\. )?$$h$$" $$f || { echo "FAIL: AGENTS.md names the section $$h, which $$f does not have" >&2; exit 1; }; \
+	done < <(grep -oE '`docs/[a-z-]+\.md`, "[^"]+"' AGENTS.md | sed 's/`\(.*\)`, "\(.*\)"/\1|\2/'); \
+	[[ $$c -gt 0 ]] || { echo "FAIL: no section found in AGENTS.md" >&2; exit 1; }; \
+	echo "OK: AGENTS.md has $$n words, and its files, make targets and $$c sections exist"
+
 # The smoke test values render on the example values, replace its pool, and give the
 # clients the server and project of the manifest host; the host file builds, and its
 # Service has the name, namespace and port of the pool URL.
@@ -477,11 +496,17 @@ examples:
 	helm template abfs $(CHART) -n abfs -f $$v $$infra >$$r.yaml; \
 	helm template abfs $(CHART) -n abfs $$infra -f $$v >$$r-last.yaml; \
 	cmp -s $$r.yaml $$r-last.yaml || { echo "FAIL: $$v sets a value of values-infra.yaml or values-images.yaml" >&2; exit 1; }; \
-	for want in 'name: abfs-init' 'storageClassName: abfs-pusher-hyperdisk' 'manifest-project-name: platform/manifest' 'kind: GlobalRules'; do \
+	for want in 'name: abfs-init' 'manifest-project-name: platform/manifest' 'kind: GlobalRules'; do \
 	  grep -qF -- "$$want" $$r.yaml || { echo "FAIL: $$v: no '$$want' in the render" >&2; exit 1; }; \
 	done; \
-	helm template abfs $(CHART) -n abfs -f $$v $$infra -f $(EXAMPLES)/values-smoke.yaml >/dev/null; \
-	echo "OK: $$v ($$(grep -c '^kind:' $$r.yaml) objects), also with $(EXAMPLES)/values-smoke.yaml"
+	if grep -qF 'kind: StatefulSet' $$r.yaml; then echo "FAIL: $$v starts pushers, and with them the full seed" >&2; exit 1; fi; \
+	seed=$$(helm template abfs $(CHART) -n abfs -f $$v $$infra --set pusher.enabled=true); \
+	for want in 'storageClassName: abfs-pusher-hyperdisk' 'cloud.google.com/compute-class: abfs-pusher-seed'; do \
+	  grep -qF -- "$$want" <<<"$$seed" || { echo "FAIL: $$v with pusher.enabled: no '$$want' in the render" >&2; exit 1; }; \
+	done; \
+	grep -qF 'cloud.google.com/compute-class: abfs-pusher-steady' <<<"$$(helm template abfs $(CHART) -n abfs -f $$v $$infra -f $(EXAMPLES)/values-smoke.yaml)" || \
+	  { echo "FAIL: the smoke test starts no small pushers with $$v" >&2; exit 1; }; \
+	echo "OK: $$v ($$(grep -c '^kind:' $$r.yaml) objects) starts no seed before pusher.enabled, also with $(EXAMPLES)/values-smoke.yaml"
 	@l=$$(grep '^    pod-security' $(KCC)/base/namespace.yaml); \
 	[[ -n $$l && $$(grep '^    pod-security' manifests/namespace.yaml) == "$$l" ]] || \
 	  { echo "FAIL: manifests/namespace.yaml does not have the Pod Security labels of the KCC base" >&2; exit 1; }; \

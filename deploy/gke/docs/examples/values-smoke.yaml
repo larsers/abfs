@@ -23,9 +23,10 @@
 # clients get the same two values. The manifest has the branch main, the default of
 # ci.exampleJob.branch.
 #
-# Never pass this file once the smoke test is done: the real seed runs with
-# pusher.phase seed and the pool of the real manifest from values.yaml.
+# Pass it in every helm command until the real seed starts, and never from then on: the real
+# seed runs with pusher.phase seed and the pool of the real manifest from values.yaml.
 pusher:
+  enabled: true
   phase: steady
   pool:
     manifest:
