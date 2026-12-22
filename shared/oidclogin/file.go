@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -106,6 +107,25 @@ func Update(ctx context.Context, path string, change func(*Login) (*Login, error
 	return replace(path, l)
 }
 
+// CheckWritable returns an error if this user can't change the login, for example because a file belongs to
+// another user.
+func CheckWritable(path string) error {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	// Not the temporary file of the login, which another process may write now.
+	probe, err := os.CreateTemp(filepath.Dir(path), "login-check-")
+	if err != nil {
+		return err
+	}
+	_ = probe.Close()
+	return os.Remove(probe.Name())
+}
+
 func lockLogin(ctx context.Context, path string) (*flock.Flock, error) {
 	// The login file itself can't be the lock, because every change replaces it.
 	lock := flock.New(path + ".lock")
@@ -126,6 +146,11 @@ func replace(path string, l *Login) (fs.FileInfo, error) {
 	}
 	if err := os.Rename(tempFile(path), path); err != nil {
 		return nil, err
+	}
+	// After a power failure, the old file could be back, with a refresh token that was used.
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 	return info, nil
 }

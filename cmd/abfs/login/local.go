@@ -92,7 +92,8 @@ func newTerminal(tty *os.File) (*terminal, error) {
 		return nil, err
 	}
 	mode := *old
-	mode.Lflag &^= unix.ICANON
+	// Without line mode, ECHOCTL shows the Enter key as ^J.
+	mode.Lflag &^= unix.ICANON | unix.ECHOCTL
 	mode.Cc[unix.VMIN] = 1
 	mode.Cc[unix.VTIME] = 0
 	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &mode); err != nil {

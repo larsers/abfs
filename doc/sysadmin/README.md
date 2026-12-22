@@ -177,7 +177,7 @@ At the login service, register an application for ABFS:
 
 * Use a registration of its own, for a public client (a native or desktop application without a secret). Give it no permission for other services.
 * Register the redirect address `http://localhost:8917/`, with the slash at the end. `abfs login` receives the login there. If users need another port, register that address too, and they run `abfs login --port <port>`.
-* Allow the authorization code flow, the scopes `openid`, `email` and `offline_access`, and refresh tokens. Without a refresh token, users have to log in again when their ID token expires.
+* Allow the authorization code flow, the scopes `openid`, `email` and `offline_access`, and refresh tokens. Without a refresh token, users have to log in again when their ID token expires. `abfs login` doesn't send `prompt=consent`, which a few services need for a refresh token.
 * The ID token must have the `email` claim. The server refuses a token whose `email_verified` claim is false.
 * The ID token must be signed with a key pair, for example with RS256. The server doesn't accept a shared secret (HS256).
 * Someone who leaves the company keeps access until their token expires, so let ID tokens expire after about an hour.
@@ -187,7 +187,7 @@ At the login service, register an application for ABFS:
 | Application | Single tenant, platform "Mobile and desktop applications" | OIDC, "Native Application" | OpenID Connect, "Client authentication" off, "Standard flow" on |
 | Redirect address | Entra ignores the port | Must match exactly | Must match |
 | Refresh token | Nothing to set | Turn on the grant type "Refresh Token" | Users need the realm role `offline_access`, which they have by default |
-| Login ends without use | After about 90 days | After 7 days by default | After 30 days by default |
+| Login ends without use | After about 90 days, for guests from other organizations often after 12 hours | After 7 days by default | After 30 days by default |
 | Email | An account without an email address can't log in | | "Email verified" must be on for the user |
 | `issuer` | `https://login.microsoftonline.com/<tenant ID>/v2.0` | `https://<Okta domain>`, or `https://<Okta domain>/oauth2/<server ID>` | `https://<host>/realms/<realm>` |
 
@@ -201,11 +201,13 @@ To move clients to the login service:
    ISSUER=     # for example https://login.example.com
    CLIENT_ID=
    abfs cacheman wait -t 600 &&
+     abfs cacheman restart &&
      abfs --auth-type oidc --oidc-issuer $ISSUER --oidc-client-id $CLIENT_ID config -w &&
      abfs login &&
-     abfs cacheman restart &&
      abfs cacheman remote-ok
    ```
+
+   The restart comes first, because a cacheman of the older version loses its settings when it reads the new ones.
 
    A user whose email address changes with this must unmount their workspaces first, because the names of workspaces on the server can follow the email address.
 4. If the servers run without `--auth-enabled`, turn it on now, together with `--auth-oidc`. Until then, `abfs login` says that the server doesn't ask for a login.

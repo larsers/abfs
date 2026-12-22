@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	// storedTokenWait is how long a refresh can keep callers from a stored token that is still valid.
+	// storedTokenWait is how long callers wait for a refresh to start while a stored token is still valid.
 	storedTokenWait = 5 * time.Second
 	maxRetryPause   = time.Minute
 	// refreshScopes are the scopes of "abfs login". Some services give an ID token only if asked for openid.
@@ -56,8 +56,6 @@ type loginFetcher struct {
 
 	// failures counts the failed refreshes since the last good token.
 	failures int
-	// running gets the result of a refresh that has not ended or whose result was not read.
-	running chan loginRefresh
 }
 
 type loginRefresh struct {
@@ -83,12 +81,6 @@ func newLoginCache(authInfo instance.AuthInfo) *tokenCache {
 // fetch returns the stored token while that is fresh, and refreshes it otherwise. The cache runs one fetch
 // at a time.
 func (f *loginFetcher) fetch(context.Context) (fetchedToken, error) {
-	select {
-	case <-f.running:
-		// The refresh ended after its fetch. The file has the result.
-		f.running = nil
-	default:
-	}
 	login, err := oidclogin.Read(f.file)
 	if err != nil {
 		return fetchedToken{}, f.fileError(err)
@@ -96,8 +88,9 @@ func (f *loginFetcher) fetch(context.Context) (fetchedToken, error) {
 	if err := f.checkService(login); err != nil {
 		return fetchedToken{}, err
 	}
-	got := storedToken(login, f.now())
-	if f.now().Before(got.refreshAt) {
+	now := f.now()
+	got := storedToken(login, now)
+	if now.Before(got.refreshAt) {
 		f.failures = 0
 		return got, nil
 	}
@@ -105,29 +98,18 @@ func (f *loginFetcher) fetch(context.Context) (fetchedToken, error) {
 		return got, f.loginError("Your login has ended.")
 	}
 
-	if f.running == nil {
-		running := make(chan loginRefresh, 1)
-		f.running = running
-		// It goes on if this fetch stops waiting, because an answer that nobody saves can end the login.
-		go func() { running <- f.refresh() }()
-	}
-	var patience <-chan time.Time
+	wait := refreshTimeout
 	if got.token != nil {
-		patience = time.After(storedTokenWait)
+		wait = storedTokenWait
 	}
-	select {
-	case r := <-f.running:
-		f.running = nil
-		err = r.err
-		if r.login != nil {
-			got = storedToken(r.login, f.now())
-		} else if IsFinal(err) {
-			got = fetchedToken{}
-		}
-		got.file = r.file
-	case <-patience:
-		err = newTokenError(true, "the refresh of the login takes long")
+	r := f.refresh(wait)
+	err = r.err
+	if r.login != nil {
+		got = storedToken(r.login, f.now())
+	} else if IsFinal(err) {
+		got = fetchedToken{}
 	}
+	got.file = r.file
 	if err == nil && got.token == nil {
 		err = newTokenError(true, "the new ID token has ended already")
 	}
@@ -140,9 +122,10 @@ func (f *loginFetcher) fetch(context.Context) (fetchedToken, error) {
 	return got, err
 }
 
-// refresh asks the login service for a new ID token, unless another process has just done it.
-func (f *loginFetcher) refresh() loginRefresh {
-	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+// refresh asks the login service for a new ID token, unless another process has just done it. It gives up
+// after wait, but not once the refresh token is sent: if nobody saves the answer, the login can be lost.
+func (f *loginFetcher) refresh(wait time.Duration) loginRefresh {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	var r loginRefresh
 	info, err := oidclogin.Update(ctx, f.file, func(login *oidclogin.Login) (*oidclogin.Login, error) {
@@ -150,16 +133,23 @@ func (f *loginFetcher) refresh() loginRefresh {
 			return nil, nil
 		}
 		r.login = login
-		if f.now().Before(storedToken(login, f.now()).refreshAt) {
+		// With two readings of the clock, a login from the future would always look fresh.
+		now := f.now()
+		if now.Before(storedToken(login, now).refreshAt) {
 			return nil, nil
 		}
 		if login.RefreshToken == "" {
 			r.err = f.loginError("Your login has ended.")
 			return nil, nil
 		}
+		service, err := oidclogin.Discover(ctx, f.issuer)
+		if err != nil {
+			r.err = newTokenError(true, fmt.Sprintf("failed to refresh the login: %v", err))
+			return nil, nil
+		}
 		changed := *login
 		var idToken, refreshToken string
-		idToken, refreshToken, r.err = f.request(ctx, login)
+		idToken, refreshToken, r.err = f.request(service, login)
 		switch {
 		case r.err == nil:
 			changed.IDToken = idToken
@@ -186,11 +176,9 @@ func (f *loginFetcher) refresh() loginRefresh {
 }
 
 // request uses the refresh token. The oauth2 package can't do it, because it sends no scopes.
-func (f *loginFetcher) request(ctx context.Context, login *oidclogin.Login) (idToken, refreshToken string, err error) {
-	service, err := oidclogin.Discover(ctx, f.issuer)
-	if err != nil {
-		return "", "", newTokenError(true, fmt.Sprintf("failed to refresh the login: %v", err))
-	}
+func (f *loginFetcher) request(service *oidclogin.Service, login *oidclogin.Login) (idToken, refreshToken string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+	defer cancel()
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {login.RefreshToken},
@@ -220,7 +208,9 @@ func (f *loginFetcher) request(ctx context.Context, login *oidclogin.Login) (idT
 		RefreshToken string `json:"refresh_token"`
 	}
 	isJSON := json.Unmarshal(body, &answer) == nil
-	if isJSON && answer.Error != "" {
+	// Only these two are the status of an OAuth error. Another one can come from a proxy or a firewall.
+	isRefusal := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized
+	if isJSON && answer.Error != "" && (isRefusal || isTemporary(resp.StatusCode)) {
 		if isTemporary(resp.StatusCode) || answer.Error == "temporarily_unavailable" || answer.Error == "server_error" {
 			return "", "", newTokenError(true, fmt.Sprintf("the login service can't refresh the login now: %s", answer.Error))
 		}

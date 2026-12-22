@@ -320,15 +320,13 @@ func TestLogin_SlowRefresh(t *testing.T) {
 		first := s.save(s.login(40 * time.Minute))
 		source := s.process()
 		start := time.Now()
-		s.requireToken(source, first.IDToken)
-		require.Equal(storedTokenWait, time.Since(start))
-		time.Sleep(retryPause)
-		s.requireToken(source, first.IDToken)
-
-		time.Sleep(2 * time.Second)
+		// A command can end after it has its token, so the answer must be saved before that.
+		token, err := source.Token(t.Context())
+		require.NoError(err)
 		second := s.read()
 		require.NotEqual(first.IDToken, second.IDToken)
-		s.requireToken(source, second.IDToken)
+		require.Equal(second.IDToken, token.AccessToken)
+		require.Equal(8*time.Second, time.Since(start))
 		s.requireRefreshes(1)
 
 		time.Sleep(30 * time.Minute)
@@ -336,6 +334,33 @@ func TestLogin_SlowRefresh(t *testing.T) {
 		time.Sleep(9 * time.Second)
 		s.requireToken(source, s.read().IDToken)
 		s.requireRefreshes(2)
+
+		// The service does not answer at all.
+		s.set(func() { s.delay = time.Hour })
+		third := s.read()
+		time.Sleep(40 * time.Minute)
+		start = time.Now()
+		s.requireToken(s.process(), third.IDToken)
+		require.Equal(refreshTimeout, time.Since(start))
+		require.Equal(third, s.read())
+	})
+}
+
+// The clock goes on between two readings.
+func TestLogin_ClockSetBack(t *testing.T) {
+	testLogins(t, func(t *testing.T, s *loginTest) {
+		login := s.login(-time.Minute)
+		s.save(login)
+		c := newLoginCache(instance.AuthInfo{OIDCIssuer: testLoginService, OIDCClientID: testClientID, LoginFile: s.path})
+		readings := 0
+		c.now = func() time.Time {
+			readings++
+			return wallClock().Add(time.Duration(readings) * time.Nanosecond)
+		}
+		_, err := c.fetch(t.Context())
+		require.NoError(t, err)
+		s.requireRefreshes(1)
+		require.NotEqual(t, login.IDToken, s.read().IDToken)
 	})
 }
 
@@ -361,9 +386,15 @@ func TestLogin_LockIsTaken(t *testing.T) {
 		source := s.process()
 		s.requireToken(source, login.IDToken)
 		require.Equal(t, storedTokenWait, time.Since(start))
+		s.requireRefreshes(0)
+
+		// The next call refreshes in the background.
 		time.Sleep(5 * time.Second)
-		s.requireToken(source, s.read().IDToken)
+		s.requireToken(source, login.IDToken)
+		synctest.Wait()
 		s.requireRefreshes(1)
+		require.NotEqual(t, login.IDToken, s.read().IDToken)
+		s.requireToken(source, s.read().IDToken)
 	})
 	testLogins(t, func(t *testing.T, s *loginTest) {
 		s.save(s.login(2 * time.Hour))
@@ -456,6 +487,7 @@ func TestLogin_TemporaryAnswers(t *testing.T) {
 			w.WriteHeader(http.StatusTemporaryRedirect)
 		}, code: codes.Unavailable},
 		{name: "refused by a proxy", reply: page(403), code: codes.Unauthenticated},
+		{name: "refused by a firewall that answers with JSON", reply: oauthError(403, "Forbidden"), code: codes.Unauthenticated},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			testLogins(t, func(t *testing.T, s *loginTest) {

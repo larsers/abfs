@@ -169,3 +169,16 @@ func TestLoginFormat(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"issuer":"https://login.example.com","client_id":"abfs","refresh_token":"r","id_token":"a.b.c","received":"2026-12-01T08:00:00Z"}`, string(b))
 }
+
+func TestCheckWritable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "login.json")
+	require.NoError(t, CheckWritable(path))
+	entries, err := os.ReadDir(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "only the lock stays")
+
+	require.NoError(t, os.Remove(path+".lock"))
+	// Like a file of another user, it can't be opened for writing, not even by root.
+	require.NoError(t, os.Mkdir(path+".lock", 0700))
+	require.ErrorContains(t, CheckWritable(path), "login.json.lock")
+}

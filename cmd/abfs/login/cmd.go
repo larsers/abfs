@@ -81,6 +81,10 @@ func (c *loginCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return err
 	}
 
+	if err := oidclogin.CheckWritable(c.Config.LoginFile); err != nil {
+		return clierr.CLIErr("The login can't be saved: %v\nIf the file belongs to another user, for example after a command with sudo, delete it.", err)
+	}
+
 	f := &flow{
 		issuer:      c.Config.OIDCIssuer,
 		clientID:    c.Config.OIDCClientID,
