@@ -3,7 +3,7 @@
 By default, everyone who reaches the Gateway address can use the store. This page turns on TLS and Google logins.
 
 - Clients use port 443 of the Gateway, with a certificate that Google renews. Traffic behind the Gateway stays plain.
-- The server refuses calls without a Google login and a role (`doc/sysadmin/README.md`, "Give roles to users"). Pods log in as their service account, people with `gcloud`.
+- The server refuses calls without a Google login and a role (`doc/sysadmin/SECURITY.md`, "Roles"). Pods log in as their service account, people with `gcloud`.
 - Every pod in `abfs-ci` can act as `abfs-cacheman`, so all builds have the role `ci`.
 
 ## What you need
@@ -108,7 +108,7 @@ helm test abfs -n abfs
 kubectl -n abfs logs -l app.kubernetes.io/component=server --tail=-1 | grep 'Would refuse'
 ```
 
-Check: the tests succeed, and `who-am-i` in a cacheman pod shows the role `ci`, as in [New install](#new-install). Let people and CI work for a while, and add roles for those who are missing. Lines about workspaces and mount records are normal. Then move saved workspaces (`doc/sysadmin/README.md`, "Move workspaces to the new names"), set `audit: false`, and upgrade again.
+Check: the tests succeed, and `who-am-i` in a cacheman pod shows the role `ci`, as in [New install](#new-install). Let people and CI work for a while, and add roles for those who are missing. Lines about workspaces and mount records are normal. Then move saved workspaces (`doc/sysadmin/SECURITY.md`, "Move workspaces to the new names"), set `audit: false`, and upgrade again.
 
 ## People
 
@@ -130,7 +130,7 @@ If ABFS is set up already, stop builds and run `abfs cacheman wait -t 600` first
 
 ## Go back
 
-- `required: false` and an upgrade open the server again; builds continue. People then see their workspaces under the old names (`doc/sysadmin/README.md`, same section).
+- `required: false` and an upgrade open the server again; builds continue. People then see their workspaces under the old names (`doc/sysadmin/SECURITY.md`, same section).
 - To remove TLS too, pause CI, wait until all builds have ended, and run `abfs -i ci cacheman wait -t 600` in every cacheman pod, because port 443 closes at once and queued uploads would be lost. Set `enabled: false`, upgrade, delete all cacheman pods, resume. People repeat their commands with `<vip>:50051 --disable-tls --auth-type none`. Keep the images: older ones can't read the settings left on the CI nodes.
 
 ## Errors

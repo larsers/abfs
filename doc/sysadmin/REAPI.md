@@ -101,7 +101,7 @@ Recommended settings:
 > [!WARNING]
 > Without a login and roles, every client that can reach the server can store results, and other builds will use them. Only run it on a trusted network.
 
-The cache uses the login of the ABFS service, see [Require authentication](README.md#require-authentication). With a [roles file](README.md#give-roles-to-users), the roles mean this here:
+The cache uses the login of the ABFS service, see [Login](SECURITY.md#login). With a [roles file](SECURITY.md#roles), the roles mean this here:
 
 | Role | What it allows |
 | --- | --- |
@@ -116,7 +116,7 @@ With `--acl-enabled`, a user also needs the right to write map results to store 
 
 ### Log in with Bazel
 
-Bazel gets the login from `abfs`, which the client install also links as `abfs-credential-helper`. First [set up the client](README.md#require-authentication) and log in as for ABFS. Then add this to `.bazelrc`:
+Bazel gets the login from `abfs`, which the client install also links as `abfs-credential-helper`. First [set up the client](SECURITY.md#set-up-clients-and-git-pushers) and log in as for ABFS. Then add this to `.bazelrc`:
 
 ```
 build --remote_cache=grpcs://abfs.example.com:443
@@ -166,7 +166,7 @@ grpc: { client: {
   ```
 
 * If the user of the container has no entry in `/etc/passwd`, also set `USER` to any name.
-* Give the scheduler a service account with the role `reader`, and the workers another one with `ci`. A build step fails if the worker can't store its result. On GKE, link the accounts as described for [gcpsa](README.md#require-authentication).
+* Give the scheduler a service account with the role `reader`, and the workers another one with `ci`. A build step fails if the worker can't store its result. On GKE, link the accounts as described for [gcpsa](SECURITY.md#set-up-clients-and-git-pushers).
 
 > [!WARNING]
 > A worker stores the results of all build steps with its own role, whoever started the build. A build step can get the login of its worker, or change the results of later steps. So only let accounts with the role `ci` start remote builds.
