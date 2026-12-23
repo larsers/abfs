@@ -97,10 +97,7 @@ Several servers can share the same database, tables and bucket. Put them behind 
 
 ## Limit who can use the server
 
-By default, everyone who reaches the server can read and write everything. Two steps limit that. They work as for the file-based server:
-
-1. `--auth-enabled` with `--auth-audience` refuses calls without a valid Google ID token, see [Require authentication](README.md#require-authentication). `--auth-agent-trust-domain` also accepts [Google Cloud agents](README.md#accept-google-cloud-agents), and `--auth-oidc` the users of a [company login service](README.md#accept-a-company-login-service).
-2. `--roles-file` refuses users without a role and limits what the others can do, see [Give roles to users](README.md#give-roles-to-users). Follow its steps to try the roles first, because developers, CI jobs and git-pushers need different ones.
+By default, everyone who reaches the server can read and write everything. [SECURITY.md](SECURITY.md) explains how to secure the server with TLS, a login and roles, and how to [add them to running servers](SECURITY.md#turn-on-tls-login-and-roles-on-a-running-server). With all three, the command is:
 
 ```sh
 abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
@@ -108,45 +105,15 @@ abfs server --port 50051 --tls-cert-file <path> --tls-key-file <path> \
   gcp --project <project> --instance <spanner-instance> --bucket <bucket>
 ```
 
-`abfs-server` takes the same flags. Both check them and the roles file before they connect to Google Cloud.
+`abfs-server` takes the same flags. Both commands check the flags and the roles file before they connect to Google Cloud.
 
-* Every server reads its own copy of the roles file. Give all servers behind one address the same file. While you roll it out, a server that doesn't have it yet still accepts every user with a valid token.
-* On Kubernetes, the roles file can come from a [ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically). Mount it as a directory, because a mount with `subPath` never gets a change. After a change, it can take two minutes until the kubelet has written the new file, and one more until the server reads it. Wait for four minutes before anyone mounts again after you turn roles on or off, because a mount keeps the user name that it started with.
+* Every server reads its own copy of the roles file. Give all servers behind one address the same file. During the rollout, a server that was not yet restarted with `--roles-file` still accepts every user with a valid token.
+* On Kubernetes, the roles file can come from a [ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically). Mount it as a directory, because a mount with `subPath` never gets updates. After a change, it can take two minutes until the kubelet has written the new file, one more until the server reads it, and another one until clients ask for the user name again. Wait for these four minutes before anyone mounts again after you turn roles on or off, because a mount keeps the user name that it started with.
 * Upgrade all servers before you add an `agent:` entry to the roles file. An older server does not start with it, and one that is running keeps its previous roles.
 * The servers fetch the keys that verify tokens from `www.googleapis.com`, from `sts.googleapis.com` for agents, and from the company login service. Private Google Access covers the first two. For a login service on the internet, servers without a public address need Cloud NAT, or a proxy in `HTTPS_PROXY`. With `HTTPS_PROXY`, set `NO_PROXY=.googleapis.com` too, so that Google Cloud calls don't go through the proxy.
 * Roles cover the gRPC port only. The endpoints on `--http-port` answer everyone who reaches them, and `/debug` shows internals of the server process. Keep `--http-host` at `localhost`, or use another address only on a trusted network.
-* Roles do not cover direct access to Spanner, Bigtable and the bucket. IAM decides who has that, see [IAM roles](#iam-roles). `abfs server gcp init` and the `abfs server gcp gc` commands work there directly and need no role in the file.
-* After a build, cacheman uploads its logs and its failed steps with their inputs and outputs, up to 1 GiB. This also happens without roles. `abfs cacheman wait` waits for it, so it can take longer after a failed build.
+* Roles do not cover direct access to Spanner, Bigtable and the bucket. IAM decides who has that, see [IAM roles](#iam-roles). `abfs server gcp init` and the `abfs server gcp gc` commands access them directly and need no role in the file.
 * With garbage collection, a mount or snapshot whose record the server refuses is not known to the collector, see [Known limitations](GCP_GC.md#known-limitations).
-
-### Turn it on for a running system
-
-A server without `--auth-enabled` ignores tokens, so set up the clients and git-pushers first:
-
-1. If the clients connect without TLS, move them to TLS first. Without it, anyone on the network path can read their tokens. A server accepts either TLS or plaintext connections, so run two sets of servers during the move:
-
-   1. Start a second set of servers with TLS on another address or port. Give them the same database, tables, bucket and other flags, such as `--gc`, as the first set.
-   2. Do step 2 on the clients and git-pushers, and add `--remote-servers <new address>:<port> --disable-tls=false` to the settings, and `--root-ca-file` if you use a private CA.
-   3. Stop the servers without TLS.
-
-   With garbage collection, the collector refuses to condemn and delete while the number of server hosts differs from `--expected-replicas`. If the second set runs on other hosts, change `--expected-replicas` to the number of all hosts when you start them, and to the number of remaining hosts when you have stopped the first set. If you use `--max-replicas`, raise it for that time. See [Condemn mode](GCP_GC.md#condemn-mode).
-2. On each client, let cacheman finish its uploads, set `auth-type`, and `auth-audience` for `gcpsa`, and restart cacheman. Then check that the client still reaches the server. Run no builds on the client meanwhile, because cacheman uses the new settings at once and drops the uploads that are still in its queue:
-
-   ```sh
-   abfs cacheman wait -t 600 &&
-     abfs --auth-type gcpsa --auth-audience https://abfs.example.com config -w &&
-     abfs cacheman restart &&
-     abfs cacheman remote-ok
-   ```
-
-   If `abfs cacheman wait` times out, nothing has changed yet. Run the commands again.
-
-   For the login service of your company, use the commands in [Accept a company login service](README.md#accept-a-company-login-service) instead.
-
-   Git-pushers have no cacheman. Restart them with the same settings.
-3. Start all servers with `--auth-enabled` and `--auth-audience`. On a client that you missed, `abfs cacheman remote-ok` now fails with `missing authorization header`. Until you do step 2 on it, the client can only read what is in its cache, and the server refuses its uploads, so `abfs cacheman wait` fails too. To keep these uploads, start the servers without `--auth-enabled` until you have done step 2 on the client. Otherwise do step 2 without `abfs cacheman wait`. The server then never gets the cache entries and records that the client queued since step 3. The files stay in the local cache.
-4. Run `abfs test-client who-am-i` on a few clients. It prints the user that the server sees, and the issuer of the token.
-5. Add `--roles-file` with `audit: true`, and go on with the [trial of the roles](README.md#give-roles-to-users).
 
 ## Garbage collection
 

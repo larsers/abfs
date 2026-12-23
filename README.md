@@ -226,6 +226,7 @@ abfs purge
 
 * [Architecture](doc/ARCHITECTURE.md)
 * [System Admin](doc/sysadmin/README.md)
+  * [Security](doc/sysadmin/SECURITY.md)
 * [ABFS Expert / Build Hygienist](doc/abfs-expert/README.md)
 * [Android Developer](doc/android-dev/README.md)
   * [Workspaces](doc/android-dev/WORKSPACES.md)
